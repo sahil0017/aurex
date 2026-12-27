@@ -103,20 +103,18 @@ func (s *snapshotTracker) release(tx *Tx) (advanced bool) {
 // globalOldest computes the minimum active snapshot across all stripes, or
 // current if no readers are active.
 func (s *snapshotTracker) globalOldest() (oldest uint64, hasReaders bool) {
-	minTx := ^uint64(0)
+	// Taken first: a reader that starts on a stripe already counted sees this or later.
+	oldest = s.current.Load()
 	for i := range snapStripes {
 		st := &s.stripes[i]
 		st.mu.Lock()
-		if st.total > 0 && st.oldest < minTx {
-			minTx = st.oldest
+		if st.total > 0 {
 			hasReaders = true
+			oldest = min(oldest, st.oldest)
 		}
 		st.mu.Unlock()
 	}
-	if !hasReaders {
-		return s.current.Load(), false
-	}
-	return minTx, true
+	return oldest, hasReaders
 }
 
 // oldestForInstall returns the watermark to preserve while installing newTx.

@@ -12,6 +12,7 @@
 package buffer
 
 import (
+	"fmt"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -44,9 +45,12 @@ type shard struct {
 	ring    []*entry
 	hand    int
 	cap     int
-	hits    atomic.Uint64
-	misses  atomic.Uint64
-	evicts  atomic.Uint64
+	// installs counts the pages committed to this shard, so that a reader notices when what
+	// it read from the file may since have been replaced.
+	installs uint64
+	hits     atomic.Uint64
+	misses   atomic.Uint64
+	evicts   atomic.Uint64
 }
 
 type Pool struct {
@@ -96,7 +100,20 @@ func (b *Pool) Get(id page.ID) (page.Page, error) {
 // (i.e. with txID <= snapTx). Callers must not modify the returned page.
 func (b *Pool) GetAt(id page.ID, snapTx uint64) (page.Page, error) {
 	s := b.shardFor(id)
+	for try := 0; ; try++ {
+		p, again, err := b.getAt(s, id, snapTx, try >= maxTries)
+		if !again {
+			return p, err
+		}
+	}
+}
 
+// maxTries is how often a page is read without holding up others.
+const maxTries = 3
+
+// getAt is one attempt of GetAt. It asks for another if the page may have been replaced
+// while it was read, which cannot happen if the shard is locked meanwhile.
+func (b *Pool) getAt(s *shard, id page.ID, snapTx uint64, locked bool) (_ page.Page, again bool, _ error) {
 	// Fast path: shared lock only, zero allocations, atomic reference bit.
 	s.mu.RLock()
 	if e, ok := s.entries[id]; ok {
@@ -106,30 +123,40 @@ func (b *Pool) GetAt(id page.ID, snapTx uint64) (page.Page, error) {
 		p := resolveVersion(e, snapTx)
 		s.mu.RUnlock()
 		s.hits.Add(1)
-		if p != nil {
-			return p, nil
-		}
-		// Should never happen for reachable pages, fall through to disk read.
-	} else {
-		s.mu.RUnlock()
+		return visible(p, id, snapTx)
 	}
+	installs := s.installs
+	s.mu.RUnlock()
 
 	s.misses.Add(1)
-	p, err := b.file.Read(id) // outside the lock so disk misses run in parallel
-	if err != nil {
-		return nil, err
+	var p page.Page
+	var err error
+	if locked {
+		s.mu.Lock()
+		installs = s.installs
+	} else {
+		p, err = b.file.Read(id) // outside the lock so disk misses run in parallel
+		s.mu.Lock()
 	}
-
-	s.mu.Lock()
 	if e, ok := s.entries[id]; ok {
 		// Another reader or a concurrent commit installed this page first.
 		e.ref.Store(true)
 		got := resolveVersion(e, snapTx)
 		s.mu.Unlock()
-		if got != nil {
-			return got, nil
-		}
-		return p, nil
+		return visible(got, id, snapTx)
+	}
+	if installs != s.installs {
+		// It may have been committed, and have left the cache for the file, since it was
+		// read. Then p is out of date, or was read while being written.
+		s.mu.Unlock()
+		return nil, true, nil
+	}
+	if locked {
+		p, err = b.file.Read(id)
+	}
+	if err != nil {
+		s.mu.Unlock()
+		return nil, false, err
 	}
 	e := &entry{id: id, txID: 0, p: p}
 	e.ref.Store(true)
@@ -137,7 +164,15 @@ func (b *Pool) GetAt(id page.ID, snapTx uint64) (page.Page, error) {
 	s.ring = append(s.ring, e)
 	err = b.evictShard(s)
 	s.mu.Unlock()
-	return p, err
+	return p, false, err
+}
+
+// visible reports a version that is gone as an error, as any other would be wrong.
+func visible(p page.Page, id page.ID, snapTx uint64) (page.Page, bool, error) {
+	if p == nil {
+		return nil, false, fmt.Errorf("page %d is no longer kept as of transaction %d", id, snapTx)
+	}
+	return p, false, nil
 }
 
 func resolveVersion(e *entry, snapTx uint64) page.Page {
@@ -166,6 +201,7 @@ func (b *Pool) InstallAt(base, p page.Page, txID, oldestReader uint64) error {
 	s := b.shardFor(p.ID())
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.installs++
 
 	if e, ok := s.entries[p.ID()]; ok {
 		hadPrev := e.hasPrev

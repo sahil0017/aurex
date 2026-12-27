@@ -35,7 +35,7 @@ What it does today:
   each agent, encryption on disk, and backups while the database is in use.
 
 It is an early version for a single machine. It has no clustering yet; see the
-[roadmap](docs/roadmap.md). The file format may still change: once 0.4.0 has
+[roadmap](docs/roadmap.md). The file format may still change: once 0.4.1 has
 opened a database, earlier versions refuse it.
 
 ## Try it
