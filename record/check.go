@@ -12,12 +12,28 @@ import (
 // Check verifies that indexes list exactly the records there are, and that every
 // reference leads somewhere.
 func Check(tx *engine.Tx) error {
+	open := []string{Main}
+	f := forksOf(tx)
+	for i := 0; i < len(open); i++ {
+		if err := check(tx, open[i]); err != nil {
+			return err
+		}
+		kids, err := f.of(tx, open[i])
+		if err != nil {
+			return err
+		}
+		open = append(open, kids...)
+	}
+	return nil
+}
+
+func check(tx *engine.Tx, branch string) error {
 	all, err := List(tx)
 	if err != nil {
 		return err
 	}
 	for _, s := range all {
-		t, err := open(tx, s.Name)
+		t, err := open(tx, branch, s.Name)
 		if err != nil {
 			return err
 		}
@@ -34,7 +50,7 @@ func Check(tx *engine.Tx) error {
 			if err != nil {
 				return err
 			}
-			if !bytes.Equal(k, key(t.ref(r).Key)) {
+			if !bytes.Equal(k, t.key(t.ref(r).Key)) {
 				return fmt.Errorf("%s is stored under another key", t.ref(r))
 			}
 			for i := range t.Indexes {
@@ -42,7 +58,7 @@ func Check(tx *engine.Tx) error {
 				if err != nil {
 					return err
 				}
-				if v, err := c.Look(append(entry(t.columns[i], r), k...)); errors.Is(err, engine.ErrNotFound) || err == nil && !bytes.Equal(v, k) {
+				if v, err := c.Look(append(t.entry(t.columns[i], r), k...)); errors.Is(err, engine.ErrNotFound) || err == nil && len(v) > 0 && !bytes.Equal(v, k) {
 					return fmt.Errorf("%s is missing from index %s", t.ref(r), aql.Name(t.Indexes[i].Name))
 				} else if err != nil {
 					return err
@@ -57,7 +73,7 @@ func Check(tx *engine.Tx) error {
 			err = check()
 		}
 		for i := 0; i < len(t.Indexes) && err == nil; i++ {
-			var c *engine.Collection
+			var c *layer
 			if c, err = t.entriesOf(i); err != nil {
 				break
 			}

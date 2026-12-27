@@ -42,11 +42,11 @@ func (s *Session) explain(tx *engine.Tx, st aql.Explain, now time.Time) (*Result
 	var err error
 	switch q := st.Statement.(type) {
 	case aql.Find:
-		x, err = record.ExplainFind(tx, q, st.Analyze)
+		x, err = record.ExplainFind(tx, s.st.branch, q, st.Analyze)
 	case aql.Update:
-		x, err = record.ExplainChange(tx, q.Collection, q.Where)
+		x, err = record.ExplainChange(tx, s.st.branch, q.Collection, q.Where)
 	case aql.Remove:
-		x, err = record.ExplainChange(tx, q.Collection, q.Where)
+		x, err = record.ExplainChange(tx, s.st.branch, q.Collection, q.Where)
 	case aql.Recall:
 		x, err = s.explainRecall(tx, q, st.Analyze, now)
 	case aql.Trace, aql.Path:

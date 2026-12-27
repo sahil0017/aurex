@@ -1,6 +1,7 @@
 # AQL reference
 
 The Autonomous Query Language, as implemented. `HELP;` prints a shorter version.
+Part of [SQL](sql.md) works too, wherever AQL does.
 
 ## Basics
 
@@ -18,6 +19,32 @@ If any statement in a batch has a syntax error, none runs. Otherwise each commit
 by itself, and the batch stops at the first error. Between `BEGIN` and `COMMIT`,
 statements succeed or fail together: any error rolls back all of them, including
 changes of agent and branch.
+
+### Working at the same time
+
+A session inside `BEGIN` makes others that want to write wait until it ends. Reading never
+waits. If a transaction takes a while, for example because an agent thinks between
+statements, use `BEGIN CONCURRENT`:
+
+```
+BEGIN CONCURRENT;
+FIND n IN stock WHERE id = 7;
+UPDATE stock SET n = 4 WHERE id = 7;
+COMMIT;
+```
+
+It works on the database as it was at `BEGIN CONCURRENT`, plus its own changes. `COMMIT`
+runs its statements again on the database as it is by then. If each gives the same result as
+before, they are saved together. If not, because others changed something they depend on,
+nothing is saved and `COMMIT` says so: run the whole transaction again. In Go, that error is
+`aurex.ErrConflict`.
+
+- Read what your changes depend on inside the transaction, as above. What was read before
+  it, or worked out elsewhere, is not checked.
+- Claims and tasks keep the ids they were given.
+- Each statement runs twice, so `BEGIN` is faster for loading data.
+- `EXPLAIN` and `INSPECT DATABASE`, `ROUTER` and `MODEL` are not compared. `CREATE TOKEN` and
+  `EMBED WITH` cannot be used.
 
 ### Parameters
 
@@ -71,7 +98,7 @@ when there can be many.
 
 ```
 RECALL * | subject | subject.attribute
-  [MATCHING "words"] [NEAR [0.1, ...] | NEAR k] [WHERE condition] [REQUIRE EVIDENCE]
+  [MATCHING "words"] [NEAR "text" | NEAR [0.1, ...] | NEAR k] [WHERE condition] [REQUIRE EVIDENCE]
   [INCLUDE STALE | INCLUDE ALL]
   [VALID AT "time"] [AS OF "time" | AS OF k]
   [BUDGET n TOKENS] [LIMIT n]
@@ -95,12 +122,33 @@ Fields for `WHERE`: `id`, `subject`, `attribute`, `value`, `kind`, `confidence`,
 |---|---|
 | `WHY k [AS OF ...]` | The claim and everything it rests on |
 | `IMPACT k` | Everything that rests on it |
-| `HISTORY k` | Every version |
+| `HISTORY k` | Every version, except those [pruned](#pruning-history) |
 
 ### Searching by meaning
 
-AUREX stores and compares embeddings but does not make them: compute them with a
-model of your choice, and use the same one for claims and searches.
+Meaning is compared through embeddings, which a model makes. AUREX can ask one that runs in
+[Ollama](https://ollama.com) on your computer. Get a model made for embeddings, such as
+`ollama pull all-minilm`, which is small, and name it once for the database:
+
+```
+EMBED WITH "all-minilm";
+REMEMBER acme.mood = "customers are leaving";
+RECALL * NEAR "people cancelling" LIMIT 5;
+```
+
+- Claims already there get embeddings too. It happens in the background, so writing never
+  waits for the model. If the model cannot be reached, claims wait, and `INSPECT MODEL` shows
+  how many and why.
+- `NEAR "text"` first gives embeddings to claims that still wait, for up to 5 seconds. It
+  needs the model, and cannot be used inside `BEGIN`.
+- `AT "http://host:11434"` names another address. From a container, Ollama on the same
+  computer is usually `http://host.docker.internal:11434`. The text of claims and searches is
+  sent there, so choose one you trust.
+- Embeddings of different models cannot be compared. `EMBED AGAIN WITH "model"` replaces all
+  of them, including those you gave. `EMBED WITH NONE` stops making them.
+- Sessions locked to an agent cannot choose the model, but can search with it.
+
+You can also compute embeddings yourself, using the same model for claims and searches:
 
 ```
 REMEMBER acme.mood = "customers are leaving" EMBEDDING [0.12, -0.40, ...];
@@ -116,15 +164,15 @@ RECALL * MATCHING "churn" NEAR [0.10, ...];    -- by words, meaning or both
   a notice.
 - All embeddings in a database have the same number of values, set by the first.
 - An embedding belongs to the text. A revision that changes the value, note or
-  evidence has none until it is given one; other revisions keep it.
+  evidence has none until it is given one, by you or the model; other revisions keep it.
 
 ## Branches
 
 | Statement | Effect |
 |---|---|
 | `BRANCH name [FROM parent]` | Forks the parent, by default the current branch, and switches to it |
-| `USE BRANCH name` | Switches. Merged and discarded branches can still be read |
-| `INSPECT MERGE name` | Previews a merge and its conflicts |
+| `USE BRANCH name` | Switches. The claims of merged and discarded branches can still be read |
+| `INSPECT MERGE name` | Previews a merge: claims, records and conflicts |
 | `MERGE name [PREFER BRANCH \| PREFER TARGET]` | Merges into the parent and closes the branch |
 | `DISCARD BRANCH name` | Closes it without merging |
 
@@ -148,8 +196,9 @@ CREATE COLLECTION name WITH SCHEMA { field: TYPE [PRIMARY KEY] [NOT NULL]
   [REFERENCES other [ON REMOVE REFUSE | CASCADE | SET NULL]], ... }
 DROP COLLECTION name
 INSERT INTO name { field: value, ... }, ...
-FIND RECORDS | field [AS name], ... IN name [WHERE condition]
-  [GROUP BY field, ... [HAVING condition]] [ORDER BY field [ASC | DESC]]
+FIND RECORDS | field [AS name], ... IN name [AS alias]
+  [[LEFT] JOIN name [AS alias] ON condition] ... [WHERE condition]
+  [GROUP BY field, ... [HAVING condition]] [ORDER BY field [ASC | DESC], ...]
   [LIMIT n] [OFFSET n]
 UPDATE name SET field = value, ... WHERE condition | ALL
 REMOVE FROM name WHERE condition | ALL
@@ -159,9 +208,17 @@ DROP INDEX index ON name
 
 Types are `TEXT`, `INT` (64-bit), `FLOAT`, `BOOL`, `TIMESTAMP` and `UUID`. Each
 collection has one primary key, of type `TEXT`, `INT`, `TIMESTAMP` or `UUID`.
-`DECIMAL` is not supported yet, so store money as an integer of the smallest unit.
+`DECIMAL(12, 2)` holds exact numbers, such as money, with up to 12 digits of which 2 come
+after the point. The most is 18 digits. A value with more places is refused, not rounded.
+Decimals are returned as text, such as `"12.50"`, because many programs would round a
+number. They are accepted as numbers up to 15 digits, or as text. `SUM`, `MIN` and `MAX`
+are exact, and `AVG` is a `FLOAT`. A `DECIMAL` cannot be the primary key.
 
-Records can be changed only from the main branch.
+Records can be changed on any open branch, which sees them as they were when it forked, with
+its own changes. The records of a merged or discarded branch are not kept, so they cannot be
+read there. All branches share the definitions of collections and indexes. Those can be changed
+only from main, and not while an open branch has changed records in that collection. Open
+branches that have changed no records then move up to the records as they are now.
 
 ### References
 
@@ -176,8 +233,34 @@ Follow a reference with a dot, to any depth, in the fields, `WHERE` and `ORDER B
 FIND id, customer.name, customer.region.name IN orders WHERE customer.tier = 1
 ```
 
-If a reference is missing, so is everything reached through it. There is no general
-`JOIN` yet.
+If a reference is missing, so is everything reached through it.
+
+### Joins
+
+Following a reference is the shortest way from a record to the one it refers to. `JOIN` goes
+the other way too, and combines collections on any condition:
+
+```
+FIND c.name, o.id, o.total IN customers AS c
+  LEFT JOIN orders AS o ON o.customer = c.id AND o.total > 100
+  WHERE c.tier = 1 ORDER BY c.name, o.total DESC
+```
+
+- `JOIN` gives each combination of records for which the condition is true. `LEFT JOIN` also
+  keeps the records before it that match none, with every field of the joined one missing.
+- A collection goes by its own name unless `AS` gives another, which it needs to be joined
+  with itself. The name can be left out before a field that only one of them has. If a name
+  is also that of a field, it means the collection.
+- With `LEFT JOIN`, a condition after `ON` decides what matches, and one after `WHERE`
+  decides which results are kept.
+- `FIND RECORDS` returns the fields of all of them, named as in `c.name`.
+- Without `ORDER BY`, results come in the order of the primary keys of the collections, as
+  they are written.
+- Up to 15 collections can be joined to the first.
+
+The order in which they are written does not affect the speed. AUREX picks one, and for each
+join either looks records up or reads them once into memory. `EXPLAIN` shows which. Joining
+two large collections on something other than `=` compares every pair, which is slow.
 
 ### Totals and groups
 
@@ -273,9 +356,40 @@ Each comes with the relation that led to it, as `from` and `to`.
 ## Conditions
 
 `=`, `!=`, `<`, `<=`, `>`, `>=`, `CONTAINS "text"` (ignores case), `IS NULL`,
-`IS NOT NULL`, `AND`, `OR`, `NOT` and parentheses. As in SQL, comparing with a
+`IS NOT NULL`, `STARTS WITH "text"`, `ENDS WITH "text"`, `LIKE "pattern"` (ignores case; `%`
+stands for any text and `_` for one character), `IN (v, ...)`, `BETWEEN a AND b`, `AND`, `OR`,
+`NOT` and parentheses. `NOT` can also go before `IN`, `BETWEEN` and `LIKE`.
+
+For records, the first six can compare a field with another: `WHERE shipped < paid`. A name
+there is a field, so text needs its quotes. Both must have the same type, or be numbers.
+A `DECIMAL` cannot be compared with a `FLOAT`, which would not be exact.
+ As in SQL, comparing with a
 missing value is neither true nor false, so the row is not selected, even under
 `NOT`.
+
+## Actions outside the database
+
+```
+START ACTION "name" FOR t7 [AGAIN]
+FINISH ACTION "name" FOR t7 [RESULT "text"]
+FAIL ACTION "name" FOR t7 [BECAUSE "why"]
+INSPECT ACTIONS [FOR t7]
+```
+
+These keep a resumed task from repeating what it did outside, such as sending an email.
+The session must have resumed the task. `START ACTION` returns one row, and the action may
+be done only if `perform` is true:
+
+| `state` | `perform` | Meaning |
+|---|---|---|
+| `started` | true | It is new, or failed before. Do it, then use `FINISH ACTION` or `FAIL ACTION` |
+| `finished` | false | It was done. `result` has what was saved |
+| `unsure` | false | It was started and never ended, so it may or may not have happened. Find out, then use `FINISH ACTION`, or `AGAIN` to repeat it |
+
+`key` is the same for every attempt at an action and unique to it. Pass it to services that
+take an idempotency key, and repeating is harmless. `START ACTION` cannot be used inside
+`BEGIN`, since it must be saved before you act. The others can, for example with
+`CHECKPOINT`.
 
 ## Access
 
@@ -304,10 +418,32 @@ every session over the network or MCP. `INSPECT AGENTS` shows tokens and limits.
 read and write. The folder must be empty or not exist, and is on the server's computer.
 Open the copy like any database. It includes tokens, and is encrypted if the database is.
 
+## Saving space
+
+### Pruning history
+
+Every version of a claim is kept. `PRUNE HISTORY BEFORE "2026-01-01"` gives up those that had
+been replaced by then. Claims, branches and merges stay exactly as they are. What is lost is
+`AS OF` an earlier time, which is refused from then on, and part of `HISTORY`. Each claim
+keeps its first version, so who made it and when stays known. It cannot be undone, and is
+refused in a session that is locked to an agent.
+
+### Making the file smaller
+
+Space that is no longer used is used again, but the file does not shrink by itself. While
+nothing has the database open:
+
+```
+aurex-cli -db DIR compact
+```
+
+It writes a full copy beside the database and then swaps them in one step, so an interruption
+leaves the database as it was. It needs that much free space meanwhile.
+
 ## Inspecting
 
 `INSPECT` followed by `AGENTS`, `BRANCHES`, `TASKS`, `CONFLICTS`, `DECISIONS`,
-`SOURCES`, `COLLECTIONS`, `GRAPH`, `ENTITIES`, `ROUTER`, or `DATABASE`, which verifies the whole of storage.
+`SOURCES`, `COLLECTIONS`, `GRAPH`, `ENTITIES`, `ROUTER`, `MODEL`, or `DATABASE`, which verifies the whole of storage.
 
 `INSPECT ENTITIES` lists what the relations connect, with the most connected first, up to
 1,000.

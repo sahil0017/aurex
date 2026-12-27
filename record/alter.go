@@ -13,7 +13,10 @@ import (
 // Alter adds, renames or drops a field. It returns the records whose content changed,
 // which includes the name of a field that has a value.
 func Alter(tx *engine.Tx, q aql.AlterCollection) ([]aql.RecordRef, error) {
-	t, err := open(tx, q.Collection)
+	if err := settled(tx, q.Collection); err != nil {
+		return nil, err
+	}
+	t, err := open(tx, Main, q.Collection)
 	if err != nil {
 		return nil, err
 	}
@@ -91,13 +94,15 @@ func Alter(tx *engine.Tx, q aql.AlterCollection) ([]aql.RecordRef, error) {
 			return nil, err
 		}
 	}
-	var made *engine.Collection
+	var made *layer
 	var x *Index
 	if newIndex != "" {
 		x = m.index(newIndex)
-		if made, err = tx.CreateCollection(m.indexName(x)); err != nil {
+		c, err := tx.CreateCollection(m.indexName(x))
+		if err != nil {
 			return nil, err
 		}
+		made = &layer{tx: tx, name: m.indexName(x), branch: Main, c: c, raw: true}
 	}
 	// Read everything before writing, since writing moves what is being read.
 	type write struct{ k, b []byte }
@@ -116,7 +121,7 @@ func Alter(tx *engine.Tx, q aql.AlterCollection) ([]aql.RecordRef, error) {
 		}
 		r := change(old)
 		if made != nil {
-			if err := addEntry(made, x, m.positions(x), r, bytes.Clone(k)); err != nil {
+			if err := m.addEntry(made, x, m.positions(x), r, bytes.Clone(k)); err != nil {
 				return err
 			}
 		}
@@ -132,7 +137,7 @@ func Alter(tx *engine.Tx, q aql.AlterCollection) ([]aql.RecordRef, error) {
 		return nil, fmt.Errorf("field %s is NOT NULL, so existing records need a value: add FILL and one", aql.Name(name))
 	}
 	for _, w := range writes {
-		if err := t.c.Update(w.k, w.b); err != nil {
+		if err := t.c.c.Update(w.k, w.b); err != nil {
 			return nil, err
 		}
 	}
@@ -168,7 +173,7 @@ func (t *table) addField(s *Schema, q aql.AlterCollection) (aql.Value, error) {
 	if fill.V == nil {
 		return fill, nil
 	}
-	if _, err := o.c.Look(key(fill)); errors.Is(err, engine.ErrNotFound) {
+	if _, err := o.c.Look(o.key(fill)); errors.Is(err, engine.ErrNotFound) {
 		return fill, fmt.Errorf("%s does not exist", aql.RecordRef{Collection: o.Name, Key: fill})
 	} else if err != nil {
 		return fill, err

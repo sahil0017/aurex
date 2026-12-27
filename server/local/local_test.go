@@ -152,13 +152,16 @@ func TestAbandonedTransactionsEnd(t *testing.T) {
 		t.Fatal("still in a transaction")
 	}
 	do(t, a, `REMEMBER kept.d = 1`) // usable again
+	do(t, a, `BEGIN CONCURRENT; REMEMBER kept.g = 1`)
+	time.Sleep(3 * s.IdleTransaction) // nobody waits for this one, so it may take longer
+	do(t, a, `COMMIT`)
 
 	s.IdleTransaction = time.Hour
 	c := dial(t, dir, "user", false)
 	do(t, c, `BEGIN; REMEMBER lost.e = 1`)
 	c.Close() // disconnecting rolls back at once
 	do(t, b, `REMEMBER kept.f = 1`)
-	if out := do(t, b, `RECALL *`); strings.Contains(out, "lost") || !strings.Contains(out, "3 claims") {
+	if out := do(t, b, `RECALL *`); strings.Contains(out, "lost") || !strings.Contains(out, "4 claims") {
 		t.Fatal(out)
 	}
 }

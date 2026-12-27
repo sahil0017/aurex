@@ -11,6 +11,7 @@ import (
 	"github.com/sahil0017/aurex/core/engine"
 	"github.com/sahil0017/aurex/internal/kv"
 	"github.com/sahil0017/aurex/query/aql"
+	"github.com/sahil0017/aurex/record"
 )
 
 const (
@@ -39,7 +40,16 @@ func Init(tx *engine.Tx, now time.Time) error {
 		return err
 	}
 	_, ok, err := kv.Get[Branch](tx, kv.Branches, Main)
-	if err != nil || ok {
+	if err != nil {
+		return err
+	}
+	if ok { // open branches from before records had them start from the records as they are
+		all, err := Branches(tx)
+		for _, b := range all {
+			if err == nil && b.State == Open && b.Name != Main {
+				err = record.Fork(tx, b.Name, b.Parent)
+			}
+		}
 		return err
 	}
 	return kv.Put(tx, kv.Branches, Main, Branch{Name: Main, State: Open, At: now.UTC()})
@@ -89,6 +99,9 @@ func CreateBranch(tx *engine.Tx, name, parent, agent string, now time.Time) erro
 	if err != nil {
 		return err
 	}
+	if err := record.Fork(tx, name, parent); err != nil {
+		return err
+	}
 	return kv.Put(tx, kv.Branches, name, Branch{name, parent, s.Seq, agent, Open, s.At})
 }
 
@@ -106,6 +119,9 @@ func closeBranch(tx *engine.Tx, b Branch, state string) error {
 			return fmt.Errorf("branch %s still has an open branch, %s", aql.Name(b.Name), aql.Name(c.Name))
 		}
 	}
+	if err := record.Close(tx, b.Name, b.Parent); err != nil {
+		return err
+	}
 	b.State = state
 	return kv.Put(tx, kv.Branches, b.Name, b)
 }
@@ -121,7 +137,7 @@ func DiscardBranch(tx *engine.Tx, name string) (parent string, err error) {
 // Conflict is a reason a branch's claim cannot simply be merged.
 type Conflict struct {
 	Claim, Other string
-	Kind         string // "edit", "contradiction" or "premise"
+	Kind         string // "edit", "contradiction", "premise" or "record"
 	Text         string
 }
 
@@ -265,21 +281,37 @@ func describe(v *Version) string {
 }
 
 // PreviewMerge returns the claims a merge would write and what would stop it.
-func PreviewMerge(tx *engine.Tx, name string, now time.Time) ([]*Assessment, []Conflict, error) {
+func PreviewMerge(tx *engine.Tx, name string, now time.Time) ([]*Assessment, []record.Change, []Conflict, error) {
 	m, err := newMerge(tx, name, now)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
+	}
+	changes, rcs, err := m.records()
+	if err != nil {
+		return nil, nil, nil, err
 	}
 	var out []*Assessment
 	for _, id := range m.ids {
 		a, err := m.src.Assess(id)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		out = append(out, a)
 	}
 	c, err := m.conflicts()
-	return out, c, err
+	return out, changes, append(c, rcs...), err
+}
+
+// records returns what the branch did to records, and which of it conflicts.
+func (m *merge) records() ([]record.Change, []Conflict, error) {
+	changes, err := record.Changes(m.src.tx, m.b.Name, m.b.Parent)
+	var out []Conflict
+	for _, c := range changes {
+		if c.Conflict != "" {
+			out = append(out, Conflict{Kind: "record", Text: c.Conflict})
+		}
+	}
+	return changes, out, err
 }
 
 // MergeResult reports what a merge did.
@@ -288,6 +320,8 @@ type MergeResult struct {
 	Merged     []string
 	Skipped    []string // branch claims dropped in favour of the parent
 	Superseded []string // parent claims invalidated in favour of the branch
+	Records    []aql.RecordRef
+	Dropped    int // changes to records dropped, at least in part, in favour of the parent
 }
 
 // MergeBranch moves a branch's changes to its parent and closes it. With prefer
@@ -305,7 +339,11 @@ func MergeBranch(tx *engine.Tx, name, prefer, agent string, now time.Time) (*Mer
 	superseded := map[string]string{}
 	switch prefer {
 	case "":
-		if len(cs) > 0 {
+		_, rcs, err := m.records()
+		if err != nil {
+			return nil, err
+		}
+		if cs = append(cs, rcs...); len(cs) > 0 {
 			return nil, &MergeConflict{cs}
 		}
 	case "BRANCH":
@@ -330,6 +368,10 @@ func MergeBranch(tx *engine.Tx, name, prefer, agent string, now time.Time) (*Mer
 		}
 	}
 
+	// Records first, so that claims are judged by them as merged.
+	if res.Records, res.Dropped, err = record.Merge(tx, name, m.b.Parent, prefer == "BRANCH"); err != nil {
+		return nil, err
+	}
 	w, err := NewWriter(tx, m.b.Parent, agent, now)
 	if err != nil {
 		return nil, err

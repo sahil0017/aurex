@@ -8,7 +8,7 @@ Start with the first. The others stand on their own, and need only Docker.
 | [A Python app in Docker](2-python-app.md) | A small shop with transactions and error handling |
 | [An agent you can review](3-review-an-agent.md) | A sandboxed agent, a merge with a contradiction, and trust in sources |
 | [A worker that survives a crash](4-crash-safe-worker.md) | Findings and progress saved together |
-| [Search by meaning](5-search-by-meaning.md) | Embeddings from your own model |
+| [Search by meaning](5-search-by-meaning.md) | Plain text through a local model, or your own embeddings |
 | [Protect your data](6-protect-your-data.md) | Schemas, unique values, references and transactions |
 
 Ids such as `k1` may differ from those shown: use the ones that AUREX prints.

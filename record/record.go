@@ -11,9 +11,7 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
-	"sort"
 	"strings"
-	"time"
 
 	"github.com/sahil0017/aurex/core/engine"
 	"github.com/sahil0017/aurex/internal/kv"
@@ -26,10 +24,12 @@ type Schema struct {
 	Name    string
 	Fields  []aql.Field
 	Indexes []Index `json:",omitempty"`
+	Format  int     `json:",omitempty"` // see keyFormat
 }
 
-// Index orders records by some fields. Its entries are the encoded fields and the
-// primary key, holding the primary key.
+// Index orders records by some fields. Its entries are the encoded fields and then the
+// primary key. They hold nothing, or in databases from before data format 2, the primary
+// key again.
 type Index struct {
 	Name   string
 	Fields []string
@@ -114,28 +114,33 @@ func parseMeta(b []byte) (*meta, error) {
 type table struct {
 	*meta
 	tx      *engine.Tx
-	c       *engine.Collection
-	indexed []*engine.Collection // by index, once used
+	branch  string
+	c       *layer
+	indexed []*layer // by index, once used
 }
 
-// open remembers tables in the transaction. saveSchema and Drop forget them.
-func open(tx *engine.Tx, name string) (*table, error) {
-	if t, ok := tx.Memo[prefix+name].(*table); ok {
+// open remembers tables in the transaction. saveSchema, Drop, Fork and Close forget them.
+func open(tx *engine.Tx, branch, name string) (*table, error) {
+	at := prefix + name
+	if branch != Main {
+		at = ownName(branch, at)
+	}
+	if t, ok := tx.Memo[at].(*table); ok {
 		return t, nil
 	}
 	m, err := findMeta(tx, name)
 	if err != nil {
 		return nil, err
 	}
-	c, err := tx.Collection(m.records)
+	c, err := newLayer(tx, branch, m.records)
 	if err != nil {
 		return nil, err
 	}
-	t := &table{meta: m, tx: tx, c: c}
+	t := &table{meta: m, tx: tx, branch: branch, c: c}
 	if tx.Memo == nil {
 		tx.Memo = map[string]any{}
 	}
-	tx.Memo[m.records] = t
+	tx.Memo[at] = t
 	return t, nil
 }
 
@@ -164,12 +169,12 @@ func saveSchema(tx *engine.Tx, s Schema) error {
 }
 
 // entriesOf returns the collection holding the entries of index i.
-func (t *table) entriesOf(i int) (*engine.Collection, error) {
+func (t *table) entriesOf(i int) (*layer, error) {
 	if t.indexed == nil {
-		t.indexed = make([]*engine.Collection, len(t.entries))
+		t.indexed = make([]*layer, len(t.entries))
 	}
 	if t.indexed[i] == nil {
-		c, err := t.tx.Collection(t.entries[i])
+		c, err := newLayer(t.tx, t.branch, t.entries[i])
 		if err != nil {
 			return nil, err
 		}
@@ -183,7 +188,7 @@ func (t *table) follow(f *aql.Field) (*table, error) {
 	if f.References == t.Name {
 		return t, nil
 	}
-	return open(t.tx, f.References)
+	return open(t.tx, t.branch, f.References)
 }
 
 // resolve finds the field at the end of a path such as customer.region.name.
@@ -206,10 +211,12 @@ func (t *table) resolve(path string) (*aql.Field, error) {
 func Create(tx *engine.Tx, q aql.CreateCollection) error {
 	if _, ok, err := kv.Get[Schema](tx, kv.Schemas, q.Name); err != nil {
 		return err
+	} else if ok && q.IfMissing {
+		return nil
 	} else if ok {
 		return fmt.Errorf("collection %s already exists", aql.Name(q.Name))
 	}
-	s := Schema{Name: q.Name, Fields: q.Fields}
+	s := Schema{Name: q.Name, Fields: q.Fields, Format: keyFormat}
 	keys, seen := 0, map[string]bool{}
 	for _, f := range q.Fields {
 		if seen[f.Name] {
@@ -218,7 +225,7 @@ func Create(tx *engine.Tx, q aql.CreateCollection) error {
 		seen[f.Name] = true
 		if f.PrimaryKey {
 			keys++
-			if f.Type == "FLOAT" || f.Type == "BOOL" {
+			if f.Type == "FLOAT" || f.Type == "BOOL" || f.Type == "DECIMAL" {
 				return fmt.Errorf("a %s field cannot be the primary key", f.Type)
 			}
 		}
@@ -232,7 +239,7 @@ func Create(tx *engine.Tx, q aql.CreateCollection) error {
 		}
 		target := newMeta(s)
 		if f.References != q.Name {
-			t, err := open(tx, f.References)
+			t, err := open(tx, Main, f.References)
 			if err != nil {
 				return fmt.Errorf("field %s: %w", aql.Name(f.Name), err)
 			}
@@ -240,6 +247,9 @@ func Create(tx *engine.Tx, q aql.CreateCollection) error {
 		}
 		if err := checkReference(&f, target); err != nil {
 			return err
+		}
+		if to := q.Targets[f.Name]; to != "" && to != target.primary().Name {
+			return fmt.Errorf("field %s: a reference is to the primary key of %s, which is %s, not %s", aql.Name(f.Name), aql.Name(f.References), aql.Name(target.primary().Name), aql.Name(to))
 		}
 		s.Indexes = append(s.Indexes, Index{Name: refIndex(f.Name), Fields: []string{f.Name}, Reference: true})
 	}
@@ -251,15 +261,27 @@ func Create(tx *engine.Tx, q aql.CreateCollection) error {
 			return err
 		}
 	}
-	return saveSchema(tx, s)
+	if err := saveSchema(tx, s); err != nil {
+		return err
+	}
+	for _, fields := range q.Unique {
+		x := aql.CreateIndex{Name: "unique_" + plain(strings.Join(fields, "_")), Collection: q.Name, Fields: fields, Unique: true}
+		if err := CreateIndex(tx, x); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func Drop(tx *engine.Tx, name string) error {
-	t, err := open(tx, name)
+	if err := settled(tx, name); err != nil {
+		return err
+	}
+	t, err := open(tx, Main, name)
 	if err != nil {
 		return err
 	}
-	refs, err := referrers(tx, name)
+	refs, err := referrers(t)
 	if err != nil {
 		return err
 	}
@@ -285,7 +307,10 @@ func Drop(tx *engine.Tx, name string) error {
 }
 
 func CreateIndex(tx *engine.Tx, q aql.CreateIndex) error {
-	t, err := open(tx, q.Collection)
+	if err := settled(tx, q.Collection); err != nil {
+		return err
+	}
+	t, err := open(tx, Main, q.Collection)
 	if err != nil {
 		return err
 	}
@@ -301,10 +326,11 @@ func CreateIndex(tx *engine.Tx, q aql.CreateIndex) error {
 		}
 	}
 	x := Index{Name: q.Name, Fields: q.Fields, Unique: q.Unique}
-	c, err := tx.CreateCollection(t.indexName(&x))
+	made, err := tx.CreateCollection(t.indexName(&x))
 	if err != nil {
 		return err
 	}
+	c := &layer{tx: tx, name: t.indexName(&x), branch: Main, c: made, raw: true}
 	var rows []Row
 	columns := t.positions(&x)
 	err = t.c.Each(nil, nil, func(k, b []byte) error {
@@ -315,7 +341,7 @@ func CreateIndex(tx *engine.Tx, q aql.CreateIndex) error {
 		if x.Unique {
 			rows = append(rows, r)
 		}
-		return addEntry(c, &x, columns, r, k)
+		return t.addEntry(c, &x, columns, r, k)
 	})
 	if err != nil {
 		return err
@@ -331,7 +357,10 @@ func CreateIndex(tx *engine.Tx, q aql.CreateIndex) error {
 }
 
 func DropIndex(tx *engine.Tx, q aql.DropIndex) error {
-	t, err := open(tx, q.Collection)
+	if err := settled(tx, q.Collection); err != nil {
+		return err
+	}
+	t, err := open(tx, Main, q.Collection)
 	if err != nil {
 		return err
 	}
@@ -362,6 +391,9 @@ const timestampFormat = "2006-01-02T15:04:05.000000000Z"
 
 // coerce converts a literal to a field's stored form.
 func coerce(f *aql.Field, v aql.Value) (aql.Value, error) {
+	if f.Type == "DECIMAL" && v.V != nil {
+		return coerceDecimal(f, v)
+	}
 	switch x := v.V.(type) {
 	case nil:
 		return v, nil
@@ -397,6 +429,26 @@ func coerce(f *aql.Field, v aql.Value) (aql.Value, error) {
 		}
 	}
 	return v, fmt.Errorf("field %s is %s and cannot hold %s", aql.Name(f.Name), f.Type, v)
+}
+
+func coerceDecimal(f *aql.Field, v aql.Value) (aql.Value, error) {
+	d, err := aql.ToDecimal(v)
+	if err != nil {
+		return v, fmt.Errorf("field %s is %s: %w", aql.Name(f.Name), f.TypeName(), err)
+	}
+	out, ok := d.To(f.Places)
+	if !ok || out.Units >= pow10(f.Digits) || out.Units <= -pow10(f.Digits) {
+		return v, fmt.Errorf("field %s is %s and cannot hold %s exactly", aql.Name(f.Name), f.TypeName(), v)
+	}
+	return aql.Value{V: out}, nil
+}
+
+func pow10(n uint8) int64 {
+	out := int64(1)
+	for range n {
+		out *= 10
+	}
+	return out
 }
 
 // arrange puts named values in the order of the fields.
@@ -435,8 +487,8 @@ func (m *meta) ref(r Row) aql.RecordRef {
 	return aql.RecordRef{Collection: m.Name, Key: r[m.pk]}
 }
 
-func addEntry(c *engine.Collection, x *Index, columns []int, r Row, k []byte) error {
-	if err := c.PutLater(append(entry(columns, r), k...), k); err != nil {
+func (m *meta) addEntry(c *layer, x *Index, columns []int, r Row, k []byte) error {
+	if err := c.PutLater(append(m.entry(columns, r), k...), nil); err != nil {
 		return fmt.Errorf("index %s: %w", aql.Name(x.Name), err)
 	}
 	return nil
@@ -448,7 +500,7 @@ func (t *table) store(old, new Row) error {
 	if is == nil {
 		is = old
 	}
-	k := key(is[t.pk])
+	k := t.key(is[t.pk])
 	switch {
 	case new == nil:
 		if err := t.c.Delete(k); err != nil {
@@ -471,7 +523,7 @@ func (t *table) store(old, new Row) error {
 	}
 	for i := range t.Indexes {
 		x, columns := &t.Indexes[i], t.columns[i]
-		if old != nil && new != nil && bytes.Equal(entry(columns, old), entry(columns, new)) {
+		if old != nil && new != nil && bytes.Equal(t.entry(columns, old), t.entry(columns, new)) {
 			continue
 		}
 		c, err := t.entriesOf(i)
@@ -479,12 +531,12 @@ func (t *table) store(old, new Row) error {
 			return err
 		}
 		if old != nil {
-			if err := c.Delete(append(entry(columns, old), k...)); err != nil {
+			if err := c.Delete(append(t.entry(columns, old), k...)); err != nil {
 				return fmt.Errorf("%w: index %s of %s: %v", engine.ErrCorrupt, x.Name, t.Name, err)
 			}
 		}
 		if new != nil {
-			if err := addEntry(c, x, columns, new, k); err != nil {
+			if err := t.addEntry(c, x, columns, new, k); err != nil {
 				return err
 			}
 		}
@@ -494,15 +546,16 @@ func (t *table) store(old, new Row) error {
 
 // checkUnique looks for another record with the same values. As in SQL, missing
 // values do not count as the same.
-func (t *table) checkUnique(c *engine.Collection, x *Index, columns []int, r Row) error {
+func (t *table) checkUnique(c *layer, x *Index, columns []int, r Row) error {
 	for _, f := range columns {
 		if r[f].V == nil {
 			return nil
 		}
 	}
-	me := key(r[t.pk])
-	s := startingWith(entry(columns, r))
-	return c.Each(s.start, s.end, func(_, k []byte) error {
+	me := t.key(r[t.pk])
+	s := startingWith(t.entry(columns, r))
+	return c.Each(s.start, s.end, func(e, _ []byte) error {
+		k := t.primaryIn(columns, e)
 		if bytes.Equal(k, me) {
 			return nil
 		}
@@ -543,7 +596,7 @@ func (t *table) validate(rows []Row) error {
 			if v.V == nil || known[v.V] {
 				continue
 			}
-			if _, err := o.c.Look(key(v)); errors.Is(err, engine.ErrNotFound) {
+			if _, err := o.c.Look(o.key(v)); errors.Is(err, engine.ErrNotFound) {
 				return fmt.Errorf("%s has %s = %s, but %s does not exist", t.ref(r), aql.Name(f.Name), v, aql.RecordRef{Collection: o.Name, Key: v})
 			} else if err != nil {
 				return err
@@ -574,8 +627,8 @@ func (t *table) validate(rows []Row) error {
 	return nil
 }
 
-func Insert(tx *engine.Tx, q aql.Insert) (int, error) {
-	t, err := open(tx, q.Collection)
+func Insert(tx *engine.Tx, branch string, q aql.Insert) (int, error) {
+	t, err := open(tx, branch, q.Collection)
 	if err != nil {
 		return 0, err
 	}
@@ -609,7 +662,17 @@ func prepare(e aql.Expr, resolve func(path string) (*aql.Field, error)) error {
 		if err != nil || c.Op == "IS NULL" {
 			return err
 		}
-		if c.Op == "CONTAINS" || c.Op == "STARTS WITH" || c.Op == "ENDS WITH" {
+		if c.Other != "" {
+			o, err := resolve(c.Other)
+			if err != nil {
+				if !strings.Contains(c.Other, aql.PathSep) {
+					err = fmt.Errorf("%w; if it is text, put it in quotes", err)
+				}
+				return err
+			}
+			return comparable(c, f, o)
+		}
+		if c.Op == "CONTAINS" || c.Op == "STARTS WITH" || c.Op == "ENDS WITH" || c.Op == "LIKE" {
 			if f.Type != "TEXT" {
 				return fmt.Errorf("%s needs a TEXT field, and %s is %s", c.Op, aql.Name(f.Name), f.Type)
 			}
@@ -618,9 +681,30 @@ func prepare(e aql.Expr, resolve func(path string) (*aql.Field, error)) error {
 		if _, ok := c.Value.V.(float64); ok && f.Type == "INT" {
 			return nil // comparing an integer field with 1.5 is meaningful
 		}
+		if f.Type == "DECIMAL" { // as is comparing with more places, or a larger number
+			d, err := aql.ToDecimal(c.Value)
+			if err != nil {
+				return fmt.Errorf("field %s is %s: %w", aql.Name(f.Name), f.TypeName(), err)
+			}
+			if same, ok := d.To(f.Places); ok {
+				d = same
+			}
+			c.Value = aql.Value{V: d}
+			return nil
+		}
 		c.Value, err = coerce(f, c.Value)
 		return err
 	})
+}
+
+// comparable checks that two fields can be compared exactly.
+func comparable(c *aql.Comparison, a, b *aql.Field) error {
+	exact := func(f *aql.Field) bool { return f.Type == "INT" || f.Type == "DECIMAL" }
+	numbers := func(a, b *aql.Field) bool { return a.Type == "INT" && b.Type == "FLOAT" }
+	if a.Type == b.Type || exact(a) && exact(b) || numbers(a, b) || numbers(b, a) {
+		return nil
+	}
+	return fmt.Errorf("cannot compare %s, which is %s, with %s, which is %s", aql.PathName(c.Field), a.TypeName(), aql.PathName(c.Other), b.TypeName())
 }
 
 // lookup reads fields through references, remembering the records it has read.
@@ -680,7 +764,7 @@ func (p *path) follow(v aql.Value) (aql.Value, error) {
 	l := p.via
 	o, ok := l.rows[v.V]
 	if !ok {
-		b, err := l.t.c.Look(key(v))
+		b, err := l.t.c.Look(l.t.key(v))
 		if err != nil {
 			return v, fmt.Errorf("%w: %s: %v", engine.ErrCorrupt, aql.RecordRef{Collection: l.t.Name, Key: v}, err)
 		}
@@ -698,181 +782,20 @@ func (p *path) follow(v aql.Value) (aql.Value, error) {
 	return p.next.get(o)
 }
 
-type find struct {
-	q                aql.Find
-	t                *table
-	fields           []string
-	plan             *plan
-	groups           *groups // if the results are totals
-	sorted, returned int
-	sort             time.Duration
-}
-
-func newFind(tx *engine.Tx, q aql.Find) (*find, error) {
-	t, err := open(tx, q.Collection)
-	if err != nil {
-		return nil, err
-	}
-	f := &find{q: q, t: t, fields: q.Fields}
-	if len(q.Fields) == 0 {
-		for _, x := range t.Fields {
-			f.fields = append(f.fields, x.Name)
-		}
-	}
-	if grouped(q) {
-		if f.groups, err = newGroups(t, q); err != nil {
-			return nil, err
-		}
-	}
-	check := f.fields
-	if f.groups != nil {
-		check = nil // done
-	}
-	if q.OrderBy != "" && f.groups == nil {
-		check = append(check[:len(check):len(check)], q.OrderBy)
-	}
-	for _, x := range check {
-		if _, err := t.resolve(x); err != nil {
-			return nil, err
-		}
-	}
-	if err := t.prepare(q.Where); err != nil {
-		return nil, err
-	}
-	want := 0
-	if q.Limit > 0 && q.OrderBy == "" && f.groups == nil {
-		want = q.Offset + q.Limit
-	}
-	f.plan, err = t.plan(q.Where, want)
-	return f, err
-}
-
-func (f *find) run() ([][]any, error) {
-	if f.groups != nil {
-		return f.runGroups()
-	}
-	type item struct {
-		r  Row
-		by aql.Value
-	}
-	var items []item
-	look := f.plan.look
-	var by *path
-	if f.q.OrderBy != "" {
-		var err error
-		if by, err = look.path(f.q.OrderBy); err != nil {
-			return nil, err
-		}
-	}
-	paths := make([]*path, len(f.fields))
-	for i, name := range f.fields {
-		var err error
-		if paths[i], err = look.path(name); err != nil {
-			return nil, err
-		}
-	}
-	want := make([]bool, len(f.t.Fields))
-	for _, p := range paths {
-		want[p.at] = true
-	}
-	if by != nil {
-		want[by.at] = true
-	}
-	if n := len(f.plan.found); n > 0 {
-		items = make([]item, 0, n)
-	}
-	width := len(f.t.Fields)
-	space := make(Row, max(1, len(f.plan.found))*width)
-	made := width
-	err := f.plan.run(func(b []byte) error {
-		if len(space) < width {
-			made = min(2*made, 64*width)
-			space = make(Row, made)
-		}
-		r, err := f.t.pick(space[:width:width], b, want)
-		space = space[width:]
-		if err != nil {
-			return err
-		}
-		it := item{r: r}
-		if by != nil {
-			if it.by, err = by.get(r); err != nil {
-				return err
-			}
-		}
-		items = append(items, it)
-		if f.q.OrderBy == "" && f.q.Limit > 0 && len(items) == f.q.Limit+f.q.Offset {
-			return engine.ErrStop
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	if f.q.OrderBy != "" {
-		start := time.Now()
-		sort.SliceStable(items, func(i, j int) bool {
-			a, b := items[i].by, items[j].by
-			if f.q.Desc {
-				a, b = b, a
-			}
-			return less(a, b)
-		})
-		f.sorted, f.sort = len(items), time.Since(start)
-	}
-	items = items[min(f.q.Offset, len(items)):]
-	if f.q.Limit > 0 && len(items) > f.q.Limit {
-		items = items[:f.q.Limit]
-	}
-	f.returned = len(items)
-	if len(items) == 0 {
-		return nil, nil
-	}
-	out := make([][]any, len(items))
-	cells := make([]any, len(items)*len(paths))
-	for j, it := range items {
-		row := cells[:len(paths):len(paths)]
-		cells = cells[len(paths):]
-		for i, p := range paths {
-			v, err := p.get(it.r)
-			if err != nil {
-				return nil, err
-			}
-			row[i] = v.V
-		}
-		out[j] = row
-	}
-	return out, nil
-}
-
 // less orders values, with missing ones lowest.
-func less(a, b aql.Value) bool {
-	if a.V == nil || b.V == nil {
-		return a.V == nil && b.V != nil
+func less(a, b aql.Value) bool { return order(a, b) < 0 }
+
+func order(a, b aql.Value) int {
+	switch {
+	case a.V == nil && b.V == nil:
+		return 0
+	case a.V == nil:
+		return -1
+	case b.V == nil:
+		return 1
 	}
 	n, _ := aql.Compare(a, b)
-	return n < 0
-}
-
-// Find returns the names of the results and the matching rows.
-func Find(tx *engine.Tx, q aql.Find) ([]string, [][]any, error) {
-	f, err := newFind(tx, q)
-	if err != nil {
-		return nil, nil, err
-	}
-	rows, err := f.run()
-	names := make([]string, 0, len(f.fields))
-	for i, p := range f.fields {
-		switch _, _, total := aql.SplitAggregate(p); {
-		case q.As != nil && q.As[i] != "":
-			names = append(names, q.As[i])
-		case total:
-			names = append(names, aql.PathName(p))
-		default:
-			names = append(names, strings.ReplaceAll(p, aql.PathSep, "."))
-		}
-	}
-	return names, rows, err
+	return n
 }
 
 // matching collects before anything is changed, so that changes cannot affect
@@ -895,8 +818,8 @@ func (t *table) matching(where aql.Expr) ([]Row, error) {
 }
 
 // Update returns the records it wrote.
-func Update(tx *engine.Tx, q aql.Update) ([]aql.RecordRef, error) {
-	t, err := open(tx, q.Collection)
+func Update(tx *engine.Tx, branch string, q aql.Update) ([]aql.RecordRef, error) {
+	t, err := open(tx, branch, q.Collection)
 	if err != nil {
 		return nil, err
 	}
@@ -938,8 +861,9 @@ type referrer struct {
 }
 
 // referrers lists the fields that refer to a collection.
-func referrers(tx *engine.Tx, name string) ([]referrer, error) {
-	all, err := List(tx)
+func referrers(to *table) ([]referrer, error) {
+	name := to.Name
+	all, err := List(to.tx)
 	if err != nil {
 		return nil, err
 	}
@@ -948,7 +872,7 @@ func referrers(tx *engine.Tx, name string) ([]referrer, error) {
 		if !slices.ContainsFunc(s.Fields, func(f aql.Field) bool { return f.References == name }) {
 			continue
 		}
-		t, err := open(tx, s.Name)
+		t, err := open(to.tx, to.branch, s.Name)
 		if err != nil {
 			return nil, err
 		}
@@ -972,8 +896,8 @@ type Removed struct {
 	Changed                    []aql.RecordRef
 }
 
-func Remove(tx *engine.Tx, q aql.Remove) (*Removed, error) {
-	t, err := open(tx, q.Collection)
+func Remove(tx *engine.Tx, branch string, q aql.Remove) (*Removed, error) {
+	t, err := open(tx, branch, q.Collection)
 	if err != nil {
 		return nil, err
 	}
@@ -997,7 +921,7 @@ func Remove(tx *engine.Tx, q aql.Remove) (*Removed, error) {
 		b := todo[0]
 		var gone []Row
 		for _, r := range b.rows {
-			if _, err := b.t.c.Look(key(b.t.ref(r).Key)); errors.Is(err, engine.ErrNotFound) {
+			if _, err := b.t.c.Look(b.t.key(b.t.ref(r).Key)); errors.Is(err, engine.ErrNotFound) {
 				continue // reached by two routes
 			} else if err != nil {
 				return nil, err
@@ -1011,7 +935,7 @@ func Remove(tx *engine.Tx, q aql.Remove) (*Removed, error) {
 		if len(gone) == 0 {
 			continue
 		}
-		refs, err := referrers(tx, b.t.Name)
+		refs, err := referrers(b.t)
 		if err != nil {
 			return nil, err
 		}
@@ -1061,8 +985,8 @@ func Remove(tx *engine.Tx, q aql.Remove) (*Removed, error) {
 
 // Get returns a record as text and a revision that changes with its content. The
 // reference is returned in stored form. ok is false if there is no such record.
-func Get(tx *engine.Tx, ref aql.RecordRef) (full aql.RecordRef, content, rev string, ok bool, err error) {
-	t, err := open(tx, ref.Collection)
+func Get(tx *engine.Tx, branch string, ref aql.RecordRef) (full aql.RecordRef, content, rev string, ok bool, err error) {
+	t, err := open(tx, branch, ref.Collection)
 	if err != nil {
 		return ref, "", "", false, err
 	}
@@ -1072,7 +996,7 @@ func Get(tx *engine.Tx, ref aql.RecordRef) (full aql.RecordRef, content, rev str
 	if ref.Key.V == nil {
 		return ref, "", "", false, errors.New("a primary key cannot be NULL")
 	}
-	b, err := t.c.Look(key(ref.Key))
+	b, err := t.c.Look(t.key(ref.Key))
 	if errors.Is(err, engine.ErrNotFound) {
 		return ref, "", "", false, nil
 	}

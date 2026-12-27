@@ -70,6 +70,9 @@ type reply struct {
 
 func (r reply) to(w io.Writer) bool { return json.NewEncoder(w).Encode(r) == nil }
 
+// patience is how many times longer a transaction that nobody waits for may be idle.
+const patience = 20
+
 // Server shares one open database.
 type Server struct {
 	// IdleTransaction is how long a client may leave a transaction open without
@@ -239,10 +242,14 @@ func (s *Server) session(c net.Conn, from io.Reader, ses *aurex.Session) {
 		return
 	}
 	expired := false
+	var limit time.Duration
 	for {
 		var idle <-chan time.Time
 		if ses.InTransaction() {
-			idle = time.After(s.IdleTransaction)
+			if limit = s.IdleTransaction; !ses.Blocking() {
+				limit *= patience
+			}
+			idle = time.After(limit)
 		}
 		select {
 		case <-idle:
@@ -261,7 +268,7 @@ func (s *Server) session(c net.Conn, from io.Reader, ses *aurex.Session) {
 			case expired:
 				// Later statements were meant for the transaction, so run none.
 				expired = false
-				err = fmt.Errorf("the transaction was rolled back after %v without activity; these statements were not run", s.IdleTransaction)
+				err = fmt.Errorf("the transaction was rolled back after %v without activity; these statements were not run", limit)
 			default:
 				rs, err = ses.ExecContext(j.ctx, q.AQL, q.Args)
 			}

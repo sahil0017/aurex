@@ -99,6 +99,9 @@ func (t *table) clock() func() time.Duration {
 
 // usable reports whether index order agrees with how the comparison works.
 func (t *table) usable(c *aql.Comparison) bool {
+	if c.Other != "" {
+		return false
+	}
 	f, err := t.field(c.Field)
 	if err != nil {
 		return false
@@ -107,6 +110,9 @@ func (t *table) usable(c *aql.Comparison) bool {
 	case "=", "IS NULL", "<", "<=", ">", ">=":
 	default:
 		return false
+	}
+	if d, ok := c.Value.V.(aql.Decimal); ok && d.Places != f.Places {
+		return false // it lies between two values the field can have
 	}
 	_, isFloat := c.Value.V.(float64)
 	return !(isFloat && f.Type == "INT")
@@ -158,7 +164,7 @@ func (p *plan) count(limit int) error {
 	if p.index != nil {
 		found = make([][]byte, 0, few+1)
 	}
-	step := func(_, k []byte) error {
+	step := func(k []byte) error {
 		if p.index != nil {
 			found = append(found, k)
 		}
@@ -169,7 +175,7 @@ func (p *plan) count(limit int) error {
 	}
 	var err error
 	if p.index == nil {
-		err = p.t.c.Each(p.byKey.start, p.byKey.end, step)
+		err = p.t.c.Each(p.byKey.start, p.byKey.end, func(k, _ []byte) error { return step(k) })
 	} else {
 		err = p.each(step)
 	}
@@ -185,7 +191,7 @@ func (p *plan) count(limit int) error {
 	case p.index == nil:
 		n, err = p.t.c.Estimate(p.byKey.start, p.byKey.end)
 	case p.via == nil:
-		var x *engine.Collection
+		var x *layer
 		if x, err = p.t.entriesOf(p.entries); err == nil {
 			n, err = x.Estimate(p.within.start, p.within.end)
 		}
@@ -252,7 +258,7 @@ func (t *table) plan(where aql.Expr, want int) (*plan, error) {
 	cs := conjuncts(where, nil)
 	eq, lo, hi := t.bounds(cs, t.primary().Name)
 	if eq != nil && eq.Op == "=" {
-		k := key(eq.Value)
+		k := t.key(eq.Value)
 		return &plan{t: t, where: where, check: where, look: full.look, byKey: &span{k, append(k[:len(k):len(k)], 0)}, estimate: 1,
 			how: func() string { return "look up " + aql.Name(t.Name) + " by primary key: " + eq.String() }}, nil
 	}
@@ -282,11 +288,11 @@ func (t *table) plan(where aql.Expr, want int) (*plan, error) {
 		var s span
 		n := 0
 		if lo != nil {
-			s.start = key(lo.Value)
+			s.start = t.key(lo.Value)
 			n++
 		}
 		if hi != nil {
-			s.end = append(key(hi.Value), 0)
+			s.end = append(t.key(hi.Value), 0)
 			n++
 		}
 		ranges = append(ranges, choice{&plan{t: t, where: where, check: where, look: full.look, byKey: &s,
@@ -301,20 +307,20 @@ func (t *table) plan(where aql.Expr, want int) (*plan, error) {
 		for _, f := range x.Fields {
 			eq, lo, hi := t.bounds(cs, f)
 			if eq != nil {
-				prefix = appendIndexed(prefix, eq.Value)
+				prefix = t.appendField(prefix, eq.Value)
 				used = append(used, eq)
 				s = startingWith(prefix)
 				continue
 			}
 			if lo != nil || hi != nil {
 				ranged = true
-				s = startingWith(append(bytes.Clone(prefix), 1)) // values that are present
+				s = span{append(bytes.Clone(prefix), 1), startingWith(prefix).end} // values that are present
 				if lo != nil {
-					s.start = appendIndexed(bytes.Clone(prefix), lo.Value)
+					s.start = t.appendField(bytes.Clone(prefix), lo.Value)
 					used = append(used, lo)
 				}
 				if hi != nil {
-					s.end = startingWith(appendIndexed(bytes.Clone(prefix), hi.Value)).end
+					s.end = startingWith(t.appendField(bytes.Clone(prefix), hi.Value)).end
 					used = append(used, hi)
 				}
 			}
@@ -364,7 +370,7 @@ func (t *table) through(where aql.Expr, cs []*aql.Comparison, look *lookup, offe
 		var used []*aql.Comparison
 		for _, c := range cs {
 			rest, ok := strings.CutPrefix(c.Field, f.Name+aql.PathSep)
-			if !ok || c.Op == "IS NULL" { // a missing reference makes every field missing
+			if !ok || c.Other != "" || c.Op == "IS NULL" { // a missing reference makes every field missing
 				continue
 			}
 			used = append(used, c)
@@ -471,14 +477,21 @@ func (p *plan) run(fn func(b []byte) error) error {
 	return nil
 }
 
-// each calls fn for each index entry the plan reaches, until it returns ErrStop.
-func (p *plan) each(fn func(entry, k []byte) error) error {
-	x, err := p.t.entriesOf(p.entries)
+// leads calls fn with the primary key in each entry of an index within a range.
+func (t *table) leads(index int, in span, fn func(k []byte) error) error {
+	x, err := t.entriesOf(index)
 	if err != nil {
 		return err
 	}
+	columns := t.columns[index]
+	return x.Each(in.start, in.end, func(e, _ []byte) error { return fn(t.primaryIn(columns, e)) })
+}
+
+// each calls fn with the primary key in each index entry the plan reaches, until it
+// returns ErrStop.
+func (p *plan) each(fn func(k []byte) error) error {
 	if p.via == nil {
-		return x.Each(p.within.start, p.within.end, fn)
+		return p.t.leads(p.entries, p.within, fn)
 	}
 	o := p.via.t
 	return p.via.run(func(b []byte) error {
@@ -486,10 +499,10 @@ func (p *plan) each(fn func(entry, k []byte) error) error {
 		if err != nil {
 			return err
 		}
-		s := startingWith(appendIndexed(nil, id))
+		s := startingWith(p.t.appendField(nil, id))
 		stopped := false
-		err = x.Each(s.start, s.end, func(entry, k []byte) error {
-			err := fn(entry, k)
+		err = p.t.leads(p.entries, s, func(k []byte) error {
+			err := fn(k)
 			stopped = errors.Is(err, engine.ErrStop)
 			return err
 		})
@@ -505,7 +518,7 @@ func (p *plan) keys() ([][]byte, error) {
 	out := p.found
 	if out == nil {
 		took := p.t.clock()
-		err := p.each(func(_, k []byte) error { out = append(out, k); return nil })
+		err := p.each(func(k []byte) error { out = append(out, k); return nil })
 		if err != nil {
 			return nil, err
 		}
@@ -565,7 +578,7 @@ func (p *plan) advice() string {
 			head, rest, isPath := strings.Cut(c.Field, aql.PathSep)
 			if isPath {
 				f, err := q.t.field(head)
-				if err != nil || strings.Contains(rest, aql.PathSep) || c.Op != "=" || far != "" {
+				if err != nil || c.Other != "" || strings.Contains(rest, aql.PathSep) || c.Op != "=" || far != "" {
 					continue
 				}
 				o, err := q.t.follow(f)
@@ -618,9 +631,9 @@ type Explanation struct {
 }
 
 // ExplainFind describes how FIND would run, and runs it if analyze is set.
-func ExplainFind(tx *engine.Tx, q aql.Find, analyze bool) (*Explanation, error) {
+func ExplainFind(tx *engine.Tx, branch string, q aql.Find, analyze bool) (*Explanation, error) {
 	tx.Timed = analyze
-	f, err := newFind(tx, q)
+	f, err := newFind(tx, branch, q)
 	if err != nil {
 		return nil, err
 	}
@@ -629,7 +642,12 @@ func ExplainFind(tx *engine.Tx, q aql.Find, analyze bool) (*Explanation, error) 
 			return nil, err
 		}
 	}
-	x := &Explanation{Steps: f.plan.steps(), Ran: analyze, Advice: f.plan.advice()}
+	x := &Explanation{Ran: analyze}
+	if f.join != nil {
+		x.Steps, x.Advice = f.join.explain(), f.join.advice
+	} else {
+		x.Steps, x.Advice = f.plan.steps(), f.plan.advice()
+	}
 	step := func(what string, actual int, took time.Duration) {
 		x.Steps = append(x.Steps, Step{What: what, Estimate: -1, Actual: actual, Time: took})
 	}
@@ -639,8 +657,15 @@ func ExplainFind(tx *engine.Tx, q aql.Find, analyze bool) (*Explanation, error) 
 			step("keep those having "+q.Having.String(), f.groups.kept, 0)
 		}
 	}
-	if q.OrderBy != "" {
-		step("sort by "+aql.PathName(q.OrderBy), f.sorted, f.sort)
+	var by []string
+	for _, o := range f.q.Order {
+		by = append(by, aql.PathName(o.By))
+	}
+	switch {
+	case by != nil:
+		step("sort by "+strings.Join(by, ", "), f.sorted, f.sort)
+	case f.join != nil && f.groups == nil && !f.join.ordered:
+		step("sort by primary keys, in the order the collections are written", f.sorted, f.sort)
 	}
 	if q.Offset > 0 {
 		step(fmt.Sprintf("skip %d", q.Offset), f.returned, 0)
@@ -652,6 +677,9 @@ func ExplainFind(tx *engine.Tx, q aql.Find, analyze bool) (*Explanation, error) 
 		return x, nil
 	}
 	for _, p := range f.fields {
+		if _, p = f.sc.at(p); f.q.Distinct {
+			continue
+		}
 		if head, _, ok := strings.Cut(p, aql.PathSep); ok {
 			step("follow "+aql.Name(head)+" to fetch "+aql.PathName(p), f.returned, 0)
 		}
@@ -660,8 +688,8 @@ func ExplainFind(tx *engine.Tx, q aql.Find, analyze bool) (*Explanation, error) 
 }
 
 // ExplainChange describes how UPDATE or REMOVE would find its records.
-func ExplainChange(tx *engine.Tx, collection string, where aql.Expr) (*Explanation, error) {
-	t, err := open(tx, collection)
+func ExplainChange(tx *engine.Tx, branch, collection string, where aql.Expr) (*Explanation, error) {
+	t, err := open(tx, branch, collection)
 	if err != nil {
 		return nil, err
 	}

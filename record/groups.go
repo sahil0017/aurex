@@ -15,7 +15,8 @@ import (
 // grouped reports whether the results are totals over groups of records.
 func grouped(q aql.Find) bool {
 	total := func(f string) bool { _, _, ok := aql.SplitAggregate(f); return ok }
-	return q.GroupBy != nil || q.Having != nil || total(q.OrderBy) || slices.ContainsFunc(q.Fields, total)
+	return q.GroupBy != nil || q.Having != nil || slices.ContainsFunc(q.Fields, total) ||
+		slices.ContainsFunc(q.Order, func(o aql.Order) bool { return total(o.By) })
 }
 
 // groups says how to total records. Without GROUP BY there is one group, even if it is
@@ -46,13 +47,13 @@ func (g *groups) String() string {
 	return what
 }
 
-func newGroups(t *table, q aql.Find) (*groups, error) {
+func newGroups(sc *scope, q aql.Find) (*groups, error) {
 	g := &groups{by: q.GroupBy}
 	if len(q.Fields) == 0 {
 		return nil, errors.New("FIND RECORDS returns whole records; with GROUP BY or HAVING, name the fields and totals to return")
 	}
 	for _, f := range g.by {
-		if _, err := t.resolve(f); err != nil {
+		if _, err := sc.resolve(f); err != nil {
 			return nil, err
 		}
 	}
@@ -60,7 +61,7 @@ func newGroups(t *table, q aql.Find) (*groups, error) {
 	resolve := func(name string) (*aql.Field, error) {
 		fn, path, ok := aql.SplitAggregate(name)
 		if !ok {
-			f, err := t.resolve(name)
+			f, err := sc.resolve(name)
 			if err == nil && !slices.Contains(g.by, name) {
 				err = fmt.Errorf("%s has many values in a group; add it to GROUP BY, or ask for a total such as MAX(%[1]s)", aql.PathName(name))
 			}
@@ -71,20 +72,20 @@ func newGroups(t *table, q aql.Find) (*groups, error) {
 		}
 		out := &aql.Field{Name: aql.PathName(name), Type: "INT"}
 		if path != "" {
-			f, err := t.resolve(path)
+			f, err := sc.resolve(path)
 			if err != nil {
 				return nil, err
 			}
 			switch fn {
 			case "SUM", "AVG":
-				if f.Type != "INT" && f.Type != "FLOAT" {
+				if f.Type != "INT" && f.Type != "FLOAT" && f.Type != "DECIMAL" {
 					return nil, fmt.Errorf("%s needs a number, and %s is %s", fn, aql.PathName(path), f.Type)
 				}
-				if out.Type = f.Type; fn == "AVG" {
+				if out.Type, out.Digits, out.Places = f.Type, aql.MaxDigits, f.Places; fn == "AVG" {
 					out.Type = "FLOAT"
 				}
 			case "MIN", "MAX":
-				out.Type = f.Type
+				out.Type, out.Digits, out.Places = f.Type, f.Digits, f.Places
 			}
 		}
 		g.totals, g.kinds = append(g.totals, name), append(g.kinds, out)
@@ -95,8 +96,8 @@ func newGroups(t *table, q aql.Find) (*groups, error) {
 			return nil, err
 		}
 	}
-	if q.OrderBy != "" {
-		if _, err := resolve(q.OrderBy); err != nil {
+	for _, o := range q.Order {
+		if _, err := resolve(o.By); err != nil {
 			return nil, err
 		}
 	}
@@ -135,6 +136,8 @@ func (t *total) add(fn string, v aql.Value) {
 		switch x := v.V.(type) {
 		case int64:
 			t.sum(x)
+		case aql.Decimal:
+			t.sum(x.Units)
 		case float64:
 			t.f += x
 		}
@@ -170,7 +173,10 @@ func (t *total) result(fn string, kind *aql.Field, whole bool) (aql.Value, error
 	case "SUM":
 		if whole {
 			if t.hi != int64(t.lo)>>63 {
-				return aql.Value{}, fmt.Errorf("%s is too large for INT", kind.Name)
+				return aql.Value{}, fmt.Errorf("%s is too large for %s", kind.Name, kind.Type)
+			}
+			if kind.Type == "DECIMAL" {
+				return aql.Value{V: aql.Decimal{Units: int64(t.lo), Places: kind.Places}}, nil
 			}
 			return aql.Value{V: int64(t.lo)}, nil
 		}
@@ -186,7 +192,7 @@ func (t *total) result(fn string, kind *aql.Field, whole bool) (aql.Value, error
 		f = sign * (math.Ldexp(float64(hi), 64) + float64(lo))
 	}
 	if fn == "AVG" {
-		f /= float64(t.n)
+		f /= float64(t.n) * float64(pow10(kind.Places)) // which is 0 for other types
 	}
 	if math.IsInf(f, 0) || math.IsNaN(f) {
 		return aql.Value{}, fmt.Errorf("%s is too large for FLOAT", kind.Name)
@@ -210,13 +216,13 @@ func (f *find) runGroups() ([][]any, error) {
 		totals []total
 		done   Row
 	}
-	g, t, look := f.groups, f.t, f.plan.look
-	by := make([]*path, len(g.by))
-	fns, of := make([]string, len(g.totals)), make([]*path, len(g.totals))
+	g, t, sc := f.groups, f.t, f.sc
+	by := make([]col, len(g.by))
+	fns, of := make([]string, len(g.totals)), make([]col, len(g.totals))
 	whole := make([]bool, len(g.totals)) // the values are integers
 	for i, name := range g.by {
 		var err error
-		if by[i], err = look.path(name); err != nil {
+		if by[i], err = sc.col(name); err != nil {
 			return nil, err
 		}
 	}
@@ -226,24 +232,31 @@ func (f *find) runGroups() ([][]any, error) {
 			continue
 		}
 		var err error
-		if of[i], err = look.path(p); err != nil {
+		if of[i], err = sc.col(p); err != nil {
 			return nil, err
 		}
-		k, err := t.resolve(p)
+		k, err := sc.resolve(p)
 		if err != nil {
 			return nil, err
 		}
-		whole[i] = k.Type == "INT"
+		whole[i] = k.Type == "INT" || k.Type == "DECIMAL"
 	}
-	read := func(p *path, b []byte) (aql.Value, error) {
-		v, err := t.value(b, p.at)
-		if err == nil && p.next != nil {
-			v, err = p.follow(v)
+	// The record being added: its stored form, or one of each source.
+	var b []byte
+	var rs []Row
+	read := func(c col) (aql.Value, error) {
+		if rs != nil {
+			return c.of(rs)
+		}
+		v, err := t.value(b, c.at)
+		if err == nil && c.next != nil {
+			v, err = c.follow(v)
 		}
 		return v, err
 	}
-	// number reads an integer of the record itself, without making a Value.
-	number := func(p *path, b []byte) (n int64, there bool, err error) {
+	// number reads an INT, or the units of a DECIMAL, of the record itself, without
+	// making a Value.
+	number := func(p col) (n int64, there bool, err error) {
 		at := t.find(b, p.at)
 		if at == 0 {
 			return 0, false, nil
@@ -255,7 +268,9 @@ func (f *find) runGroups() ([][]any, error) {
 		}
 		return 0, false, t.corrupt(errRow)
 	}
-	plain := func(p *path) bool { return p != nil && p.next == nil && t.kinds[p.at] == kInt }
+	plain := func(p col) bool {
+		return f.join == nil && p.path != nil && p.next == nil && (t.kinds[p.at] == kInt || t.kinds[p.at] >= kDecimal)
+	}
 	byNumber, sums := make([]bool, len(by)), make([]bool, len(fns))
 	for i, p := range by {
 		byNumber[i] = plain(p)
@@ -270,14 +285,14 @@ func (f *find) runGroups() ([][]any, error) {
 		all[""] = only
 	}
 	var space []byte
-	find := func(b []byte) (*group, error) {
+	find := func() (*group, error) {
 		if only != nil {
 			return only, nil
 		}
 		space = space[:0]
 		for i, p := range by {
 			if byNumber[i] {
-				n, there, err := number(p, b)
+				n, there, err := number(p)
 				if err != nil {
 					return nil, err
 				}
@@ -288,7 +303,7 @@ func (f *find) runGroups() ([][]any, error) {
 				}
 				continue
 			}
-			v, err := read(p, b)
+			v, err := read(p)
 			if err != nil {
 				return nil, err
 			}
@@ -299,7 +314,7 @@ func (f *find) runGroups() ([][]any, error) {
 			x = &group{order: string(space), by: make(Row, len(by)), totals: make([]total, len(fns))}
 			for i, p := range by {
 				var err error
-				if x.by[i], err = read(p, b); err != nil {
+				if x.by[i], err = read(p); err != nil {
 					return nil, err
 				}
 			}
@@ -307,18 +322,18 @@ func (f *find) runGroups() ([][]any, error) {
 		}
 		return x, nil
 	}
-	err := f.plan.run(func(b []byte) error {
-		x, err := find(b)
+	add := func() error {
+		x, err := find()
 		if err != nil {
 			return err
 		}
 		for i, p := range of {
-			if p == nil {
+			if p.path == nil {
 				x.totals[i].n++
 				continue
 			}
 			if sums[i] {
-				n, there, err := number(p, b)
+				n, there, err := number(p)
 				if err != nil {
 					return err
 				}
@@ -328,14 +343,31 @@ func (f *find) runGroups() ([][]any, error) {
 				}
 				continue
 			}
-			v, err := read(p, b)
+			v, err := read(p)
 			if err != nil {
 				return err
 			}
 			x.totals[i].add(fns[i], v)
 		}
 		return nil
-	})
+	}
+	var err error
+	switch {
+	case f.join == nil:
+		err = f.plan.run(func(record []byte) error { b = record; return add() })
+	case f.join.ordered || f.unordered:
+		err = f.join.run(func(now []Row) error { rs = now; return add() })
+	default:
+		var kept [][]Row
+		if err = f.join.run(func(now []Row) error { kept = append(kept, slices.Clone(now)); return nil }); err == nil {
+			slices.SortFunc(kept, f.join.before)
+			for _, rs = range kept {
+				if err = add(); err != nil {
+					break
+				}
+			}
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -360,16 +392,12 @@ func (f *find) runGroups() ([][]any, error) {
 	g.made, g.kept = len(all), len(out)
 	start := time.Now()
 	slices.SortFunc(out, func(a, b *group) int {
-		if f.q.OrderBy != "" {
-			x, y := get(a, f.q.OrderBy), get(b, f.q.OrderBy)
-			if f.q.Desc {
-				x, y = y, x
-			}
-			if less(x, y) {
-				return -1
-			}
-			if less(y, x) {
-				return 1
+		for _, o := range f.q.Order {
+			if c := order(get(a, o.By), get(b, o.By)); c != 0 {
+				if o.Desc {
+					return -c
+				}
+				return c
 			}
 		}
 		return strings.Compare(a.order, b.order)

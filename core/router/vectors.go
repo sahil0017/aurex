@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"sync"
 
 	"github.com/sahil0017/aurex/core/engine"
 	"github.com/sahil0017/aurex/internal/kv"
@@ -29,8 +28,8 @@ type vector struct {
 }
 
 type vectors struct {
-	fill    sync.Mutex // held while reading the store into memory
 	limit   int
+	made    int // changes when all embeddings are removed
 	bytes   int
 	last    uint64 // every entry up to here is in memory
 	full    bool   // no more fit
@@ -38,7 +37,47 @@ type vectors struct {
 	byClaim map[content]int // latest entry
 }
 
-const vectorSize = "embedding size"
+func newVectors(limit, made int) *vectors {
+	return &vectors{limit: limit, made: made, byClaim: map[content]int{}}
+}
+
+const (
+	vectorSize = "embedding size"
+	vectorMade = "embeddings cleared" // how many times
+)
+
+// ClearVectors removes all embeddings, so that others, of any size, can take their place.
+func ClearVectors(tx *engine.Tx) error {
+	if err := tx.DropCollection(kv.Vectors); err != nil {
+		return err
+	}
+	if _, err := tx.CreateCollection(kv.Vectors); err != nil {
+		return err
+	}
+	c, err := tx.Collection(kv.Meta)
+	if err != nil {
+		return err
+	}
+	if err := c.Delete([]byte(vectorSize)); err != nil && !errors.Is(err, engine.ErrNotFound) {
+		return err
+	}
+	n, _, err := kv.Get[int](tx, kv.Meta, vectorMade)
+	if err != nil {
+		return err
+	}
+	return kv.Put(tx, kv.Meta, vectorMade, n+1)
+}
+
+// EachVector visits the texts that have embeddings.
+func EachVector(tx *engine.Tx, fn func(id string, text uint64)) error {
+	return kv.ScanBytes(tx, kv.Vectors, "", func(k string, b []byte) error {
+		_, at, _, err := parseVector(k, b)
+		if err == nil {
+			fn(at.id, at.text)
+		}
+		return err
+	})
+}
 
 // PutVector stores the embedding of a claim's text. seq is the stamp of the change
 // and must be later than any other. All embeddings in a database have one size, as
@@ -65,6 +104,22 @@ func PutVector(tx *engine.Tx, seq uint64, id string, text uint64, v []float32) e
 		b = binary.LittleEndian.AppendUint32(b, math.Float32bits(x))
 	}
 	return kv.PutBytes(tx, kv.Vectors, kv.Seq(seq), b)
+}
+
+// DropVectors removes the embeddings of texts that nothing can lead to any more. Copies in
+// memory stay until the database is closed, and are never looked for.
+func DropVectors(tx *engine.Tx, unused func(id string, text uint64) bool) error {
+	c, err := tx.Collection(kv.Vectors)
+	if err != nil {
+		return err
+	}
+	return c.Scan(nil, nil, func(k, b []byte) error {
+		_, at, _, err := parseVector(string(k), b)
+		if err == nil && unused(at.id, at.text) {
+			err = c.Delete(k)
+		}
+		return err
+	})
 }
 
 // HasVectors reports whether any embedding has been stored.
@@ -142,6 +197,7 @@ type Embeddings struct {
 	size   int
 	until  uint64
 	r      *Router
+	m      *vectors              // those in memory, or nil if they are not the ones it sees
 	extra  map[content][]float32 // too recent, or too many, to be in memory
 	Loaded int                   // entries read from the store for this query
 }
@@ -156,10 +212,20 @@ func (r *Router) Embeddings(tx *engine.Tx) (*Embeddings, error) {
 	if err != nil {
 		return nil, err
 	}
-	e := &Embeddings{size: size, until: stamp.Seq, r: r, extra: map[content][]float32{}}
-	m := &r.vectors
-	m.fill.Lock()
-	defer m.fill.Unlock()
+	made, _, err := kv.Get[int](tx, kv.Meta, vectorMade)
+	if err != nil {
+		return nil, err
+	}
+	r.fill.Lock()
+	defer r.fill.Unlock()
+	if made > r.vectors.made && !tx.Writable() { // others may still be using the old ones
+		r.vectors = newVectors(r.vectors.limit, made)
+	}
+	m := r.vectors
+	e := &Embeddings{size: size, until: stamp.Seq, r: r, m: m, extra: map[content][]float32{}}
+	if made != m.made {
+		e.m, m = nil, newVectors(0, made) // which has room for none
+	}
 	c, err := tx.Collection(kv.Vectors)
 	if err != nil {
 		return nil, err
@@ -207,14 +273,17 @@ func (e *Embeddings) Get(id string, text uint64) []float32 {
 	if v := e.extra[at]; v != nil {
 		return v
 	}
+	if e.m == nil {
+		return nil
+	}
 	e.r.mu.Lock()
-	i, ok := e.r.vectors.byClaim[at]
-	for ok && i >= 0 && e.r.vectors.all[i].seq > e.until {
-		i = e.r.vectors.all[i].earlier
+	i, ok := e.m.byClaim[at]
+	for ok && i >= 0 && e.m.all[i].seq > e.until {
+		i = e.m.all[i].earlier
 	}
 	var v []float32
 	if ok && i >= 0 {
-		v = e.r.vectors.all[i].unit
+		v = e.m.all[i].unit
 	}
 	e.r.mu.Unlock()
 	return v
@@ -222,8 +291,8 @@ func (e *Embeddings) Get(id string, text uint64) []float32 {
 
 // Memory describes the copies held in memory.
 func (r *Router) Memory() (relations, embeddings, bytes int) {
-	r.vectors.fill.Lock()
-	defer r.vectors.fill.Unlock()
+	r.fill.Lock()
+	defer r.fill.Unlock()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.graph != nil {

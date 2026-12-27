@@ -31,17 +31,31 @@ type And struct{ L, R Expr }
 type Or struct{ L, R Expr }
 type Not struct{ X Expr }
 
-// Comparison tests a field. Op is =, !=, <, <=, >, >=, CONTAINS or IS NULL.
+// Comparison tests a field against a value, or another field if Other is set. Op is =, !=,
+// <, <=, >, >=, CONTAINS, STARTS WITH, ENDS WITH, LIKE or IS NULL; those on text and
+// IS NULL never have another field.
 type Comparison struct {
 	Field, Op string
 	Value     Value
+	Other     string
 }
 
 func (e And) Eval(f func(string) Value) Truth { return min(e.L.Eval(f), e.R.Eval(f)) }
 func (e Or) Eval(f func(string) Value) Truth  { return max(e.L.Eval(f), e.R.Eval(f)) }
 func (e Not) Eval(f func(string) Value) Truth { return -e.X.Eval(f) }
 
-func (e *Comparison) Eval(f func(string) Value) Truth { return e.Test(f(e.Field)) }
+func (e *Comparison) Eval(f func(string) Value) Truth {
+	if e.Other != "" {
+		return e.TestBoth(f(e.Field), f(e.Other))
+	}
+	return e.Test(f(e.Field))
+}
+
+// TestBoth is Eval for two fields with known values.
+func (e *Comparison) TestBoth(v, other Value) Truth {
+	c := Comparison{Op: e.Op, Value: other}
+	return c.Test(v)
+}
 
 // Test is Eval for a field with a known value.
 func (e *Comparison) Test(v Value) Truth {
@@ -67,6 +81,14 @@ func (e *Comparison) Test(v Value) Truth {
 			return truth(strings.HasSuffix(al, bl))
 		}
 	}
+	if e.Op == "LIKE" {
+		a, ok1 := v.V.(string)
+		b, ok2 := e.Value.V.(string)
+		if !ok1 || !ok2 {
+			return Unknown
+		}
+		return truth(like([]rune(strings.ToLower(a)), []rune(strings.ToLower(b))))
+	}
 	c, ok := Compare(v, e.Value)
 	if !ok {
 		return Unknown
@@ -85,6 +107,32 @@ func (e *Comparison) Test(v Value) Truth {
 	default:
 		return truth(c >= 0)
 	}
+}
+
+// like matches a whole text with a pattern, in which % stands for any text and _ for one
+// character.
+func like(s, pattern []rune) bool {
+	i, j := 0, 0
+	from, after := -1, 0 // where to try again: the last % and what it covers
+	for i < len(s) {
+		switch {
+		case j < len(pattern) && pattern[j] == '%':
+			from, after = j, i
+			j++
+		case j < len(pattern) && (pattern[j] == '_' || pattern[j] == s[i]):
+			i++
+			j++
+		case from >= 0:
+			after++
+			i, j = after, from+1
+		default:
+			return false
+		}
+	}
+	for j < len(pattern) && pattern[j] == '%' {
+		j++
+	}
+	return j == len(pattern)
 }
 
 func walk2(l, r Expr, fn func(*Comparison) error) error {
@@ -112,6 +160,9 @@ func (e Not) String() string {
 func (e *Comparison) String() string {
 	if e.Op == "IS NULL" {
 		return PathName(e.Field) + " IS NULL"
+	}
+	if e.Other != "" {
+		return PathName(e.Field) + " " + e.Op + " " + PathName(e.Other)
 	}
 	return PathName(e.Field) + " " + e.Op + " " + e.Value.String()
 }

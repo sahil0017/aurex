@@ -422,7 +422,7 @@ func TestRecords(t *testing.T) {
 	} {
 		e.fails(q, want)
 	}
-	e.fails(`BRANCH r; REMOVE FROM c ALL`, "not branched")
+	e.fails(`BRANCH r; DROP COLLECTION c`, "only from main")
 	e.has(`USE BRANCH main; REMOVE FROM c WHERE id < 9; REMOVE FROM c ALL; DROP COLLECTION c; INSPECT COLLECTIONS; INSPECT DATABASE`, "removed 1 record", "removed 2 records", "intact")
 	e.fails(`FIND RECORDS IN c`, "does not exist")
 }

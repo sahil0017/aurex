@@ -115,6 +115,9 @@ for _ in sys.stdin:
         measure("Search 20,000 orders without an index",
                 lambda i: q("SELECT * FROM orders WHERE total = ? AND id < 20000", pick(i, 997))),
         measure("Total of 20,000 orders", lambda i: q("SELECT sum(total) FROM orders WHERE id < 20000")),
+        measure("Join 20,000 orders with customers, total by name",
+                lambda i: q("SELECT c.name, sum(o.total) FROM orders o JOIN customers c ON c.id = o.customer "
+                            "WHERE o.id < 20000 GROUP BY c.name")),
         measure("Count and total for each of 2,000 customers",
                 lambda i: q("SELECT customer, count(*), sum(total) FROM orders WHERE id < 20000 GROUP BY customer")),
         measure("Follow relations 3 deep", lambda i: q(TRACE, *[f"n{pick(i, NODES)}"] * 2)),

@@ -99,6 +99,8 @@ func argument(v any) (any, error) {
 			return nil, fmt.Errorf("%s is out of range", x)
 		}
 		return Value{n}, nil
+	case Decimal:
+		return Value{x.String()}, nil // text is read exactly
 	case string:
 		if !utf8.ValidString(x) || strings.IndexByte(x, 0) >= 0 {
 			return nil, fmt.Errorf("text must be valid UTF-8 without NUL characters")

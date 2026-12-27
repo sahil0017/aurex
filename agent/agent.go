@@ -85,7 +85,11 @@ func Assign(tx *engine.Tx, title, to string, now time.Time) (Task, error) {
 	if err != nil {
 		return Task{}, err
 	}
-	t := Task{ID: fmt.Sprintf("t%d", s.Seq), Title: title, Agent: to, State: Assigned, At: s.At}
+	name, err := kv.Name(tx, s)
+	if err != nil {
+		return Task{}, err
+	}
+	t := Task{ID: fmt.Sprintf("t%d", name), Title: title, Agent: to, State: Assigned, At: s.At}
 	return t, kv.Put(tx, kv.Tasks, t.ID, t)
 }
 
@@ -109,18 +113,9 @@ func Resume(tx *engine.Tx, id, agent string, now time.Time) (Task, error) {
 // Report saves progress, or the result if done is set. epoch is what Resume
 // returned to the caller, or 0 if it has not resumed the task.
 func Report(tx *engine.Tx, id, agent string, epoch uint64, text string, done bool, now time.Time) error {
-	t, err := getTask(tx, id)
-	switch {
-	case err != nil:
+	t, err := holds(tx, id, agent, epoch)
+	if err != nil {
 		return err
-	case t.Agent != agent:
-		return fmt.Errorf("task %s is assigned to %s, not %s", id, aql.Name(t.Agent), aql.Name(agent))
-	case epoch == 0:
-		return fmt.Errorf("RESUME %s in this session first", id)
-	case t.Epoch != epoch:
-		return fmt.Errorf("task %s has been resumed by another session; stop working on it", id)
-	case t.State == Done:
-		return fmt.Errorf("task %s is already done", id)
 	}
 	t.At = now.UTC()
 	if done {

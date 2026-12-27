@@ -21,21 +21,22 @@ What it does today:
   Conclusions go stale when their basis changes. `WHY`, `IMPACT` and `AS OF`
   explain, predict and look back.
 - **Branches for agents:** work in isolation, then merge with checks for
-  contradictions and for reasoning whose basis has moved.
+  contradictions and for reasoning whose basis has moved. Records branch too.
 - **Resumable tasks:** checkpoints saved atomically with what was learned.
-- **Typed records:** collections with schemas, references, indexes, totals, grouping and
-  `EXPLAIN`.
+- **Typed records:** collections with schemas, references, indexes, joins, totals, grouping
+  and `EXPLAIN`, in AQL or [part of SQL](docs/sql.md).
   Knowledge can rest on a record, and becomes stale when the record changes.
+- **Search:** by words, or by meaning with a model in [Ollama](https://ollama.com).
 - **AI access:** an MCP server, with sandboxed agents.
 - **A macOS app:** see what is believed and why, settle conflicts, and edit records.
 - **Durable storage:** crash-safe transactions, tested by cutting power at every
-  disk operation.
-
+  disk operation. Transactions can work at the same time.
 - **Safe to share:** network access with tokens and encrypted connections, limits for
   each agent, encryption on disk, and backups while the database is in use.
 
-It is an early version for a single machine. There is no SQL or clustering yet; see the
-[roadmap](docs/roadmap.md). The file format may still change.
+It is an early version for a single machine. It has no clustering yet; see the
+[roadmap](docs/roadmap.md). The file format may still change: once 0.3.0 has
+opened a database, earlier versions refuse it.
 
 ## Try it
 
@@ -108,6 +109,7 @@ go run ./bench               # compared with SQLite, about a minute
 - [Knowledge, branches and tasks](docs/agentic.md): the ideas, with an example
 - [Tutorials](docs/tutorials/README.md): AQL in ten steps, then complete examples
 - [AQL reference](docs/aql.md)
+- [SQL](docs/sql.md)
 - [The macOS app](docs/macos-app.md)
 - [Architecture](docs/ARCHITECTURE.md): how it works and what it guarantees, with animations
 - [Storage format](docs/storage-format.md): the bytes on disk

@@ -18,14 +18,15 @@ import (
 // A write transaction edits private copies of pages, which are published only
 // after they are durable in the log. Rolling back just discards them.
 type Tx struct {
-	db       *DB
-	writable bool
-	done     bool
-	broken   error // set when a change was left half made
-	snapTx   uint64
-	shadows  map[page.ID]*shadow
-	version  uint64
-	catVer   uint64 // bumped on CreateCollection / DropCollection
+	db        *DB
+	writable  bool
+	done      bool
+	committed bool
+	broken    error // set when a change was left half made
+	snapTx    uint64
+	shadows   map[page.ID]*shadow
+	version   uint64
+	catVer    uint64 // bumped on CreateCollection / DropCollection
 
 	// Memo is for callers to keep what they have worked out from this transaction,
 	// so that later statements in it need not do so again.
@@ -35,14 +36,30 @@ type Tx struct {
 	// Stop, once closed, makes reading fail with ErrStopped. Clear it before committing.
 	Stop <-chan struct{}
 
-	later map[string]*later      // writes waiting, by collection
-	open  map[string]*Collection // returned before; each notices changes to the catalog
+	// Numbers is for callers to say where the numbers they give things come from.
+	Numbers any
+	// Ended, if set, is called when the transaction ends, with whether it was committed.
+	Ended func(committed bool)
+
+	sketch bool
+	later  map[string]*later      // writes waiting, by collection
+	open   map[string]*Collection // returned before; each notices changes to the catalog
 }
 
 type shadow struct{ base, p page.Page }
 
 // ErrStopped means that Tx.Stop was closed.
 var ErrStopped = errors.New("stopped by request")
+
+// Stopped reports whether Stop was closed, for work that goes long without reading.
+func (tx *Tx) Stopped() bool {
+	select {
+	case <-tx.Stop: // a nil channel is never ready
+		return true
+	default:
+		return false
+	}
+}
 
 // Begin starts a transaction, which must be ended with Commit or Rollback.
 // Read transactions run against a non-blocking MVCC page snapshot and never
@@ -64,6 +81,21 @@ func (db *DB) Begin(writable bool) (*Tx, error) {
 	tx.snapTx = snap
 	return tx, nil
 }
+
+// Sketch starts a write transaction that can never be committed. It starts from the state
+// a read transaction would see, others neither see it nor wait for it, and it does not
+// wait for them.
+func (db *DB) Sketch() (*Tx, error) {
+	tx, err := db.Begin(false)
+	if err == nil {
+		tx.writable, tx.sketch, tx.shadows = true, true, map[page.ID]*shadow{}
+	}
+	return tx, err
+}
+
+// latest reports whether the transaction sees all that is committed, now and until it
+// ends.
+func (tx *Tx) latest() bool { return tx.writable && !tx.sketch }
 
 // View runs fn in a read transaction.
 func (db *DB) View(fn func(*Tx) error) error {
@@ -91,7 +123,10 @@ func (db *DB) Update(fn func(*Tx) error) error {
 func (tx *Tx) end() {
 	tx.done = true
 	tx.shadows, tx.later = nil, nil
-	if tx.writable {
+	if tx.Ended != nil {
+		tx.Ended(tx.committed)
+	}
+	if tx.latest() {
 		tx.db.writer.Unlock()
 	} else {
 		if tx.db.snaps.release(tx) && tx.db.pool.HasVersions() {
@@ -117,7 +152,7 @@ func (tx *Tx) Commit() error {
 		return ErrTxDone
 	}
 	defer tx.end()
-	if !tx.writable {
+	if !tx.latest() {
 		return ErrReadOnly
 	}
 	if tx.broken != nil {
@@ -134,6 +169,7 @@ func (tx *Tx) Commit() error {
 		}
 	}
 	if len(changes) == 0 {
+		tx.committed = true
 		return nil
 	}
 	sort.Slice(changes, func(i, j int) bool { return changes[i].New.ID() < changes[j].New.ID() })
@@ -146,6 +182,7 @@ func (tx *Tx) Commit() error {
 		return db.fail(err)
 	}
 	newTx := db.log.Position().LastTx
+	tx.committed = true
 
 	// The transaction is durable, so later trouble stops the database but does
 	// not make this commit fail. Install all changed pages before advancing the
@@ -207,7 +244,7 @@ func (g pager) Mut(id page.ID) (page.Page, error) {
 	if s, ok := g.tx.shadows[id]; ok {
 		return s.p, nil
 	}
-	base, err := g.tx.db.pool.Get(id)
+	base, err := g.tx.db.pool.GetAt(id, g.tx.snapTx)
 	if err != nil {
 		return nil, err
 	}
@@ -384,7 +421,7 @@ func (g poolPager) Version() uint64                    { return 0 }
 // set, or reads an earlier state.
 func (tx *Tx) Shared() *sync.Map {
 	if tx.catVer == 0 {
-		if cs := tx.db.catCache.Load(); cs != nil && (tx.writable || tx.snapTx == cs.txID) {
+		if cs := tx.db.catCache.Load(); cs != nil && (tx.latest() || tx.snapTx == cs.txID) {
 			return cs.shared
 		}
 	}
@@ -418,7 +455,7 @@ func (tx *Tx) collection(name string) (*Collection, error) {
 	// any DDL in this tx), resolve the root page ID directly from the immutable
 	// atomic catalog cache without descending the catalog B+ tree.
 	if tx.catVer == 0 {
-		if cs := tx.db.catCache.Load(); cs != nil && (tx.writable || tx.snapTx == cs.txID) {
+		if cs := tx.db.catCache.Load(); cs != nil && (tx.latest() || tx.snapTx == cs.txID) {
 			root, ok := cs.roots[name]
 			if !ok {
 				return nil, fmt.Errorf("%w: %q", ErrNoCollection, name)

@@ -83,12 +83,27 @@ parent's contradicting claims, and conclusions with changed premises arrive mark
 stale. `PREFER TARGET` drops the branch's conflicting claims and whatever rests on
 them. `INSPECT MERGE` shows the outcome first.
 
-Tasks and records are not branched. A claim can rest on a record, as in
-`DERIVED FROM customers(42)`, and becomes stale when that record changes.
+Records are branched too, so an agent can try out changes to real data:
+
+```sql
+BRANCH cheaper;
+UPDATE products SET price = "9.90" WHERE price > 10;
+FIND COUNT(*) IN products WHERE price < cost;
+INSPECT MERGE cheaper;   -- each record, with the old and new values
+MERGE cheaper;           -- or DISCARD BRANCH cheaper
+```
+
+Merging compares each record field by field with how it was at the fork. If the two sides
+changed different fields, both changes are kept. If they changed the same field differently,
+or one removed a record that the other changed, the merge stops unless you choose a side. So
+does a merge that would break a reference or a `UNIQUE` index, whichever side you choose.
+
+A claim can rest on a record, as in `DERIVED FROM customers(42)`, and becomes stale when that
+record changes on the branch where the claim is read. Tasks and relations are not branched.
 
 ## Agents
 
-A sandboxed agent can read everything but change only branches it created. A
+A sandboxed agent can read everything but change claims and records only on branches it created. A
 trusted agent reviews its work and merges it.
 
 **Agent names are not authenticated.** A session opened with `-agent` is locked to
@@ -114,7 +129,16 @@ COMMIT;
 ```
 
 After a crash either both are there or neither is. This covers only work inside
-the database: an email sent just before a crash may be sent again.
+the database. For anything outside, such as an email, say so before and after:
+
+```sql
+START ACTION "email invoice 7" FOR t1;               -- do it only if perform is true
+FINISH ACTION "email invoice 7" FOR t1 RESULT "message 88";
+```
+
+If the worker stops, `RESUME` lists actions that were started and not finished. Those done
+before are not repeated. One interrupted in between is reported as `unsure`, because no
+database can know whether the email left. See [Actions](aql.md#actions-outside-the-database).
 
 ## Connecting an AI agent
 
@@ -137,12 +161,14 @@ agent that is already running with the database open blocks it. The server uses 
 socket file that only your user can access, and no network port unless you give it
 one with `-listen`. A client that
 leaves a transaction open for 30 seconds without activity loses it, because it
-would stop everyone else from writing.
+would stop everyone else from writing. One started with
+[`BEGIN CONCURRENT`](aql.md#working-at-the-same-time) stops nobody, and may be left for 10
+minutes.
 
 ## Limits
 
-- `MATCHING` compares words. `NEAR` compares meanings, but the embeddings must come
-  from you; an agent connected over MCP cannot usually compute them itself.
+- `MATCHING` compares words. `NEAR` compares meanings, which needs
+  [a model in Ollama](aql.md#searching-by-meaning), or embeddings that you compute.
 - Contradictions are found only between claims with the same subject and
   attribute. `acme.ceo` and `"Acme Inc".chief_executive` are unrelated to AUREX.
 - `RECALL` reads short headers first and then only the claims it is likely to return,

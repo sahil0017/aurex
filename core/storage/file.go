@@ -39,5 +39,7 @@ func (s *File) Write(p page.Page) error {
 	return nil
 }
 
+func (s *File) Size() (int64, error) { return s.f.Size() }
+
 func (s *File) Sync() error  { return s.f.Sync() }
 func (s *File) Close() error { return s.f.Close() }

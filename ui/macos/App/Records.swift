@@ -117,10 +117,6 @@ struct Records: View {
             .controlSize(.small).padding(.horizontal, 10).padding(.bottom, 6)
         }
         Divider()
-        if !mayEdit {
-            Text("Read-only: records can be changed only from the main branch.").font(.caption).frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 10).padding(.vertical, 4).background(Color.orange.opacity(0.14))
-        }
         if let error { Problem(text: error).padding(10); Spacer() } else {
             WithValue(columns: collection.fields.map(\.name), rows: rows, types: collection.fields.map(\.type), focus: focus,
                       onEdit: focus.map { mayEdit && !collection.fields[$0.column].primaryKey } == true ? change : nil) {
@@ -201,7 +197,7 @@ struct Records: View {
         .font(.caption).monospacedDigit()
     }
 
-    private var mayEdit: Bool { store.branch == "main" }
+    private var mayEdit: Bool { true } // a closed branch refuses changes itself
     private var keyAt: Int { collection.fields.firstIndex(where: \.primaryKey) ?? 0 }
 
     /// What is saved, with the changes that are not laid over it.
@@ -247,7 +243,7 @@ struct Records: View {
 
     private var example: String {
         guard let f = collection.fields.first(where: { !$0.primaryKey }) ?? collection.fields.first else { return "" }
-        return "such as " + AQL.short(f.name) + (f.type == "INT" || f.type == "FLOAT" ? " > 10" : f.type == "BOOL" ? " = TRUE" : " CONTAINS \"a\"")
+        return "such as " + AQL.short(f.name) + (f.type == "INT" || f.type == "FLOAT" || f.type.hasPrefix("DECIMAL") ? " > 10" : f.type == "BOOL" ? " = TRUE" : " CONTAINS \"a\"")
     }
 
     private var ordering: String {
@@ -469,7 +465,7 @@ struct NewCollection: View {
                         }
                         .labelsHidden().frame(width: 130)
                         Picker("Type", selection: $f.type) {
-                            ForEach(["TEXT", "INT", "FLOAT", "BOOL", "TIMESTAMP", "UUID"], id: \.self) { Text($0).tag($0) }
+                            ForEach(["TEXT", "INT", "FLOAT", "BOOL", "TIMESTAMP", "UUID", "DECIMAL(12,2)"], id: \.self) { Text($0).tag($0) }
                         }
                         .labelsHidden().frame(width: 112).disabled(!f.references.isEmpty)
                         if f.id == fields.first?.id {

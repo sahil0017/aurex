@@ -21,7 +21,7 @@ type Row []aql.Value
 //
 // with the values in the order of the schema's fields. Alter writes records again if
 // it changes that. An
-// INT is a zigzag varint, a FLOAT eight bytes, a BOOL one, and anything else a
+// INT is a zigzag varint, a DECIMAL one of its units, a FLOAT eight bytes, a BOOL one, and anything else a
 // varint length and text. Conditions are tested on this form directly, so a search
 // builds a Row only for the records it returns.
 //
@@ -36,6 +36,7 @@ const (
 	kInt
 	kFloat
 	kBool
+	kDecimal fieldKind = 32 // plus the places
 )
 
 func kindOf(f *aql.Field) fieldKind {
@@ -46,6 +47,8 @@ func kindOf(f *aql.Field) fieldKind {
 		return kFloat
 	case "BOOL":
 		return kBool
+	case "DECIMAL":
+		return kDecimal + fieldKind(f.Places)
 	}
 	return kText // UUID and TIMESTAMP too
 }
@@ -69,6 +72,8 @@ func (m *meta) encode(r Row) []byte {
 			b = binary.AppendVarint(b, x)
 		case float64:
 			b = binary.LittleEndian.AppendUint64(b, math.Float64bits(x))
+		case aql.Decimal:
+			b = binary.AppendVarint(b, x.Units)
 		case bool:
 			if x {
 				b = append(b, 1)
@@ -125,6 +130,9 @@ func has(b []byte, i int) bool { return b[1+i/8]&(1<<(i%8)) != 0 }
 
 // skip returns where the value after the one at b[at:] starts, or -1.
 func skip(b []byte, at int, k fieldKind) int {
+	if k >= kDecimal {
+		k = kInt
+	}
 	switch k {
 	case kInt:
 		for at < len(b) {
@@ -185,6 +193,10 @@ func read(b []byte, at int, k fieldKind) (aql.Value, int, bool) {
 	next := skip(b, at, k)
 	if next < 0 {
 		return aql.Value{}, 0, false
+	}
+	if k >= kDecimal {
+		x, ok := intAt(b, at)
+		return aql.Value{V: aql.Decimal{Units: x, Places: uint8(k - kDecimal)}}, next, ok
 	}
 	switch k {
 	case kInt:
@@ -248,22 +260,26 @@ func (m *meta) pick(r Row, b []byte, want []bool) (Row, error) {
 }
 
 // test evaluates a condition on a stored record in the present format.
-type test func(b []byte) (aql.Truth, error)
+type test = func(b []byte) (aql.Truth, error)
 
 // compile prepares a condition. The common comparisons are done on the stored
 // bytes; the rest decode the one field they need. All of them must agree with
 // aql.Comparison.Eval.
-func (l *lookup) compile(e aql.Expr) (test, error) {
+func (l *lookup) compile(e aql.Expr) (test, error) { return compile(e, l.compare) }
+
+// compile joins the tests that leaf makes of comparisons, on whatever they are done.
+func compile[T any](e aql.Expr, leaf func(*aql.Comparison) (func(T) (aql.Truth, error), error)) (func(T) (aql.Truth, error), error) {
+	type test = func(T) (aql.Truth, error)
 	pair := func(a, b aql.Expr) (x, y test, err error) {
-		if x, err = l.compile(a); err == nil {
-			y, err = l.compile(b)
+		if x, err = compile(a, leaf); err == nil {
+			y, err = compile(b, leaf)
 		}
 		return
 	}
 	switch e := e.(type) {
 	case aql.And:
 		x, y, err := pair(e.L, e.R)
-		return func(b []byte) (aql.Truth, error) {
+		return func(b T) (aql.Truth, error) {
 			v, err := x(b)
 			if err != nil || v == aql.False {
 				return v, err
@@ -273,7 +289,7 @@ func (l *lookup) compile(e aql.Expr) (test, error) {
 		}, err
 	case aql.Or:
 		x, y, err := pair(e.L, e.R)
-		return func(b []byte) (aql.Truth, error) {
+		return func(b T) (aql.Truth, error) {
 			v, err := x(b)
 			if err != nil || v == aql.True {
 				return v, err
@@ -282,8 +298,8 @@ func (l *lookup) compile(e aql.Expr) (test, error) {
 			return max(v, w), err
 		}, err
 	case aql.Not:
-		x, err := l.compile(e.X)
-		return func(b []byte) (aql.Truth, error) {
+		x, err := compile(e.X, leaf)
+		return func(b T) (aql.Truth, error) {
 			v, err := x(b)
 			return -v, err
 		}, err
@@ -292,14 +308,41 @@ func (l *lookup) compile(e aql.Expr) (test, error) {
 	if !ok {
 		return nil, fmt.Errorf("unhandled condition %T", e)
 	}
+	return leaf(c)
+}
+
+func (l *lookup) compare(c *aql.Comparison) (test, error) {
 	p, err := l.path(c.Field)
 	if err != nil {
 		return nil, err
 	}
 	m, i := l.t.meta, p.at
+	read := func(p *path, b []byte) (aql.Value, error) {
+		v, err := m.value(b, p.at)
+		if err == nil && p.next != nil {
+			v, err = p.follow(v)
+		}
+		return v, err
+	}
+	if c.Other != "" {
+		q, err := l.path(c.Other)
+		return func(b []byte) (aql.Truth, error) {
+			v, err := read(p, b)
+			if err != nil {
+				return aql.Unknown, err
+			}
+			w, err := read(q, b)
+			return c.TestBoth(v, w), err
+		}, err
+	}
 	if p.next == nil {
 		if n, ok := c.Value.V.(int64); ok && m.kinds[i] == kInt {
 			if t := m.testInt(i, c.Op, n); t != nil {
+				return t, nil
+			}
+		}
+		if d, ok := c.Value.V.(aql.Decimal); ok && m.kinds[i] == kDecimal+fieldKind(d.Places) {
+			if t := m.testInt(i, c.Op, d.Units); t != nil {
 				return t, nil
 			}
 		}
@@ -308,7 +351,7 @@ func (l *lookup) compile(e aql.Expr) (test, error) {
 		}
 	}
 	return func(b []byte) (aql.Truth, error) {
-		v, err := m.value(b, i)
+		v, err := m.value(b, i) // as read does, but this is done for every record
 		if err == nil && p.next != nil {
 			v, err = p.follow(v)
 		}

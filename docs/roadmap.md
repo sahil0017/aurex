@@ -6,9 +6,9 @@ SQL and the optimizer. [decisions.md](decisions.md) explains why.
 | Phase | Scope | Status |
 |---|---|---|
 | 1 | Core storage engine | **Built** |
-| 2 | Query engine | **Partly built**: AQL, typed records, references, secondary indexes, `EXPLAIN`, totals and grouping, parameters, changing fields. Not SQL or general joins |
+| 2 | Query engine | **Partly built**: AQL, typed records, references, secondary indexes, `EXPLAIN`, totals and grouping, parameters, changing fields, joins, and [part of SQL](sql.md) |
 | 3 | Cognitive database | **Mostly built**: claims, evidence, validity, provenance, recall by keyword and by meaning |
-| 4 | Agent transactions | **Mostly built**: identities, branches, semantic merge, dependency tracking, checkpoint and resume, logins, limits on rate and time. Not limits on space |
+| 4 | Agent transactions | **Mostly built**: identities, branches of knowledge and records, semantic merge, dependency tracking, checkpoint and resume, logins, limits on rate and time. Not limits on space |
 | 5 | Distribution: membership, sharding, partitions, Raft, failover | Not started |
 | 6 | Advanced distribution: online split and merge, distributed transactions | Not started |
 | 7 | Autonomous intelligence | Not started |
@@ -21,9 +21,9 @@ premises, sandboxed agents, fenced tasks, and a [macOS app](macos-app.md).
 
 - [x] Persistent CRUD with crash recovery
 - [x] Native AQL parsing and execution (*see [aql.md](aql.md) for what is covered*)
-- [ ] SQL compatibility for a documented subset
+- [x] SQL compatibility for a documented subset (*see [sql.md](sql.md)*)
 - [ ] B+ tree and LSM tree indexing (*B+ tree done*)
-- [ ] MVCC and concurrent transaction correctness (*snapshot reads alongside one writer; no concurrent writers*)
+- [x] MVCC and concurrent transaction correctness (*snapshot reads, and `BEGIN CONCURRENT`, whose transactions run at once and are saved one after another*)
 - [x] Knowledge storage with evidence provenance
 - [x] Semantic retrieval combined with structured filters
 - [x] Agent branching and checkpoint recovery
@@ -46,14 +46,9 @@ Bloom filters and compaction before Phase 5.
 
 ## Proposed next steps
 
-1. Embeddings made for the caller by a local model, so that agents can search by
-   meaning with plain text. (*Storing and searching supplied embeddings is done.*)
-2. Less space on disk, and faster loading of claims. (*Records, claims and indexes have
-   compact encodings, and lists of claims are packed into blocks.*)
-3. A record of outside actions, so that a resumed task does not repeat them.
-4. Records on branches.
-5. The SQL subset and general joins.
-6. Several machines: replication first, then sharding and failover.
+1. Faster loading of claims, and less space for them. (*Index entries no longer repeat the
+   primary key, integers in keys take one to nine bytes, and `compact` leaves pages full.*)
+2. Several machines: replication first, then sharding and failover.
 
 ## Measurements
 
@@ -108,24 +103,26 @@ SQLite 3.54.1, median times:
 
 | Operation | AUREX | SQLite |
 |---|---|---|
-| Load orders, 1,000 per transaction | 112,000–123,000/s | 116,000–124,000/s |
-| Load claims (SQLite: rows in a text index) | 85,000–89,000/s | 116,000–122,000/s |
+| Load orders, 1,000 per transaction | 137,000/s | 129,000/s |
+| Load claims (SQLite: rows in a text index) | 88,000/s | 122,000/s |
 | Find an order by primary key | 0.003 ms | 0.005 ms |
-| Find 10 orders by an indexed field | 0.010 ms | 0.017 ms |
-| Find 10 orders by the customer's name | 0.012 ms | 0.011 ms |
-| Search 20,000 orders without an index | 0.78 ms | 0.93 ms |
-| Total of 20,000 orders | 1.07 ms | 0.99 ms |
-| Count and total for each of 2,000 customers | 2.9 ms | 7.4 ms |
+| Find 10 orders by an indexed field | 0.012 ms | 0.017 ms |
+| Find 10 orders by the customer's name | 0.014 ms | 0.011 ms |
+| Join 20,000 orders with customers, total by name | 6.5 ms | 7.9 ms |
+| Search 20,000 orders without an index | 0.77 ms | 0.94 ms |
+| Total of 20,000 orders | 1.13 ms | 0.99 ms |
+| Count and total for each of 2,000 customers | 2.9 ms | 7.3 ms |
 | Follow relations 3 deep | 0.020 ms | 0.043 ms |
 | Text search, 1 match | 0.008 ms | 0.062 ms |
 | Text search, best 10 of 100 matches | 0.14 ms | 0.19 ms |
 | Insert or update one order, synced | 4.0 ms | 4.0 ms |
-| 50 writers at once, each insert synced | 5,200–5,800/s | 190/s |
-| Size on disk, in use, with logs | 16.9 MB | 6.6 MB |
-| Size on disk, closed | 7.6 MB | 2.4 MB |
+| 50 writers at once, each insert synced | 5,400/s | 195/s |
+| Size on disk, in use, with logs | 16.0 MB | 6.6 MB |
+| Size on disk, closed | 6.0 MB | 2.4 MB |
+| Size on disk, after `compact` and `VACUUM` | 4.3 MB | 2.3 MB |
 
-SQLite is faster at loading claims, about level on loading orders, on the join and on a
-plain total, and about three times smaller on disk.
+SQLite is faster at loading claims, on finding a few orders by the customer's name and on a
+plain total, about level on loading orders, and about half the size on disk.
 
 Read these with care:
 

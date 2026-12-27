@@ -35,11 +35,14 @@ var (
 )
 
 const (
-	dataName   = "data.aurex"
-	walName    = "wal"
-	lockName   = "LOCK"
-	metaMagic  = "AUREXDB\x00"
-	metaFormat = 1
+	dataName  = "data.aurex"
+	walName   = "wal"
+	lockName  = "LOCK"
+	metaMagic = "AUREXDB\x00"
+	// Since format 2, entries of record indexes do not repeat the primary key. Format 1
+	// is still read, and becomes 2 when opened, so that an earlier AUREX, which would
+	// misread them, refuses the database.
+	metaFormat = 2
 
 	// Meta page fields.
 	metaVersion  = page.HeaderSize + 8
@@ -135,6 +138,9 @@ func (db *DB) open() error {
 	if err != nil {
 		return err
 	}
+	if err := removeCompact(db.base, db.dir); err != nil {
+		return err
+	}
 	exists := false
 	for _, n := range names {
 		exists = exists || n == dataName
@@ -167,10 +173,33 @@ func (db *DB) open() error {
 		db.log.Close()
 		return err
 	}
+	if err := db.upgrade(); err != nil {
+		db.log.Close()
+		return err
+	}
 	// Best-effort warm of the atomic catalog cache; if the catalog page is
 	// corrupt, leave catCache nil so tx.Check() / Collection() reports it.
 	_ = db.refreshCatalogCache(db.log.Position().LastTx)
 	return nil
+}
+
+// upgrade marks a database written by an earlier version as having the present format.
+func (db *DB) upgrade() error {
+	meta, err := db.pool.Get(0)
+	if err != nil || le.Uint32(meta[metaVersion:]) == metaFormat {
+		return err
+	}
+	err = db.Update(func(tx *Tx) error {
+		meta, err := pager{tx}.Mut(0)
+		if err == nil {
+			le.PutUint32(meta[metaVersion:], metaFormat)
+		}
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	return db.Checkpoint() // since only the data file is looked at to find the format
 }
 
 // create writes an empty database. The data file appears last and atomically.
@@ -239,7 +268,7 @@ func readPageSize(f vfs.File) (int, error) {
 	if string(b[page.HeaderSize:][:8]) != metaMagic {
 		return 0, fmt.Errorf("%w: not an AUREX data file", ErrCorrupt)
 	}
-	if v := le.Uint32(b[metaVersion:]); v != metaFormat {
+	if v := le.Uint32(b[metaVersion:]); v < 1 || v > metaFormat {
 		return 0, fmt.Errorf("unsupported data format version %d", v)
 	}
 	size := int(le.Uint32(b[metaPageSize:]))

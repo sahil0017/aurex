@@ -3,7 +3,9 @@ package aurex
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
+	"time"
 
 	"github.com/sahil0017/aurex/core/engine"
 	"github.com/sahil0017/aurex/core/vfs"
@@ -45,6 +47,19 @@ func TestStoppedStatementsChangeNothing(t *testing.T) {
 	}
 	if rs := must(`FIND id IN c`); len(rs[0].Rows) != 1 {
 		t.Errorf("got %v, want only record 1", rs[0].Rows)
+	}
+
+	// Matching in memory notices too, although it reads no pages.
+	must(`BEGIN`)
+	for i := range 3000 {
+		must(fmt.Sprintf(`INSERT INTO c {id: %d}`, 10+i))
+	}
+	must(`COMMIT`)
+	short, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if _, err := s.ExecContext(short, `FIND COUNT(*) IN c AS a JOIN c AS b ON a.id != b.id JOIN c AS d ON d.id != a.id`); !errors.Is(err, engine.ErrStopped) || time.Since(start) > 5*time.Second {
+		t.Errorf("a long join: got %v after %v", err, time.Since(start))
 	}
 
 	// Reading stops part way, and what follows in the same transaction can still be saved.

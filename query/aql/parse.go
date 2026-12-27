@@ -19,6 +19,7 @@ type parser struct {
 
 	named  map[string]string // the results that AS names in this FIND
 	having bool              // reading a condition on groups
+	claims bool              // reading a condition on claims, which compares only with values
 }
 
 // failure carries a syntax error up to Parse.
@@ -324,6 +325,19 @@ func (p *parser) details(d *Details) {
 	}
 }
 
+func (p *parser) embedWith(again bool) Statement {
+	at := p.i
+	s := EmbedWith{Model: p.text1("a model's name"), Again: again}
+	if s.Model == "" {
+		p.i = at
+		p.fail("expected a model's name")
+	}
+	if p.word("AT") {
+		s.At = p.text1("the address of its server")
+	}
+	return s
+}
+
 // embedding reads numbers in brackets, such as [0.1, -0.2].
 func (p *parser) embedding() []float32 {
 	const most = MaxEmbedding
@@ -359,6 +373,9 @@ func (p *parser) statement() Statement {
 	switch {
 	case p.word("INSERT", "INTO"):
 		s := Insert{Collection: p.name("a collection name")}
+		if p.punct("(") {
+			return p.insertValues(s)
+		}
 		for {
 			s.Rows = append(s.Rows, p.object())
 			if !p.punct(",") {
@@ -367,6 +384,18 @@ func (p *parser) statement() Statement {
 		}
 	case p.word("FIND"):
 		return p.find()
+	case p.word("SELECT"):
+		return p.selectFrom()
+	case p.word("DELETE", "FROM"):
+		s := Remove{Collection: p.name("a table name")}
+		s.Where = p.whereOrAll()
+		return s
+	case p.word("CREATE", "TABLE"):
+		return p.createTable()
+	case p.word("DROP", "TABLE"):
+		return p.dropCollection()
+	case p.word("ALTER", "TABLE"):
+		return p.alterTable()
 	case p.word("REMEMBER"):
 		var s Remember
 		s.Subject, s.Attribute = p.subjectAttribute()
@@ -405,6 +434,12 @@ func (p *parser) statement() Statement {
 		return s
 	case p.word("CONFIRM"):
 		return Confirm{p.claim(), p.because()}
+	case p.word("EMBED", "WITH", "NONE"):
+		return EmbedWith{}
+	case p.word("EMBED", "WITH"):
+		return p.embedWith(false)
+	case p.word("EMBED", "AGAIN", "WITH"):
+		return p.embedWith(true)
 	case p.word("EMBED"):
 		s := Embed{ID: p.claim()}
 		p.need("AS")
@@ -468,8 +503,31 @@ func (p *parser) statement() Statement {
 		return p.limitAgent()
 	case p.word("BACKUP", "TO"):
 		return Backup{p.text1("a folder")}
+	case p.word("PRUNE", "HISTORY"):
+		p.need("BEFORE")
+		return PruneHistory{*p.time()}
 	case p.word("ALTER", "COLLECTION"):
 		return p.alter()
+	case p.word("START", "ACTION"):
+		s := StartAction{Name: p.text1("a name for the action")}
+		p.need("FOR")
+		s.Task = p.task()
+		s.Again = p.word("AGAIN")
+		return s
+	case p.word("FINISH", "ACTION"):
+		s := EndAction{Name: p.text1("the action's name")}
+		p.need("FOR")
+		s.Task = p.task()
+		if p.word("RESULT") {
+			s.Text = p.text1("the result")
+		}
+		return s
+	case p.word("FAIL", "ACTION"):
+		s := EndAction{Name: p.text1("the action's name"), Failed: true}
+		p.need("FOR")
+		s.Task = p.task()
+		s.Text = p.because()
+		return s
 	case p.word("ASSIGN", "TASK"):
 		s := Assign{Title: p.text1("a task title")}
 		p.need("TO")
@@ -492,7 +550,14 @@ func (p *parser) statement() Statement {
 		if p.word("MERGE") {
 			return Inspect{"MERGE", p.name("a branch name")}
 		}
-		return Inspect{What: p.oneOf("AGENTS", "BRANCHES", "TASKS", "CONFLICTS", "DECISIONS", "SOURCES", "COLLECTIONS", "DATABASE", "GRAPH", "ENTITIES", "ROUTER")}
+		if p.word("ACTIONS") {
+			s := Inspect{What: "ACTIONS"}
+			if p.word("FOR") {
+				s.Name = p.task()
+			}
+			return s
+		}
+		return Inspect{What: p.oneOf("AGENTS", "BRANCHES", "TASKS", "CONFLICTS", "DECISIONS", "SOURCES", "COLLECTIONS", "DATABASE", "GRAPH", "ENTITIES", "ROUTER", "MODEL")}
 	case p.word("CONNECT"):
 		return p.connect()
 	case p.word("DISCONNECT"):
@@ -508,7 +573,7 @@ func (p *parser) statement() Statement {
 	case p.word("CREATE", "COLLECTION"):
 		return p.create()
 	case p.word("DROP", "COLLECTION"):
-		return DropCollection{p.name("a collection name")}
+		return p.dropCollection()
 	case p.word("CREATE", "INDEX"), p.word("CREATE", "UNIQUE", "INDEX"):
 		s := CreateIndex{Unique: strings.EqualFold(p.toks[p.i-2].text, "UNIQUE"), Name: p.name("an index name")}
 		p.need("ON")
@@ -559,7 +624,9 @@ func (p *parser) statement() Statement {
 		s := Remove{Collection: p.name("a collection name")}
 		s.Where = p.whereOrAll()
 		return s
-	case p.word("BEGIN"):
+	case p.word("BEGIN", "CONCURRENT"):
+		return Begin{Concurrent: true}
+	case p.word("BEGIN", "TRANSACTION"), p.word("START", "TRANSACTION"), p.word("BEGIN"):
 		return Begin{}
 	case p.word("COMMIT"):
 		return Commit{}
@@ -592,14 +659,18 @@ func (p *parser) recall() Statement {
 		case p.word("MATCHING"):
 			s.Matching = p.text1("search words")
 		case p.word("NEAR"):
-			s.Near, s.NearClaim = nil, ""
+			s.Near, s.NearClaim, s.NearText = nil, "", ""
 			if t := p.peek(); t.kind == list || t.kind == punct && t.text == "[" {
 				s.Near = p.embedding()
+			} else if t.kind == str {
+				s.NearText = p.text1("a text")
 			} else {
 				s.NearClaim = p.claim()
 			}
 		case p.word("WHERE"):
+			p.claims = true
 			s.Where = p.expr()
+			p.claims = false
 		case p.word("VALID", "AT"):
 			s.ValidAt = p.time()
 		case p.word("AS", "OF"):
@@ -664,10 +735,27 @@ func (p *parser) alter() Statement {
 	return s
 }
 
+// places reads the size of a DECIMAL.
+func (p *parser) places(f *Field) {
+	p.needPunct("(")
+	at := p.i
+	f.Digits = uint8(min(p.count(), MaxDigits+1))
+	p.needPunct(",")
+	f.Places = uint8(min(p.nonNegCount(), MaxDigits+1))
+	if f.Digits > MaxDigits || f.Places > f.Digits {
+		p.i = at
+		p.fail(fmt.Sprintf("expected DECIMAL(digits, places) with at most %d digits, places included", MaxDigits))
+	}
+	p.needPunct(")")
+}
+
 func (p *parser) field() Field {
 	f := Field{Name: p.name("a field name")}
 	p.needPunct(":")
-	f.Type = p.oneOf("TEXT", "INT", "FLOAT", "BOOL", "TIMESTAMP", "UUID")
+	f.Type = p.oneOf("TEXT", "INT", "FLOAT", "BOOL", "TIMESTAMP", "UUID", "DECIMAL")
+	if f.Type == "DECIMAL" {
+		p.places(&f)
+	}
 	for {
 		if p.word("PRIMARY", "KEY") {
 			f.PrimaryKey = true
@@ -691,8 +779,14 @@ func (p *parser) field() Field {
 	}
 }
 
+func (p *parser) dropCollection() Statement {
+	exists := p.word("IF", "EXISTS")
+	return DropCollection{Name: p.name("a collection name"), IfExists: exists}
+}
+
 func (p *parser) create() Statement {
-	s := CreateCollection{Name: p.name("a collection name")}
+	missing := p.word("IF", "NOT", "EXISTS")
+	s := CreateCollection{Name: p.name("a collection name"), IfMissing: missing}
 	p.need("WITH", "SCHEMA")
 	p.needPunct("{")
 	for {
@@ -814,7 +908,34 @@ func (p *parser) find() Statement {
 		}
 	}
 	p.need("IN")
+	p.from(&s, false)
+	return s
+}
+
+// from reads the rest of a FIND or SELECT, starting with the collection.
+func (p *parser) from(s *Find, sql bool) {
+	alias := func() string {
+		if p.word("AS") || sql && p.isName() {
+			return p.name("another name for the collection")
+		}
+		return ""
+	}
 	s.Collection = p.name("a collection name")
+	s.Alias = alias()
+	for {
+		left := p.word("LEFT", "OUTER", "JOIN") || p.word("LEFT", "JOIN")
+		if !left && !p.word("INNER", "JOIN") && !p.word("JOIN") {
+			break
+		}
+		if len(s.Joins) == maxJoins {
+			p.fail(fmt.Sprintf("at most %d collections can be joined to another", maxJoins))
+		}
+		j := Join{Left: left, Collection: p.name("a collection name")}
+		j.Alias = alias()
+		p.need("ON")
+		j.On = p.expr()
+		s.Joins = append(s.Joins, j)
+	}
 	if p.word("WHERE") {
 		s.Where = p.expr()
 	}
@@ -832,9 +953,15 @@ func (p *parser) find() Statement {
 		p.having = false
 	}
 	if p.word("ORDER", "BY") {
-		s.OrderBy = p.result()
-		if s.Desc = p.word("DESC"); !s.Desc {
-			p.word("ASC")
+		for {
+			o := Order{By: p.sortedBy(s, sql)}
+			if o.Desc = p.word("DESC"); !o.Desc {
+				p.word("ASC")
+			}
+			s.Order = append(s.Order, o)
+			if !p.punct(",") {
+				break
+			}
 		}
 	}
 	if p.word("LIMIT") {
@@ -843,7 +970,6 @@ func (p *parser) find() Statement {
 	if p.word("OFFSET") {
 		s.Offset = p.nonNegCount()
 	}
-	return s
 }
 
 func (p *parser) nonNegCount() int {
@@ -994,6 +1120,16 @@ func (p *parser) unary() Expr {
 		}
 		return c
 	}
+	negate := func(e Expr) Expr { return e }
+	if n := p.toks[p.i+min(1, len(p.toks)-1-p.i)]; n.kind == ident && p.peek().kind == ident && strings.EqualFold(p.peek().text, "NOT") &&
+		(strings.EqualFold(n.text, "IN") || strings.EqualFold(n.text, "BETWEEN") || strings.EqualFold(n.text, "LIKE")) {
+		p.i++
+		negate = func(e Expr) Expr { return Not{e} }
+	}
+	if p.word("LIKE") {
+		c.Op, c.Value = "LIKE", Value{p.text1("a pattern")}
+		return negate(c)
+	}
 	if p.word("CONTAINS") {
 		c.Op, c.Value = "CONTAINS", Value{p.text1("text")}
 		return c
@@ -1006,7 +1142,7 @@ func (p *parser) unary() Expr {
 		c.Op, c.Value = "ENDS WITH", Value{p.text1("text")}
 		return c
 	}
-	if notIn := p.word("NOT", "IN"); notIn || p.word("IN") {
+	if p.word("IN") {
 		p.needPunct("(")
 		var out Expr
 		for {
@@ -1026,10 +1162,7 @@ func (p *parser) unary() Expr {
 			}
 		}
 		p.needPunct(")")
-		if notIn {
-			return Not{out}
-		}
-		return out
+		return negate(out)
 	}
 	if p.word("BETWEEN") {
 		lo := p.literal()
@@ -1043,10 +1176,10 @@ func (p *parser) unary() Expr {
 			p.i--
 			p.fail("BETWEEN bounds cannot be NULL")
 		}
-		return And{
+		return negate(And{
 			L: &Comparison{Field: c.Field, Op: ">=", Value: lo},
 			R: &Comparison{Field: c.Field, Op: "<=", Value: hi},
-		}
+		})
 	}
 	for _, op := range []string{"=", "!=", "<>", "<=", ">=", "<", ">"} {
 		if p.punct(op) {
@@ -1054,6 +1187,19 @@ func (p *parser) unary() Expr {
 				op = "!="
 			}
 			c.Op = op
+			if t := p.peek(); !p.claims && p.isName() && !isLiteral(t.text) {
+				if p.having {
+					c.Other = p.result()
+				} else {
+					at := p.i
+					if _, ok := p.aggregate(); ok {
+						p.i = at
+						p.fail("a condition on a total goes after GROUP BY, in HAVING")
+					}
+					c.Other = p.fieldPath("a field")
+				}
+				return c
+			}
 			if c.Value = p.literal(); c.Value.V == nil {
 				p.i--
 				p.fail("use IS NULL to test for a missing value")

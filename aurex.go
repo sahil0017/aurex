@@ -41,6 +41,8 @@ type DB struct {
 
 	limits  atomic.Pointer[map[string]agent.Limits] // as last committed
 	limiter limiter
+	meaning *meaning
+	numbers *kv.Counter
 }
 
 func Open(dir string, o Options) (*DB, error) {
@@ -51,7 +53,8 @@ func Open(dir string, o Options) (*DB, error) {
 	if o.EmbeddingMemory == 0 {
 		o.EmbeddingMemory = 256 << 20
 	}
-	db := &DB{eng: e, writes: newGroup(e), router: router.New(o.EmbeddingMemory), now: o.Now}
+	db := &DB{eng: e, numbers: new(kv.Counter), router: router.New(o.EmbeddingMemory), now: o.Now}
+	db.writes = newGroup(e, db.numbers)
 	if db.now == nil {
 		db.now = time.Now
 	}
@@ -62,7 +65,10 @@ func Open(dir string, o Options) (*DB, error) {
 		if err := cognitive.Init(tx, db.now()); err != nil {
 			return err
 		}
-		return agent.Init(tx, db.now())
+		if err := agent.Init(tx, db.now()); err != nil {
+			return err
+		}
+		return db.numbers.Start(tx)
 	})
 	if err == nil {
 		err = db.loadLimits()
@@ -70,11 +76,18 @@ func Open(dir string, o Options) (*DB, error) {
 	if err != nil {
 		return nil, errors.Join(err, e.Close())
 	}
+	db.meaning = newMeaning(db)
+	if err := db.meaning.load(); err != nil {
+		return nil, errors.Join(err, db.Close())
+	}
 	return db, nil
 }
 
 // Close waits for transactions, so close sessions first.
-func (db *DB) Close() error { return db.eng.Close() }
+func (db *DB) Close() error {
+	db.meaning.close()
+	return db.eng.Close()
+}
 
 // state is the part of a session that a rollback restores.
 type state struct {
@@ -87,13 +100,14 @@ type state struct {
 // goroutines, which then take turns. A session inside BEGIN blocks other
 // sessions from writing until it ends.
 type Session struct {
-	db     *DB
-	mu     sync.Mutex
-	locked bool
-	st     state
-	tx     *engine.Tx // between BEGIN and COMMIT
-	saved  state      // as it was at BEGIN
-	began  time.Time
+	db      *DB
+	mu      sync.Mutex
+	locked  bool
+	st      state
+	tx      *engine.Tx // between BEGIN and COMMIT
+	saved   state      // as it was at BEGIN
+	began   time.Time
+	attempt *attempt // if it was BEGIN CONCURRENT
 
 	token   string // if it logged in with one
 	relimit bool   // limits were changed and not yet put into effect
@@ -114,6 +128,14 @@ func (s *Session) Branch() string { s.mu.Lock(); defer s.mu.Unlock(); return s.s
 // InTransaction reports whether BEGIN is waiting for COMMIT.
 func (s *Session) InTransaction() bool { s.mu.Lock(); defer s.mu.Unlock(); return s.tx != nil }
 
+// Blocking reports whether others that want to write wait for this session's transaction,
+// which one started with BEGIN CONCURRENT does not make them do.
+func (s *Session) Blocking() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.tx != nil && s.attempt == nil
+}
+
 // Close rolls back any open transaction.
 func (s *Session) Close() {
 	s.mu.Lock()
@@ -124,7 +146,7 @@ func (s *Session) Close() {
 func (s *Session) rollback() {
 	if s.tx != nil {
 		s.tx.Rollback()
-		s.tx, s.st, s.relimit = nil, s.saved, false
+		s.tx, s.st, s.relimit, s.attempt = nil, s.saved, false, nil
 	}
 }
 
@@ -215,20 +237,31 @@ func stopped(ctx context.Context) error {
 }
 
 func (s *Session) exec(ctx context.Context, st aql.Statement) (r *Result, err error) {
-	switch st.(type) {
+	switch st := st.(type) {
 	case aql.Begin:
 		if s.tx != nil {
 			return nil, errors.New("already in a transaction")
+		}
+		if st.Concurrent {
+			return s.beginConcurrent()
 		}
 		tx, err := s.db.eng.Begin(true)
 		if err != nil {
 			return nil, err
 		}
+		s.db.numbers.Serve(tx, false)
 		s.tx, s.saved, s.began = tx, s.snapshot(), time.Now()
 		return say("transaction started"), nil
 	case aql.Commit:
 		if s.tx == nil {
 			return nil, errors.New("not in a transaction")
+		}
+		if s.attempt != nil {
+			if err := s.commitConcurrent(); err != nil {
+				return nil, err
+			}
+			s.db.meaning.nudge()
+			return say("committed"), s.applyLimits()
 		}
 		tx := s.tx
 		s.tx = nil
@@ -236,6 +269,7 @@ func (s *Session) exec(ctx context.Context, st aql.Statement) (r *Result, err er
 			s.st = s.saved
 			return nil, err
 		}
+		s.db.meaning.nudge()
 		return say("committed"), s.applyLimits()
 	case aql.Rollback:
 		if s.tx == nil {
@@ -245,6 +279,9 @@ func (s *Session) exec(ctx context.Context, st aql.Statement) (r *Result, err er
 		return say("rolled back"), nil
 	case aql.Help:
 		return say("%s", aql.Summary), nil
+	}
+	if st, err = s.askModel(ctx, st); err != nil {
+		return nil, err
 	}
 	now := s.db.now()
 	run := func(tx *engine.Tx) (err error) {
@@ -257,6 +294,15 @@ func (s *Session) exec(ctx context.Context, st aql.Statement) (r *Result, err er
 			err = stopped(ctx)
 		}
 		return explain(err)
+	}
+	if s.attempt != nil {
+		if err = joinable(st); err == nil {
+			err = run(s.tx)
+		}
+		if err == nil {
+			err = s.attempt.did(st, now, r)
+		}
+		return r, err
 	}
 	if s.tx != nil {
 		err = run(s.tx)
@@ -275,7 +321,48 @@ func (s *Session) exec(ctx context.Context, st aql.Statement) (r *Result, err er
 		s.st, s.relimit = before, false
 		return nil, err
 	}
+	if _, ok := st.(aql.EmbedWith); ok {
+		return r, s.db.meaning.load()
+	}
+	s.db.meaning.nudge()
 	return r, s.applyLimits()
+}
+
+// askModel does the part of a statement that needs the model, which must not hold up a
+// transaction.
+func (s *Session) askModel(ctx context.Context, st aql.Statement) (_ aql.Statement, err error) {
+	ask := func(what string, fn func(ctx context.Context) error) error {
+		if _, choosing := st.(aql.EmbedWith); s.tx != nil && (s.attempt == nil || choosing) {
+			return fmt.Errorf("%s cannot be used inside BEGIN, since others would wait for the model", what)
+		}
+		ctx, cancel, explain := s.timed(ctx)
+		defer cancel()
+		return explain(fn(ctx))
+	}
+	near := func(q *aql.Recall) error {
+		if q.NearText == "" {
+			return nil
+		}
+		return ask("NEAR with text", func(ctx context.Context) error { return s.db.meaning.find(ctx, q) })
+	}
+	switch x := st.(type) {
+	case aql.Recall:
+		err = near(&x)
+		return x, err
+	case aql.Explain:
+		if q, ok := x.Statement.(aql.Recall); ok {
+			err = near(&q)
+			x.Statement = q
+		}
+		return x, err
+	case aql.EmbedWith:
+		if err := s.notLocked("choose the model"); err != nil {
+			return nil, err
+		}
+		err = ask("EMBED WITH", func(ctx context.Context) error { return s.db.meaning.choose(ctx, &x) })
+		return x, err
+	}
+	return st, nil
 }
 
 // applyLimits puts committed limits into effect.

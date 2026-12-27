@@ -298,7 +298,65 @@ schema. Reading stays simple and fast.
 **Cost:** it takes time in proportion to the collection, blocks other writers meanwhile, and
 must fit in memory.
 
-## 29. Repository layout
+## 29. Joins choose their own order, and results keep theirs
+
+A join looks each record up, or reads a collection once into memory, whichever is thought
+cheaper from the sizes of the collections and what their conditions leave. Collections are
+taken in any order for plain joins, and after those for `LEFT` ones. Results still come in
+the order of the primary keys as written, because results must never depend on the plan.
+
+**Cost:** when the best order is not the one written, the results are sorted, and what is
+matched in memory must fit there. How common a value is in a field without an index is a
+guess, so some plans are not the best.
+
+SQL is read into the same statements as AQL instead of having its own engine, so there is
+one meaning to test. Random queries are compared with SQLite, including their order.
+
+**Cost:** only what AQL can express is there, and quotes follow AQL: double quotes can hold
+text.
+
+## 30. Branches of records are layers of what differs
+
+A branch stores only the records and index entries that differ from its parent as it is now.
+Before the parent changes one, it leaves the old version with each open branch. So making a
+branch costs nothing however large the database, the branch keeps a steady view, and the
+same code reads records and uses indexes on every branch.
+
+**Cost:** while branches are open, changing a record for the first time since each forked
+writes it once more for each. Records on a branch are read a little slower. Definitions of
+collections are not branched.
+
+## 31. Index entries hold their key once
+
+An index entry is the indexed fields followed by the primary key, and used to hold the primary
+key again as its value. Now it is read from the end of the entry. Integers in keys take as many
+bytes as they need, in collections made from now on. Pages were left as they are: sharing the
+beginnings of keys within a page would save more, but slow down every read.
+
+**Cost:** the data format is now version 2. A database opened by this version cannot be opened
+by an earlier one. Collections made before keep their longer keys until they are made again.
+
+## 32. The model is asked outside of transactions
+
+A claim is saved at once and listed as waiting for its embedding, in the same transaction. A
+background worker asks the model and saves what it makes. So writing is as fast as without a
+model, and works when there is none.
+
+**Cost:** for a moment a claim can be found by its words but not by its meaning. A search by
+meaning therefore gives waiting claims a few seconds first.
+
+## 33. Concurrent transactions are run twice
+
+`BEGIN CONCURRENT` tries its statements on a private copy, and `COMMIT` runs them again on the
+database as it is, saving only if every result is the same. That is correct whatever the
+statements are, needs no locks and no list of what each one read, and leaves the storage engine
+with one writer, whose crash safety is well tested.
+
+**Cost:** the work is done twice, and a transaction can be refused though its changes would
+have been the same. A total over a busy collection conflicts with every change to it. `BEGIN`
+still makes others wait, as before, and never has to be repeated.
+
+## 34. Repository layout
 
 This follows the PRD, with these differences: transactions and recovery are part of
 `core/engine`, as they share its private state; `core/vfs` is added for crash

@@ -26,14 +26,15 @@ type Router struct {
 	mu           sync.Mutex
 	graph        *graph.Index // never changed once here
 	graphVersion uint64
-	vectors      vectors
+	fill         sync.Mutex // held while reading embeddings into memory
+	vectors      *vectors
 	routes       map[string]*Route
 }
 
 // New returns a router that keeps at most this many bytes of embeddings in memory.
 // The rest are read from the store each time.
 func New(vectorBytes int) *Router {
-	return &Router{vectors: vectors{limit: vectorBytes, byClaim: map[content]int{}}, routes: map[string]*Route{}}
+	return &Router{vectors: newVectors(vectorBytes, 0), routes: map[string]*Route{}}
 }
 
 // Route is how often a way of reaching data was chosen and what it cost.

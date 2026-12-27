@@ -105,8 +105,8 @@ change with every commit, so it runs no queries while nothing happens.
 - It shows one database at a time.
 - Lists of claims show the best 500, and relations the nearest 80. Searching reaches the rest.
 - If two people edit the same cell, the last to save wins. Other cells are left alone.
-- A record's primary key cannot be edited, and a collection's fields cannot be changed
-  after it is made, since AQL has no `ALTER`.
+- A record's primary key cannot be edited. To change a collection's fields, use `ALTER
+  COLLECTION` in a query.
 - An agent is chosen, not signed in. See the [roadmap](roadmap.md).
 - The app is not signed by an Apple developer account, so another Mac will refuse to open
   a copy until it is allowed in System Settings.

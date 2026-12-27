@@ -65,6 +65,9 @@ func SplitAggregate(field string) (fn, path string, ok bool) {
 	return fn, path, true
 }
 
+// EveryField stands for all the fields of a collection in a FIND with this alias.
+func EveryField(alias string) string { return alias + PathSep + PathSep }
+
 // CountDistinct is the function of COUNT(DISTINCT field).
 const CountDistinct = "COUNT DISTINCT"
 
@@ -92,6 +95,11 @@ type (
 		ID        string
 		Embedding []float32
 	}
+	// EmbedWith names the model that gives claims embeddings, or none if it is empty.
+	EmbedWith struct {
+		Model, At string
+		Again     bool // replace the embeddings there are
+	}
 	Confirm    struct{ ID, Reason string }
 	Validate   struct{ ID string }
 	Invalidate struct {
@@ -103,6 +111,7 @@ type (
 		Matching           string
 		Near               []float32 // rank by likeness to this embedding
 		NearClaim          string    // or to that of this claim
+		NearText           string    // or to what a model makes of this, which sets Near
 		Where              Expr
 		ValidAt            *time.Time
 		AsOf               *AsOf
@@ -143,13 +152,25 @@ type (
 		Statements, Seconds int // per minute, and for each statement or transaction
 	}
 	Backup struct{ To string }
+	// PruneHistory removes versions of claims that had been replaced by a time.
+	PruneHistory struct{ Before time.Time }
+
+	StartAction struct {
+		Task, Name string
+		Again      bool
+	}
+	// EndAction says how an action turned out.
+	EndAction struct {
+		Task, Name, Text string
+		Failed           bool
+	}
 
 	Assign     struct{ Title, Agent string }
 	Resume     struct{ Task string }
 	Checkpoint struct{ Task, State string }
 	Complete   struct{ Task, Result string }
 
-	// Inspect names what to show; Name is used only by INSPECT MERGE.
+	// Inspect names what to show. Name is for INSPECT MERGE, and the task in INSPECT ACTIONS.
 	Inspect struct{ What, Name string }
 
 	Field struct {
@@ -157,13 +178,21 @@ type (
 		PrimaryKey, NotNull bool
 		References          string // a collection, or empty
 		OnRemove            string // "" to refuse, "CASCADE" or "SET NULL"
+		// For a DECIMAL, the most digits in all and how many come after the point.
+		Digits, Places uint8 `json:",omitempty"`
 	}
 	CreateCollection struct {
-		Name   string
-		Fields []Field
+		Name      string
+		Fields    []Field
+		Unique    [][]string        // each needing a unique index
+		Targets   map[string]string // the field that a reference names, by field, if it does
+		IfMissing bool
 	}
-	DropCollection struct{ Name string }
-	CreateIndex    struct {
+	DropCollection struct {
+		Name     string
+		IfExists bool
+	}
+	CreateIndex struct {
 		Name, Collection string
 		Fields           []string
 		Unique           bool
@@ -192,15 +221,29 @@ type (
 	}
 	Find struct {
 		Collection string
-		Fields     []string // empty for all; may be aggregates
+		Alias      string // another name for it here, or empty
+		Joins      []Join
+		Fields     []string // empty for all; may be aggregates, or EveryField of a collection
 		As         []string // names for the results, or empty; as long as Fields
 		Where      Expr
 		GroupBy    []string
 		Having     Expr
-		OrderBy    string
-		Desc       bool
+		Order      []Order
 		Limit      int
 		Offset     int
+		Distinct   bool // return each different result once
+		Short      bool // name results by the last part of their path, as SQL does
+	}
+	// Join adds the records of another collection that meet a condition with those
+	// before. Left keeps those that none meets it with.
+	Join struct {
+		Collection, Alias string // the alias may be empty
+		Left              bool
+		On                Expr
+	}
+	Order struct {
+		By   string
+		Desc bool
 	}
 	Update struct {
 		Collection string
@@ -233,7 +276,7 @@ type (
 		Relations []string
 	}
 
-	Begin    struct{}
+	Begin    struct{ Concurrent bool }
 	Commit   struct{}
 	Rollback struct{}
 	Help     struct{}

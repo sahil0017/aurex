@@ -171,7 +171,7 @@ func TestRecordsStoredAsJSON(t *testing.T) {
 		if err := CreateIndex(tx, aql.CreateIndex{Name: "x", Collection: "wide", Fields: []string{"f0"}}); err != nil {
 			return err
 		}
-		tb, err := open(tx, "wide")
+		tb, err := open(tx, Main, "wide")
 		if err != nil {
 			return err
 		}
@@ -198,7 +198,7 @@ func TestRecordsStoredAsJSON(t *testing.T) {
 				return err
 			}
 			if i%2 == 0 {
-				if err := tb.c.Put(key(row[0]), old); err != nil {
+				if err := tb.c.c.Put(tb.key(row[0]), old); err != nil {
 					return err
 				}
 			}
@@ -206,7 +206,7 @@ func TestRecordsStoredAsJSON(t *testing.T) {
 		same := func() {
 			t.Helper()
 			for i, want := range revs {
-				_, _, rev, ok, err := Get(tx, aql.RecordRef{Collection: "wide", Key: val(int64(i))})
+				_, _, rev, ok, err := Get(tx, Main, aql.RecordRef{Collection: "wide", Key: val(int64(i))})
 				if err != nil || !ok || rev != want {
 					t.Fatalf("record %d has revision %s, want %s (%v)", i, rev, want, err)
 				}
@@ -216,7 +216,7 @@ func TestRecordsStoredAsJSON(t *testing.T) {
 			}
 		}
 		same()
-		_, rows, err := Find(tx, aql.Find{Collection: "wide", Where: &aql.Comparison{Field: "f0", Op: ">=", Value: val(int64(-100))}})
+		_, rows, err := Find(tx, Main, aql.Find{Collection: "wide", Where: &aql.Comparison{Field: "f0", Op: ">=", Value: val(int64(-100))}})
 		if err != nil {
 			return err
 		}
@@ -234,7 +234,7 @@ func TestRecordsStoredAsJSON(t *testing.T) {
 			t.Fatalf("found %d of %d", len(rows), want)
 		}
 		// Rewriting a record without changing it moves it to the present form.
-		if _, err := Update(tx, aql.Update{Collection: "wide", Set: map[string]aql.Value{}}); err != nil {
+		if _, err := Update(tx, Main, aql.Update{Collection: "wide", Set: map[string]aql.Value{}}); err != nil {
 			return err
 		}
 		same()

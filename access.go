@@ -144,8 +144,27 @@ func (s *Session) access(tx *engine.Tx, st aql.Statement, now time.Time) (*Resul
 			return nil, fmt.Errorf("backup: %w", err)
 		}
 		return say("backed up to %s (%.1f MB)", st.To, float64(n)/(1<<20)), nil
+	case aql.PruneHistory:
+		if err := s.notLocked("prune history"); err != nil {
+			return nil, err
+		}
+		n, of, err := cognitive.Prune(tx, st.Before, now)
+		if err != nil {
+			return nil, err
+		}
+		r := say("removed %s of %s from before %s", plural(n, "replaced version"), plural(of, "claim"), st.Before.Format(time.RFC3339))
+		if n > 0 {
+			r.note("the space is used again; to make the file smaller, stop AUREX and run: aurex-cli -db DIR compact")
+		}
+		return r, nil
 	}
 	return nil, fmt.Errorf("unhandled statement %T", st)
+}
+
+// Compact rewrites a database that nothing has open so that its file has no unused space,
+// and returns the size in bytes before and after.
+func Compact(dir string, o Options) (before, after int64, err error) {
+	return engine.Compact(dir, o.Engine)
 }
 
 // CopyTo writes a copy of the database to a folder, with another encryption key, or none

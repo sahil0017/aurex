@@ -5,6 +5,7 @@ import (
 	"sync"
 
 	"github.com/sahil0017/aurex/core/engine"
+	"github.com/sahil0017/aurex/internal/kv"
 )
 
 // maxGroup limits how many statements share one commit.
@@ -18,6 +19,7 @@ const maxGroup = 128
 // calls are waiting and so may never return under steady load.
 type group struct {
 	eng     *engine.DB
+	numbers *kv.Counter
 	lead    chan struct{} // holds a token while someone is committing
 	mu      sync.Mutex
 	waiting []*call
@@ -31,7 +33,9 @@ type call struct {
 	done     chan struct{}
 }
 
-func newGroup(e *engine.DB) *group { return &group{eng: e, lead: make(chan struct{}, 1)} }
+func newGroup(e *engine.DB, n *kv.Counter) *group {
+	return &group{eng: e, numbers: n, lead: make(chan struct{}, 1)}
+}
 
 // update runs fn in a write transaction and returns once it is durable. fn may
 // run more than once, and on another caller's goroutine, so each run must start
@@ -108,6 +112,7 @@ func (g *group) try(cs []*call) (bad int, err error) {
 	g.commits++
 	bad = -1
 	err = g.eng.Update(func(tx *engine.Tx) error {
+		g.numbers.Serve(tx, false)
 		for i, c := range cs {
 			if err := c.run(tx); err != nil {
 				bad = i

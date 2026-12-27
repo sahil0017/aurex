@@ -9,7 +9,8 @@ import (
 	"time"
 )
 
-// Value is a literal: nil, bool, int64, float64 or string.
+// Value is a literal: nil, bool, int64, float64 or string. One read from a DECIMAL field
+// is a Decimal.
 type Value struct{ V any }
 
 func (v Value) MarshalJSON() ([]byte, error) {
@@ -93,6 +94,14 @@ func Name(s string) string {
 
 // Compare orders two values. ok is false if they are not comparable.
 func Compare(a, b Value) (c int, ok bool) {
+	if x, ok := a.V.(Decimal); ok {
+		y, err := ToDecimal(b)
+		return x.compare(y), err == nil
+	}
+	if _, ok := b.V.(Decimal); ok {
+		c, ok := Compare(b, a)
+		return -c, ok
+	}
 	switch x := a.V.(type) {
 	case int64:
 		switch y := b.V.(type) {

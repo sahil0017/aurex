@@ -1,7 +1,11 @@
-# Storage format, version 1
+# Storage format, version 2
 
 Integers are little-endian. Checksums are CRC-32C. The format may change without a
 migration path until a first release.
+
+Version 2 differs from 1 only in what the entries of record indexes hold, which is now
+nothing. Version 1 is read, and marked as 2 when it is opened, so that earlier programs, which
+would misread new entries, refuse it.
 
 ```
 mydb/
@@ -10,7 +14,8 @@ mydb/
   LOCK                          held while the database is open
 ```
 
-A `.tmp` file is a leftover from an interrupted creation and is ignored.
+A `compact` folder is left by an interrupted `aurex-cli compact`, and removed when the
+database is next opened. A `.tmp` file is a leftover from an interrupted creation and is ignored.
 
 An encrypted database has the same files. Each `data.aurex` and `.wal` file then starts
 with 4,096 bytes of its own, and what follows is shifted by that much and encrypted with
@@ -70,7 +75,7 @@ body less one slot.
 | Offset in page | Size | Field |
 |---|---|---|
 | 40 | 8 | `AUREXDB\0` |
-| 48 | 4 | Format version |
+| 48 | 4 | Format version, 2 |
 | 52 | 4 | Page size |
 | 56 | 8 | Pages allocated |
 | 64 | 8 | First free page, or 0 |

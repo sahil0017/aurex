@@ -12,13 +12,15 @@ KNOWLEDGE (claims have ids such as k12)
              VALID FROM "2026-01-01"   VALID UNTIL "2027-01-01"   EMBEDDING [0.1, -0.2, ...]
     a FACT needs EVIDENCE; an INFERENCE needs DERIVED FROM
     customers(42) is a record by primary key; the claim becomes stale if it changes
-  RECALL subject | subject.attribute | *  [MATCHING "words"] [NEAR [0.1, -0.2, ...] | NEAR k12]
+  RECALL subject | subject.attribute | *  [MATCHING "words"] [NEAR "text" | NEAR [0.1, -0.2, ...] | NEAR k12]
     [WHERE condition] [REQUIRE EVIDENCE] [INCLUDE STALE | INCLUDE ALL] [VALID AT "time"]
     [AS OF "time" | AS OF k12] [BUDGET n TOKENS] [LIMIT n]
     NEAR ranks by likeness of embeddings, best 10 unless LIMIT or BUDGET is given
     condition fields: id subject attribute value kind confidence source agent state note
   REVISE k1 [TO value] [clauses] [BECAUSE "why"]   claims resting on k1 become stale
   VALIDATE k3                                      k3 still follows from its premises as they are now
+  EMBED [AGAIN] WITH "model" [AT "http://..."] | NONE
+                                                   get embeddings from an Ollama model, for NEAR "text"
   EMBED k1 AS [0.1, ...]                           give a claim an embedding, from your own model
   CONFIRM k1 [BECAUSE "why"]                       it proved right; raises trust in its source
   INVALIDATE k1 [AS WRONG] [BECAUSE "why"]         withdraw; AS WRONG lowers trust in its source
@@ -38,10 +40,15 @@ AGENTS AND TASKS (tasks have ids such as t7)
   LIMIT AGENT name TO 600 STATEMENTS PER MINUTE, 5 SECONDS | LIMIT AGENT name NONE
   ASSIGN TASK "title" TO agent                     RESUME t7
   CHECKPOINT t7 STATE "any text"                   COMPLETE t7 [RESULT "text"]
+  Before doing something outside that must not happen twice, such as sending an email:
+  START ACTION "email invoice 7" FOR t7 [AGAIN]    do it only if this returns perform = true
+  FINISH ACTION "email invoice 7" FOR t7 [RESULT "text"]
+  FAIL ACTION "email invoice 7" FOR t7 [BECAUSE "why"]   it surely did not happen
 
 RECORDS
   CREATE COLLECTION c WITH SCHEMA { id: INT PRIMARY KEY, name: TEXT NOT NULL, ... }
-    types: TEXT INT FLOAT BOOL TIMESTAMP UUID      DROP COLLECTION c
+    types: TEXT INT FLOAT BOOL TIMESTAMP UUID, and DECIMAL(12, 2) for money: 12 digits, 2 after
+    the point, exact; returned as text              DROP COLLECTION c
     refer to another collection's primary key with
       customer: INT REFERENCES customers [ON REMOVE REFUSE | CASCADE | SET NULL]
     and reach its fields in FIND, WHERE and ORDER BY as customer.name
@@ -50,7 +57,9 @@ RECORDS
   ALTER COLLECTION c RENAME FIELD f TO g
   CREATE [UNIQUE] INDEX i ON c (field, ...)        DROP INDEX i ON c
   INSERT INTO c { id: 1, name: "x" }, { ... }
-  FIND RECORDS | field [AS name], ... IN c [WHERE condition] [ORDER BY field [DESC]] [LIMIT n] [OFFSET m]
+  FIND RECORDS | field [AS name], ... IN c [WHERE condition] [ORDER BY field [DESC], ...] [LIMIT n] [OFFSET m]
+  FIND c.name, o.id IN customers AS c [LEFT] JOIN orders AS o ON o.customer = c.id ...
+    LEFT keeps records without a match; fields can be compared with fields
   FIND customer.name, COUNT(*), SUM(total) AS sales IN orders [WHERE condition]
     [GROUP BY customer.name, ...] [HAVING sales > 100] [ORDER BY sales DESC] ...
     totals: COUNT(*) COUNT(field) COUNT(DISTINCT field) SUM AVG MIN MAX; they ignore missing values
@@ -59,6 +68,10 @@ RECORDS
   EXPLAIN FIND | RECALL | TRACE | PATH | UPDATE | REMOVE ...   how it would run, and useful indexes
   EXPLAIN ANALYZE FIND | RECALL | TRACE | PATH ... run it and show counts and times
 
+SQL works too, for records: SELECT [DISTINCT] ... FROM t [LEFT] JOIN u ON ... WHERE ... GROUP BY ...
+  HAVING ... ORDER BY ... LIMIT n; INSERT INTO t (a, b) VALUES (1, 'x'); UPDATE; DELETE FROM;
+  CREATE | ALTER | DROP TABLE. No subqueries, UNION, arithmetic or functions other than totals.
+
 GRAPH
   CONNECT src TO dst AS relation [WEIGHT w] [WITH { k: "v", ... }]
   DISCONNECT src FROM dst AS relation
@@ -66,7 +79,7 @@ GRAPH
   PATH FROM src TO dst [VIA rel, ...]              shortest path (bidirectional BFS)
 
 CONDITIONS   = != < <= > >=   CONTAINS | STARTS WITH | ENDS WITH "text"
-             IN (v1, v2)   NOT IN (v1, v2)   BETWEEN a AND b   IS [NOT] NULL   AND OR NOT ( )
+             LIKE "a%"   [NOT] IN (v1, v2)   BETWEEN a AND b   IS [NOT] NULL   AND OR NOT ( )
 
 PARAMETERS
   $1 or $name stands for quoted text, a number, TRUE, FALSE, NULL or an embedding, with its
@@ -74,6 +87,8 @@ PARAMETERS
 
 OTHER
   BEGIN; ... COMMIT; or ROLLBACK;                  all or nothing; any error rolls back
+  BEGIN CONCURRENT; ... COMMIT;                    without making others wait; COMMIT may ask to run it again
   BACKUP TO "folder"                               a copy of the database, made while it is used
-  INSPECT AGENTS | BRANCHES | TASKS | CONFLICTS | DECISIONS | SOURCES | COLLECTIONS | GRAPH | ENTITIES | ROUTER | DATABASE
+  PRUNE HISTORY BEFORE "2026-01-01"                give up replaced versions of claims from before
+  INSPECT AGENTS | BRANCHES | TASKS | ACTIONS [FOR t7] | CONFLICTS | DECISIONS | SOURCES | COLLECTIONS | GRAPH | ENTITIES | ROUTER | MODEL | DATABASE
   HELP`

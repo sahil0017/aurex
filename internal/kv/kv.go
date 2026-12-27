@@ -31,15 +31,18 @@ const (
 	ByBranch   = "sys/bybranch"   // branch, claim
 	Outcomes   = "sys/outcomes"   // source, claim (confirmed or refuted at some time)
 	Branches   = "sys/branches"
+	Forks      = "sys/forks" // parent, branch, for each that is open
 	Agents     = "sys/agents"
 	Tasks      = "sys/tasks"
-	Tokens     = "sys/tokens" // hash of a secret -> the agent it logs in as
+	Actions    = "sys/actions" // task, name -> what a task did outside
+	Tokens     = "sys/tokens"  // hash of a secret -> the agent it logs in as
 	Schemas    = "sys/schemas"
 	Edges      = "sys/edges"
-	Vectors    = "sys/vectors" // seq -> embedding of a claim's text
+	Vectors    = "sys/vectors"    // seq -> embedding of a claim's text
+	Unembedded = "sys/unembedded" // claim, branch, seq -> text that waits for an embedding
 )
 
-var system = []string{Meta, Claims, Headers, Origins, BySubject, Words, Dependents, ByBranch, Outcomes, Branches, Agents, Tasks, Tokens, Schemas, Edges, Vectors}
+var system = []string{Meta, Claims, Headers, Origins, BySubject, Words, Dependents, ByBranch, Outcomes, Branches, Forks, Agents, Tasks, Actions, Tokens, Schemas, Edges, Vectors, Unembedded}
 
 // Init creates any missing system collections.
 func Init(tx *engine.Tx) error {
@@ -310,7 +313,11 @@ func Next(tx *engine.Tx, now time.Time) (Stamp, error) {
 			return s, err
 		}
 	}
-	s.Seq++
+	if n, ok := tx.Numbers.(*Numbers); ok {
+		s.Seq = n.after(s.Seq)
+	} else {
+		s.Seq++
+	}
 	if now = now.UTC(); now.After(s.At) {
 		s.At = now
 	}

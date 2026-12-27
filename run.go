@@ -63,10 +63,12 @@ func (s *Session) run(tx *engine.Tx, st aql.Statement, now time.Time) (*Result, 
 		return s.inspect(tx, st, now)
 	case aql.Branch, aql.Merge, aql.Discard, aql.Use:
 		return s.branching(tx, st, now)
-	case aql.Register, aql.Assign, aql.Resume, aql.Checkpoint, aql.Complete:
+	case aql.Register, aql.Assign, aql.Resume, aql.Checkpoint, aql.Complete, aql.StartAction, aql.EndAction:
 		return s.agents(tx, st, now)
-	case aql.CreateToken, aql.RevokeTokens, aql.LimitAgent, aql.Backup:
+	case aql.CreateToken, aql.RevokeTokens, aql.LimitAgent, aql.Backup, aql.PruneHistory:
 		return s.access(tx, st, now)
+	case aql.EmbedWith:
+		return s.embedWith(tx, st)
 	case aql.Connect, aql.Disconnect, aql.Trace, aql.Path:
 		return s.graph(tx, st)
 	default:
@@ -125,11 +127,15 @@ func (s *Session) write(tx *engine.Tx, st aql.Statement, now time.Time) (*Result
 		if err != nil {
 			return nil, err
 		}
+		use, err := cognitive.Model(tx) // which will give it another
+		if err != nil {
+			return nil, err
+		}
 		changed, err := w.TextChanged(id)
 		if err != nil {
 			return nil, err
 		}
-		if used && changed {
+		if used && changed && use == nil {
 			r.note("the text changed, so NEAR cannot find %s until EMBED %s AS [...]", id, id)
 		}
 	}
@@ -307,7 +313,7 @@ func (s *Session) read(tx *engine.Tx, st aql.Statement, now time.Time) (*Result,
 		var steps []cognitive.Step
 		on, below := st.ID, 1 // the claim itself is the first step
 		if st.Record != nil {
-			ref, _, _, _, err := record.Get(tx, *st.Record)
+			ref, _, _, _, err := record.Get(tx, s.st.branch, *st.Record)
 			if err != nil {
 				return nil, err
 			}
@@ -340,6 +346,11 @@ func (s *Session) read(tx *engine.Tx, st aql.Statement, now time.Time) (*Result,
 		r := &Result{Columns: []string{"at", "branch", "agent", "change", "claim", "confidence", "reason"}}
 		for _, x := range h {
 			r.row(x.At.Format(time.RFC3339), x.Branch, x.Agent, x.Op, x.String(), round(x.Conf), x.Reason)
+		}
+		if from, err := cognitive.Pruned(tx); err != nil {
+			return nil, err
+		} else if from != nil && h[0].At.Before(*from) {
+			r.note("versions replaced before %s may be missing, since history was pruned", from.Format(time.RFC3339))
 		}
 		return r, nil
 	}
@@ -395,6 +406,18 @@ func (s *Session) inspect(tx *engine.Tx, st aql.Inspect, now time.Time) (*Result
 		for _, t := range ts {
 			r.row(t.ID, t.Title, t.Agent, t.State, t.Epoch, t.Checkpoint, t.Result)
 		}
+	case "ACTIONS":
+		as, err := agent.Actions(tx, st.Name)
+		if err != nil {
+			return nil, err
+		}
+		r.Columns = []string{"task", "action", "state", "attempts", "result", "at", "key"}
+		for _, a := range as {
+			r.row(a.Task, a.Name, a.State, a.Attempts, a.Text, a.At.Format(time.RFC3339), a.Key)
+		}
+		r.Message = plural(len(as), "action")
+	case "MODEL":
+		return s.inspectModel(tx)
 	case "ROUTER":
 		r.Columns = []string{"route", "times used", "read in full", "average ms"}
 		for _, x := range s.db.router.Routes() {
@@ -433,7 +456,7 @@ func (s *Session) inspect(tx *engine.Tx, st aql.Inspect, now time.Time) (*Result
 		for _, c := range cs {
 			var fs []string
 			for _, f := range c.Fields {
-				t := aql.Name(f.Name) + ": " + f.Type
+				t := aql.Name(f.Name) + ": " + f.TypeName()
 				if f.PrimaryKey {
 					t += " PRIMARY KEY"
 				}
@@ -479,11 +502,17 @@ func (s *Session) inspect(tx *engine.Tx, st aql.Inspect, now time.Time) (*Result
 		}
 		return say("storage is intact: %d pages, %d free", c.Pages, c.FreePages), nil
 	case "MERGE":
-		as, cs, err := cognitive.PreviewMerge(tx, st.Name, now)
+		as, records, cs, err := cognitive.PreviewMerge(tx, st.Name, now)
 		if err != nil {
 			return nil, err
 		}
 		r = claimTable(as)
+		for _, c := range records {
+			r.row(c.Ref.String(), c.Text, "record", nil, c.What, "", "", "")
+		}
+		if len(records) > 0 {
+			r.Message += " and " + plural(len(records), "record")
+		}
 		r.Message += " would be merged"
 		for _, c := range cs {
 			r.note("%s conflict: %s", c.Kind, c.Text)
@@ -558,12 +587,22 @@ func (s *Session) branching(tx *engine.Tx, st aql.Statement, now time.Time) (*Re
 		if s.st.branch == st.Name {
 			s.st.branch = m.Into
 		}
-		r := say("merged %s from %s into %s; now on %s", plural(len(m.Merged), "claim"), aql.Name(st.Name), aql.Name(m.Into), aql.Name(s.st.branch))
+		what := plural(len(m.Merged), "claim")
+		if len(m.Records) > 0 {
+			what += " and " + plural(len(m.Records), "record")
+		}
+		r := say("merged %s from %s into %s; now on %s", what, aql.Name(st.Name), aql.Name(m.Into), aql.Name(s.st.branch))
 		if len(m.Skipped) > 0 {
 			r.note("dropped from the branch: %s", strings.Join(m.Skipped, ", "))
 		}
 		if len(m.Superseded) > 0 {
 			r.note("invalidated on %s: %s", aql.Name(m.Into), strings.Join(m.Superseded, ", "))
+		}
+		if m.Dropped > 0 {
+			r.note("kept what %s has where both changed the same thing, in %s", aql.Name(m.Into), plural(m.Dropped, "record"))
+		}
+		if len(m.Records) > 0 && s.st.branch == m.Into {
+			return r, s.noteStale(tx, r, m.Records, now)
 		}
 		return r, nil
 	}
@@ -602,7 +641,39 @@ func (s *Session) agents(tx *engine.Tx, st aql.Statement, now time.Time) (*Resul
 		} else {
 			r.row(t.Checkpoint)
 		}
+		open, err := agent.Unfinished(tx, t.ID)
+		if len(open) > 0 {
+			r.note("started before and not finished, so find out whether they happened: %s", strings.Join(open, ", "))
+		}
+		return r, err
+	case aql.StartAction:
+		if s.tx != nil {
+			return nil, errors.New("START ACTION must be saved before you act, so it cannot be used inside BEGIN")
+		}
+		a, perform, err := agent.StartAction(tx, st, me, s.st.epochs[st.Task], now)
+		if err != nil {
+			return nil, err
+		}
+		r := &Result{Columns: []string{"perform", "state", "result", "attempts", "key"}}
+		r.row(perform, a.State, a.Text, a.Attempts, a.Key)
+		switch {
+		case perform:
+			r.Message = "do it now, then FINISH ACTION or FAIL ACTION"
+		case a.State == agent.Finished:
+			r.Message = "already done, so do not repeat it"
+		default:
+			r.Message = "do not repeat it yet: it was started before, and may or may not have happened"
+			r.note("if you find that it happened, FINISH ACTION; if not, or if repeating is harmless, START ACTION ... AGAIN")
+		}
 		return r, nil
+	case aql.EndAction:
+		if err := agent.EndAction(tx, st, me, s.st.epochs[st.Task], now); err != nil {
+			return nil, err
+		}
+		if st.Failed {
+			return say("recorded that %s did not happen; it can be started again", aql.Quote(st.Name)), nil
+		}
+		return say("finished %s", aql.Quote(st.Name)), nil
 	case aql.Checkpoint:
 		if err := agent.Report(tx, st.Task, me, s.st.epochs[st.Task], st.State, false, now); err != nil {
 			return nil, err
@@ -612,29 +683,51 @@ func (s *Session) agents(tx *engine.Tx, st aql.Statement, now time.Time) (*Resul
 		if err := agent.Report(tx, st.Task, me, s.st.epochs[st.Task], st.Result, true, now); err != nil {
 			return nil, err
 		}
-		return say("completed %s", st.Task), nil
+		r := say("completed %s", st.Task)
+		open, err := agent.Unfinished(tx, st.Task)
+		if len(open) > 0 {
+			r.note("it is not known whether these happened: %s", strings.Join(open, ", "))
+		}
+		return r, err
 	}
 	return nil, fmt.Errorf("unhandled statement %T", st)
 }
 
 func (s *Session) records(tx *engine.Tx, st aql.Statement, now time.Time) (*Result, error) {
 	if q, ok := st.(aql.Find); ok {
-		fields, rows, err := record.Find(tx, q)
+		fields, rows, err := record.Find(tx, s.st.branch, q)
 		if err != nil {
 			return nil, err
 		}
 		return &Result{Columns: fields, Rows: rows, Message: plural(len(rows), "record")}, nil
 	}
-	if err := s.notSandboxed("change records"); err != nil {
-		return nil, err
-	}
-	if s.st.branch != cognitive.Main {
-		return nil, errors.New("records are not branched yet, so they can be changed only from main; USE BRANCH main first")
+	switch st.(type) {
+	case aql.Insert, aql.Update, aql.Remove:
+		if err := s.mayWrite(tx, s.st.branch); err != nil {
+			return nil, err
+		}
+	default:
+		if err := s.notSandboxed("change collections"); err != nil {
+			return nil, err
+		}
+		if s.st.branch != cognitive.Main {
+			return nil, errors.New("branches share the definitions of collections and indexes, so those can be changed only from main; USE BRANCH main first")
+		}
 	}
 	switch st := st.(type) {
 	case aql.CreateCollection:
+		if st.IfMissing {
+			if ok, err := record.Exists(tx, st.Name); err != nil || ok {
+				return say("collection %s already exists and was left as it is", aql.Name(st.Name)), err
+			}
+		}
 		return say("created collection %s", aql.Name(st.Name)), record.Create(tx, st)
 	case aql.DropCollection:
+		if st.IfExists {
+			if ok, err := record.Exists(tx, st.Name); err != nil || !ok {
+				return say("there is no collection %s", aql.Name(st.Name)), err
+			}
+		}
 		return say("dropped collection %s", aql.Name(st.Name)), record.Drop(tx, st.Name)
 	case aql.AlterCollection:
 		refs, err := record.Alter(tx, st)
@@ -649,17 +742,17 @@ func (s *Session) records(tx *engine.Tx, st aql.Statement, now time.Time) (*Resu
 	case aql.DropIndex:
 		return say("dropped index %s on %s", aql.Name(st.Name), aql.Name(st.Collection)), record.DropIndex(tx, st)
 	case aql.Insert:
-		n, err := record.Insert(tx, st)
+		n, err := record.Insert(tx, s.st.branch, st)
 		return &Result{Message: "inserted " + plural(n, "record")}, err
 	case aql.Update:
-		refs, err := record.Update(tx, st)
+		refs, err := record.Update(tx, s.st.branch, st)
 		if err != nil {
 			return nil, err
 		}
 		r := say("updated %s", plural(len(refs), "record"))
 		return r, s.noteStale(tx, r, refs, now)
 	case aql.Remove:
-		x, err := record.Remove(tx, st)
+		x, err := record.Remove(tx, s.st.branch, st)
 		if err != nil {
 			return nil, err
 		}

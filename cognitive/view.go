@@ -112,6 +112,9 @@ func (v *View) AsOf(a *aql.AsOf) (*View, error) {
 		return v, nil
 	}
 	if a.Time != nil {
+		if err := v.remembers(*a.Time); err != nil {
+			return nil, err
+		}
 		c := *v
 		c.known, c.now, c.past = a.Time, *a.Time, true
 		c.reset()
@@ -127,6 +130,9 @@ func (v *View) AsOf(a *aql.AsOf) (*View, error) {
 	first, ok, err := getVersion(v.tx, a.Claim, o.Branch, o.Seq)
 	if err != nil || !ok {
 		return nil, fmt.Errorf("%w: origin of %s: %v", engine.ErrCorrupt, a.Claim, err)
+	}
+	if err := v.remembers(first.At); err != nil {
+		return nil, err
 	}
 	c, err := viewAt(v.tx, o.Branch, o.Seq, first.At)
 	if err == nil {
@@ -261,7 +267,11 @@ func (v *View) RecordState(p RecordPremise) (what, content string, err error) {
 	if ok, err := record.Exists(v.tx, p.Collection); err != nil || !ok {
 		return "removed", "", err
 	}
-	_, content, rev, ok, err := record.Get(v.tx, p.ref())
+	branch, err := record.Standing(v.tx, v.branch)
+	if err != nil {
+		return "", "", err
+	}
+	_, content, rev, ok, err := record.Get(v.tx, branch, p.ref())
 	switch {
 	case err != nil:
 		return "", "", err

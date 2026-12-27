@@ -22,10 +22,11 @@ stale. No agent has to remember to check.
 | **Looking back** | `AS OF` shows what was known at a time, or when a decision was made |
 | **Contradictions** | Two different values for the same thing are marked as disputed |
 | **Trust** | Sources lose trust when their claims prove wrong |
-| **Branches** | Try ideas in isolation, then merge with checks for conflicts |
+| **Branches** | Try ideas in isolation, with claims and records, then merge with checks for conflicts |
 | **Tasks** | Checkpoints saved in one step with what was learned, so work can resume |
-| **Typed records** | Collections with schemas, references, indexes, totals and `EXPLAIN` |
-| **Search** | By words, by meaning (with your own embeddings), or both |
+| **Typed records** | Collections with schemas, references, indexes, joins, totals and `EXPLAIN` |
+| **SQL** | A [documented part](https://github.com/sahil0017/aurex/blob/main/docs/sql.md) works on records, next to AQL |
+| **Search** | By words, by meaning (with a model in Ollama, or your own embeddings), or both |
 | **Relations** | Follow connections between things, and find paths |
 | **Safe to share** | Tokens and TLS on the network, limits for each agent, encryption on disk |
 | **Durable** | Crash-safe transactions, tested by simulating a power cut at every disk operation |
@@ -34,7 +35,7 @@ One small program written in Go, with no other dependencies. You query it in **A
 own language.
 
 **A good fit for** agent memory, research assistants, and local tools that must explain their
-conclusions. **Use something else for** several servers or SQL tools.
+conclusions. **Use something else for** several servers, or tools that need all of SQL.
 
 ## Quick start
 
@@ -176,8 +177,17 @@ RECALL * MATCHING "press ceo" LIMIT 5;
 RECALL * WHERE confidence >= 0.5 AND source = "press release";
 ```
 
-By meaning. AUREX compares embeddings but does not make them, so use a model of your choice.
-These have three numbers to keep the example short; real ones have hundreds:
+By meaning. If [Ollama](https://ollama.com) runs on your computer, get a small model with
+`ollama pull all-minilm`, and name it once. Then search with plain text:
+
+```sql
+EMBED WITH "all-minilm" AT "http://host.docker.internal:11434";
+RECALL * NEAR "who runs the company?" LIMIT 3;
+```
+
+Or give embeddings of your own. Use one way or the other in a database, since embeddings from
+different models cannot be compared. These have three numbers to keep the example short; real
+ones have hundreds:
 
 ```sql
 REMEMBER acme.mood = "customers are leaving" EMBEDDING [0.9, 0.1, 0.0];
@@ -218,7 +228,7 @@ INSERT INTO orders
 UPDATE orders SET paid = TRUE WHERE id = 102;
 ```
 
-Follow a reference with a dot, instead of writing a join:
+Follow a reference with a dot, which is shorter than writing a join:
 
 ```sql
 FIND id, customer.name, total IN orders
@@ -337,7 +347,7 @@ Step by step, with everything you need to run them:
 | [A Python app in Docker](https://github.com/sahil0017/aurex/blob/main/docs/tutorials/2-python-app.md) | A small shop with transactions and error handling |
 | [An agent you can review](https://github.com/sahil0017/aurex/blob/main/docs/tutorials/3-review-an-agent.md) | A sandboxed agent, a merge with a contradiction, and trust in sources |
 | [A worker that survives a crash](https://github.com/sahil0017/aurex/blob/main/docs/tutorials/4-crash-safe-worker.md) | Findings and progress saved together |
-| [Search by meaning](https://github.com/sahil0017/aurex/blob/main/docs/tutorials/5-search-by-meaning.md) | Embeddings from your own model |
+| [Search by meaning](https://github.com/sahil0017/aurex/blob/main/docs/tutorials/5-search-by-meaning.md) | Plain text through a local model, or your own embeddings |
 | [Protect your data](https://github.com/sahil0017/aurex/blob/main/docs/tutorials/6-protect-your-data.md) | Schemas, unique values, references and transactions |
 
 ## AQL at a glance
@@ -351,6 +361,8 @@ Step by step, with everything you need to run them:
 | Look back | `RECALL a AS OF "2026-06-30"` · `RECALL a AS OF k3` |
 | Decide or confirm | `DECIDE "x" BECAUSE k1` · `CONFIRM k1` · `VALIDATE k2` |
 | Records | `INSERT INTO` · `FIND … IN` · `UPDATE … SET` · `REMOVE FROM` |
+| Records with SQL | `SELECT … FROM … JOIN … ON … WHERE …` |
+| Several changes at once | `BEGIN; …; COMMIT` · `BEGIN CONCURRENT; …; COMMIT` |
 | Branches | `BRANCH x` · `USE BRANCH main` · `MERGE x` · `DISCARD BRANCH x` |
 | Look around | `INSPECT COLLECTIONS`, `TASKS`, `AGENTS`, `BRANCHES`, `CONFLICTS` or `SOURCES` |
 | Check storage | `INSPECT DATABASE` |
@@ -362,7 +374,9 @@ Step by step, with everything you need to run them:
 | `permission denied` on `aurex.sock` | Run your app as root or user id 1000 |
 | `No such file or directory` when connecting | Start the AUREX container first, and mount the same volume |
 | `chmod /data/aurex.sock.new: invalid argument` | Use a named volume (`-v mydb:/data`), not a folder on a Mac |
-| `rolled back after 30s without activity` | Keep transactions short: an idle one is undone, so that others can write |
+| `rolled back after 30s without activity` | Keep transactions short: an idle one is undone, so that others can write. One started with `BEGIN CONCURRENT` may wait 10 minutes |
+| `others changed what this transaction depends on` | Nothing was saved. Run the whole transaction again |
+| `unsupported data format version 2` | Version 0.3.0 or later has opened this database, so use that |
 
 ## Benchmark
 
@@ -373,23 +387,25 @@ not in Docker. **Bold** is better by more than 10%.
 | Operation | AUREX | SQLite |
 |---|---|---|
 | Find an order by primary key | **0.003 ms** | 0.005 ms |
-| Find 10 orders by an indexed field | **0.011 ms** | 0.017 ms |
-| Find 10 orders by the customer's name (join) | 0.013 ms | **0.011 ms** |
-| Search 20,000 orders without an index | **0.75 ms** | 0.93 ms |
-| Total of 20,000 orders | 1.08 ms | 0.99 ms |
-| Count and total for each of 2,000 customers | **2.8 ms** | 7.3 ms |
-| Follow relations 3 deep | **0.022 ms** | 0.043 ms |
-| Text search, 1 match | **0.008 ms** | 0.060 ms |
-| Text search, best 10 of 100 matches | **0.15 ms** | 0.19 ms |
+| Find 10 orders by an indexed field | **0.012 ms** | 0.017 ms |
+| Find 10 orders by the customer's name (join) | 0.014 ms | **0.011 ms** |
+| Join 20,000 orders with customers, total by name | **6.5 ms** | 7.9 ms |
+| Search 20,000 orders without an index | **0.77 ms** | 0.94 ms |
+| Total of 20,000 orders | 1.13 ms | **0.99 ms** |
+| Count and total for each of 2,000 customers | **2.9 ms** | 7.3 ms |
+| Follow relations 3 deep | **0.020 ms** | 0.043 ms |
+| Text search, 1 match | **0.008 ms** | 0.062 ms |
+| Text search, best 10 of 100 matches | **0.14 ms** | 0.19 ms |
 | Insert or update one order | 4.0 ms | 4.0 ms |
-| 50 writers at once | **4,791/s** | 195/s |
-| Load 20,000 orders | 116,000/s | 122,000/s |
-| Load 10,000 claims (SQLite: rows in a text index) | 87,000/s | **119,000/s** |
-| Size on disk, in use | 16.9 MB | **8.8 MB** |
-| Size on disk, closed | 7.6 MB | **2.4 MB** |
+| 50 writers at once | **5,369/s** | 195/s |
+| Load 20,000 orders | 137,000/s | 129,000/s |
+| Load 10,000 claims (SQLite: rows in a text index) | 88,000/s | **122,000/s** |
+| Size on disk, in use | 16.0 MB | **6.6 MB** |
+| Size on disk, closed | 6.0 MB | **2.4 MB** |
+| Size on disk, after `compact` and `VACUUM` | 4.3 MB | **2.3 MB** |
 
 **In short:** AUREX is quicker at most lookups, at grouping and text search, and much quicker with
-many writers. SQLite loads claims faster and takes about a third of the space.
+many writers. SQLite loads claims faster and takes about half the space or less.
 
 Read these with care:
 
@@ -472,17 +488,29 @@ docker exec mydb rm -r /tmp/copy
 
 `docker volume rm mydb` deletes the data.
 
+To make the file smaller, stop the database first:
+
+```sh
+docker stop mydb
+docker run --rm -v mydb:/data --entrypoint aurex-cli sahil0012/aurex -db /data compact
+docker start mydb
+```
+
+**Upgrading from 0.2.0 or earlier:** make a backup first. Once version 0.3.0 has opened a
+database, earlier ones refuse it.
+
 ## Limits
 
 - One machine, with one process holding the database. Others connect through it.
-- No SQL or general joins.
+- Part of SQL: no subqueries, `UNION` or arithmetic.
 - Logins apply to the network. Whoever can run commands in the container can do anything.
-- Searching by meaning needs embeddings from your own model.
-- One write transaction runs at a time, though waiting writers share disk syncs.
+- Searching by meaning needs a model in Ollama, or embeddings that you compute.
+- Transactions are saved one after another. `BEGIN CONCURRENT` lets them work at once, and may
+  ask to run one again.
 
 ## Tags and links
 
-`latest`, and one tag for each version, such as `0.2.0`, for `amd64` and `arm64`. The same images
+`latest`, and one tag for each version, such as `0.3.0`, for `amd64` and `arm64`. The same images
 are at `ghcr.io/sahil0017/aurex`.
 
 [Source](https://github.com/sahil0017/aurex) ·

@@ -25,13 +25,14 @@ import (
 	"github.com/sahil0017/aurex/server/mcp"
 )
 
-const usage = `usage: aurex-cli -db DIR [options] [-c AQL | mcp | serve | backup FOLDER]
+const usage = `usage: aurex-cli -db DIR [options] [-c AQL | mcp | serve | backup FOLDER | compact]
 
   aurex-cli -db DIR                    interactive AQL shell, or run AQL from a pipe
   aurex-cli -db DIR -c "RECALL *"      run AQL and exit
   aurex-cli -db DIR -agent NAME mcp    serve an AI agent over MCP on stdin/stdout
   aurex-cli -db DIR serve              share the database until stopped with Ctrl-C
   aurex-cli -db DIR backup FOLDER      copy the database, even while it is used
+  aurex-cli -db DIR compact            make the file as small as it can be, while not in use
   aurex-cli keygen FILE                make a key for an encrypted database
 
 Only one process can open a database. While "serve" is running, the other forms
@@ -79,9 +80,9 @@ func main() {
 	}
 	remote := local.IsAddress(*dir)
 	if *dir == "" || *cache < 1 || flag.NArg() > 2 || (target != "") != (mode == "backup") || mode != "" && *code != "" ||
-		mode != "" && mode != "mcp" && mode != "serve" && mode != "backup" ||
-		mode == "mcp" && *name == "" && !remote || remote && (mode == "serve" || mode == "backup" || *name != "") ||
-		mode != "serve" && *listen != "" || mode != "backup" && *newKeyFile != "" || mode == "serve" && *name != "" ||
+		mode != "" && mode != "mcp" && mode != "serve" && mode != "backup" && mode != "compact" ||
+		mode == "mcp" && *name == "" && !remote || remote && (mode == "serve" || mode == "backup" || mode == "compact" || *name != "") ||
+		mode != "serve" && *listen != "" || mode != "backup" && *newKeyFile != "" || (mode == "serve" || mode == "compact") && *name != "" ||
 		mode != "serve" && *attached {
 		flag.Usage()
 		os.Exit(2)
@@ -162,6 +163,10 @@ func (o options) run() error {
 	if err != nil {
 		return err
 	}
+	opts := aurex.Options{Engine: engine.Options{CachePages: o.cache * pagesPerMB, Key: key}}
+	if mode == "compact" {
+		return compact(dir, opts)
+	}
 	locked := name != ""
 	if !locked {
 		name = agent.Default
@@ -179,7 +184,7 @@ func (o options) run() error {
 	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
 		fmt.Fprintln(os.Stderr, "creating a new database in", dir)
 	}
-	db, err := aurex.Open(dir, aurex.Options{Engine: engine.Options{CachePages: o.cache * pagesPerMB, Key: key}})
+	db, err := aurex.Open(dir, opts)
 	if errors.Is(err, syscall.EWOULDBLOCK) {
 		if k, err := local.Dial(dir, name, locked); err == nil { // only when asked to serve
 			k.Close()
@@ -212,6 +217,20 @@ func (o options) run() error {
 		s.Close()
 	}
 	return errors.Join(err, db.Close())
+}
+
+func compact(dir string, opts aurex.Options) error {
+	if _, err := os.Stat(filepath.Join(dir, "data.aurex")); err != nil {
+		return err // rather than make a new database
+	}
+	before, after, err := aurex.Compact(dir, opts)
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		return fmt.Errorf("%w\nstop whatever is using the database first", err)
+	}
+	if err == nil {
+		fmt.Printf("%.1f MB became %.1f MB\n", float64(before)/(1<<20), float64(after)/(1<<20))
+	}
+	return err
 }
 
 func serve(db *aurex.DB, dir, listen string, attached bool) error {

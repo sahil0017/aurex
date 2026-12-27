@@ -94,6 +94,15 @@ func main() {
 	check(a.db.Close())
 	check(s.close())
 	sizes("closed")
+	_, _, err = aurex.Compact(filepath.Join(dir, "aurex"), aurex.Options{})
+	check(err)
+	files, err := filepath.Glob(filepath.Join(dir, "sqlite", "*"))
+	check(err)
+	if len(files) != 1 {
+		log.Fatal("expected one SQLite file, once closed: ", files)
+	}
+	check(exec.Command("python3", "-c", "import sqlite3, sys; sqlite3.connect(sys.argv[1]).execute('VACUUM')", files[0]).Run())
+	sizes("after compact and VACUUM")
 	fmt.Println("\nTimes are the median, then the 99th percentile; middle of", rounds, "rounds.")
 }
 
@@ -215,6 +224,7 @@ func (a *aurexSide) round(round int) []result {
 		q("Join: 10 orders by customer name", `FIND id, customer.name IN orders WHERE customer.name = "c%d" AND id < 20000`, func(i int) int { return pick(i, customers) }),
 		q("Search 20,000 orders without an index", `FIND RECORDS IN orders WHERE total = %d AND id < 20000`, func(i int) int { return pick(i, 997) }),
 		q("Total of 20,000 orders", `FIND SUM(total) IN orders WHERE id < %d`, func(int) int { return orders }),
+		q("Join 20,000 orders with customers, total by name", `SELECT c.name, SUM(o.total) FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id < %d GROUP BY c.name`, func(int) int { return orders }),
 		q("Count and total for each of 2,000 customers", `FIND customer, COUNT(*), SUM(total) IN orders WHERE id < %d GROUP BY customer`, func(int) int { return orders }),
 		q("Follow relations 3 deep", `TRACE FROM n%d DEPTH 3`, func(i int) int { return pick(i, nodes) }),
 		q("Text search, 1 match", `RECALL * MATCHING "w%d" LIMIT 10`, func(i int) int { return pick(i, claims) }),

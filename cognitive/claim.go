@@ -216,6 +216,11 @@ func (w *Writer) write(v *Version, fresh bool) error {
 	if err != nil {
 		return err
 	}
+	if v.Text == 0 && v.Rev == v.Seq {
+		if err := w.awaitEmbedding(v); err != nil {
+			return err
+		}
+	}
 	w.reset()
 	now := *v // v may be changed and written again
 	keep(&w.cache, v.ID, &now)
@@ -244,7 +249,7 @@ func (w *Writer) premises(ids []string) ([]Premise, error) {
 func (w *Writer) records(refs []aql.RecordRef) ([]RecordPremise, error) {
 	var out []RecordPremise
 	for _, r := range refs {
-		full, _, rev, ok, err := record.Get(w.tx, r)
+		full, _, rev, ok, err := record.Get(w.tx, w.branch, r)
 		if err != nil {
 			return nil, err
 		}
@@ -304,7 +309,11 @@ func (w *Writer) create(v *Version) error {
 	if err != nil {
 		return err
 	}
-	v.ID, v.Agent = kv.ClaimID(s.Seq), w.Agent
+	name, err := kv.Name(w.tx, s)
+	if err != nil {
+		return err
+	}
+	v.ID, v.Agent = kv.ClaimID(name), w.Agent
 	b, _ := origin{w.branch, s.Seq}.MarshalBinary()
 	if err := kv.PutLater(w.tx, kv.Origins, v.ID, b); err != nil {
 		return err
@@ -458,7 +467,7 @@ func (w *Writer) Revise(s aql.Revise) (*Assessment, error) {
 		// The text is shared with earlier versions, perhaps on other branches, whose
 		// embedding must not change with this one.
 		v.Text = 0
-		if err := w.rewrite(v); err != nil {
+		if err := w.rewrite(v); err != nil { // no need to wait for one, as it is given
 			return nil, err
 		}
 	}
@@ -484,6 +493,9 @@ func (w *Writer) embed(v *Version, e []float32) error {
 	}
 	s, err := w.next()
 	if err != nil {
+		return err
+	}
+	if err := w.embeddedOtherwise(v); err != nil {
 		return err
 	}
 	return router.PutVector(w.tx, s.Seq, v.ID, v.text(), e)
