@@ -50,6 +50,38 @@ The second command opens a shell. End statements with `;`, type `HELP;` for the 
 docker exec mydb aurex-cli -db /data -c 'INSPECT DATABASE'
 ```
 
+## Inside AUREX
+
+The drawings are simplified. [Architecture](https://github.com/sahil0017/aurex/blob/main/docs/ARCHITECTURE.md)
+has the details.
+
+### A write survives a power cut
+
+AUREX answers only once a change is in the log on disk. After a crash, it replays the log.
+
+![A change goes to a private copy of a page in memory, then to a log that is synced to disk, and only then does AUREX answer. After a power cut the log is replayed, so everything answered as saved is still there](https://raw.githubusercontent.com/sahil0017/aurex/main/docs/images/write.gif)
+
+### A conclusion becomes stale
+
+Each claim remembers the revision of what it was based on. A mismatch means it is stale, so nothing
+has to be updated and nothing can be missed.
+
+![Each claim remembers which revision of its premise it used. When the premise gets a new revision, the claim that used the old one is stale, and so is the decision based on it](https://raw.githubusercontent.com/sahil0017/aurex/main/docs/images/stale.gif)
+
+### A query finds its record
+
+A key or an index leads straight to the right page. Without one, AUREX reads the whole collection,
+and `EXPLAIN` suggests an index.
+
+![A search by id reads three pages of a tree: the top, one in the middle and one at the bottom. A search without a key or an index reads every page at the bottom](https://raw.githubusercontent.com/sahil0017/aurex/main/docs/images/find.gif)
+
+### Writers share a disk sync
+
+Changes that arrive while the disk is busy are saved together. That is why many writers at once are
+much faster than one.
+
+![While one change is being synced to disk, other writers wait together, and then all go to disk in the next sync](https://raw.githubusercontent.com/sahil0017/aurex/main/docs/images/sync.gif)
+
 ## Tutorial
 
 Run these in order in the shell, on a new database. Claims get ids such as `k1`. Numbers can

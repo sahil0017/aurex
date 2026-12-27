@@ -107,7 +107,7 @@ go run ./bench               # compared with SQLite, about a minute
 - [Tutorials](docs/tutorials/README.md): AQL in ten steps, then complete examples
 - [AQL reference](docs/aql.md)
 - [The macOS app](docs/macos-app.md)
-- [Architecture](docs/ARCHITECTURE.md): how it works and what it guarantees
+- [Architecture](docs/ARCHITECTURE.md): how it works and what it guarantees, with animations
 - [Storage format](docs/storage-format.md): the bytes on disk
 - [Design decisions](docs/decisions.md): what was chosen, and what it costs
 - [Roadmap](docs/roadmap.md): what is built and what is not
