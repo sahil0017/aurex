@@ -1,5 +1,7 @@
 # AUREX
 
+![When a fact is revised, AUREX marks the conclusion and the decision that rest on it as stale](docs/images/banner.png)
+
 AUREX is an embedded database for AI agents and the applications around them. It
 stores knowledge along with the reasons for believing it, and notices when those
 reasons no longer hold.
@@ -102,7 +104,7 @@ go run ./bench               # compared with SQLite, about a minute
 ## Documentation
 
 - [Knowledge, branches and tasks](docs/agentic.md): the ideas, with an example
-- [Tutorial](docs/dockerhub.md#tutorial): AQL in ten steps
+- [Tutorials](docs/tutorials/README.md): AQL in ten steps, then complete examples
 - [AQL reference](docs/aql.md)
 - [The macOS app](docs/macos-app.md)
 - [Architecture](docs/ARCHITECTURE.md): how it works and what it guarantees
