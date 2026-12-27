@@ -1,0 +1,31 @@
+# Copies a released image from GitHub's registry to Docker Hub. Runs after each
+# release, or by hand for a version that is already released.
+name: Docker Hub
+on:
+  workflow_call:
+    inputs:
+      version: { type: string, required: true }
+    secrets:
+      DOCKERHUB_TOKEN: { required: false }
+  workflow_dispatch:
+    inputs:
+      version: { type: string, required: true, description: "Released version, such as 0.1.0" }
+permissions: {}
+jobs:
+  copy:
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          VERSION: ${{ inputs.version }}
+          FROM: ghcr.io/sahil0017/aurex
+          TO: docker.io/sahil0012/aurex
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::error::The DOCKERHUB_TOKEN secret is not set"
+            exit 1
+          fi
+          echo "$TOKEN" | docker login -u sahil0012 --password-stdin
+          version=${VERSION#v}
+          docker buildx imagetools create -t "$TO:$version" "$FROM:$version"
+          docker buildx imagetools create -t "$TO:latest" "$FROM:latest"
