@@ -267,7 +267,38 @@ where a literal is allowed.
 **Cost:** the statement is still parsed each time, since values are part of what is
 parsed. Parsing took 0.4 µs for a typical claim.
 
-## 26. Repository layout
+## 26. Network clients pin a certificate and log in with a token
+
+The server makes its own certificate, and the address given to a client holds its
+fingerprint. This needs no domain, certificate authority or renewal, and there is no way to
+connect without encryption by mistake. The certificate is stored in the database, so a
+restored backup is recognised. Tokens are random, so a plain hash of them is safe to store.
+
+Only the socket can manage tokens and limits. A stolen token therefore cannot make others.
+
+**Cost:** clients must check the fingerprint themselves, and ordinary certificates cannot
+be used. A token is looked up again for each request, so that revoking works at once.
+
+## 27. Encryption below the storage engine
+
+Files are encrypted under `core/vfs`, so pages, the log and recovery are unchanged. XTS
+keeps lengths the same. Appending to the log rewrites up to 15 durable bytes with the same
+ciphertext, and so is as safe against power cuts as before; the crash tests run with
+encryption too. Authenticated modes would detect tampering, but need space for a tag in
+each page and a rewrite of the log's last block, which a power cut could then destroy.
+
+**Cost:** tampering is not detected, and someone who sees the disk repeatedly can tell
+which 16-byte blocks changed. Encrypting took 9 µs for a page of 8 KiB.
+
+## 28. Changing fields rewrites records
+
+`ALTER COLLECTION` writes records again at once, instead of keeping several versions of the
+schema. Reading stays simple and fast.
+
+**Cost:** it takes time in proportion to the collection, blocks other writers meanwhile, and
+must fit in memory.
+
+## 29. Repository layout
 
 This follows the PRD, with these differences: transactions and recovery are part of
 `core/engine`, as they share its private state; `core/vfs` is added for crash

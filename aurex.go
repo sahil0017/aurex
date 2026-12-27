@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"maps"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sahil0017/aurex/agent"
@@ -37,6 +38,9 @@ type DB struct {
 	writes *group
 	router *router.Router
 	now    func() time.Time
+
+	limits  atomic.Pointer[map[string]agent.Limits] // as last committed
+	limiter limiter
 }
 
 func Open(dir string, o Options) (*DB, error) {
@@ -47,7 +51,7 @@ func Open(dir string, o Options) (*DB, error) {
 	if o.EmbeddingMemory == 0 {
 		o.EmbeddingMemory = 256 << 20
 	}
-	db := &DB{e, newGroup(e), router.New(o.EmbeddingMemory), o.Now}
+	db := &DB{eng: e, writes: newGroup(e), router: router.New(o.EmbeddingMemory), now: o.Now}
 	if db.now == nil {
 		db.now = time.Now
 	}
@@ -60,6 +64,9 @@ func Open(dir string, o Options) (*DB, error) {
 		}
 		return agent.Init(tx, db.now())
 	})
+	if err == nil {
+		err = db.loadLimits()
+	}
 	if err != nil {
 		return nil, errors.Join(err, e.Close())
 	}
@@ -86,6 +93,10 @@ type Session struct {
 	st     state
 	tx     *engine.Tx // between BEGIN and COMMIT
 	saved  state      // as it was at BEGIN
+	began  time.Time
+
+	token   string // if it logged in with one
+	relimit bool   // limits were changed and not yet put into effect
 }
 
 // Session starts a session as a registered agent, on the main branch. If locked,
@@ -113,7 +124,7 @@ func (s *Session) Close() {
 func (s *Session) rollback() {
 	if s.tx != nil {
 		s.tx.Rollback()
-		s.tx, s.st = nil, s.saved
+		s.tx, s.st, s.relimit = nil, s.saved, false
 	}
 }
 
@@ -168,10 +179,19 @@ func (s *Session) ExecContext(ctx context.Context, text string, args ...any) ([]
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.token != "" { // it may have been revoked
+		if err := s.db.eng.View(func(tx *engine.Tx) error { _, err := agent.Login(tx, s.token); return err }); err != nil {
+			s.rollback()
+			return nil, err
+		}
+	}
 	var out []*Result
 	for _, st := range stmts {
 		var r *Result
 		err := stopped(ctx)
+		if err == nil {
+			err = s.limited(st)
+		}
 		if err == nil {
 			r, err = s.exec(ctx, st)
 		}
@@ -204,7 +224,7 @@ func (s *Session) exec(ctx context.Context, st aql.Statement) (r *Result, err er
 		if err != nil {
 			return nil, err
 		}
-		s.tx, s.saved = tx, s.snapshot()
+		s.tx, s.saved, s.began = tx, s.snapshot(), time.Now()
 		return say("transaction started"), nil
 	case aql.Commit:
 		if s.tx == nil {
@@ -216,7 +236,7 @@ func (s *Session) exec(ctx context.Context, st aql.Statement) (r *Result, err er
 			s.st = s.saved
 			return nil, err
 		}
-		return say("committed"), nil
+		return say("committed"), s.applyLimits()
 	case aql.Rollback:
 		if s.tx == nil {
 			return nil, errors.New("not in a transaction")
@@ -228,13 +248,15 @@ func (s *Session) exec(ctx context.Context, st aql.Statement) (r *Result, err er
 	}
 	now := s.db.now()
 	run := func(tx *engine.Tx) (err error) {
+		ctx, cancel, explain := s.timed(ctx)
+		defer cancel()
 		// Others may share the transaction, and saving it must not be stopped.
 		tx.Stop = ctx.Done()
 		defer func() { tx.Stop = nil }()
 		if r, err = s.run(tx, st, now); err == nil {
 			err = stopped(ctx)
 		}
-		return err
+		return explain(err)
 	}
 	if s.tx != nil {
 		err = run(s.tx)
@@ -250,8 +272,17 @@ func (s *Session) exec(ctx context.Context, st aql.Statement) (r *Result, err er
 		return run(tx)
 	})
 	if err != nil {
-		s.st = before
+		s.st, s.relimit = before, false
 		return nil, err
 	}
-	return r, nil
+	return r, s.applyLimits()
+}
+
+// applyLimits puts committed limits into effect.
+func (s *Session) applyLimits() error {
+	if !s.relimit {
+		return nil
+	}
+	s.relimit = false
+	return s.db.loadLimits()
 }

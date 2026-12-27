@@ -1,9 +1,10 @@
-// Package local lets several processes on one computer share a database. One
-// process opens it and serves sessions on a socket in the database directory; the
+// Package local lets several processes share a database. One process opens it and
+// serves sessions on a socket in the database directory, and on a network if asked; the
 // others connect to that. Requests and replies are single lines of JSON.
 //
-// Access is controlled by file permissions: only the owner can connect. Clients
-// choose which agent to act as, just as they could by opening the files.
+// The socket is controlled by file permissions: only the owner can connect. Clients
+// choose which agent to act as, just as they could by opening the files. On a network
+// they must log in: see ListenNetwork.
 package local
 
 import (
@@ -35,6 +36,14 @@ func Path(dir string) string { return filepath.Join(dir, "aurex.sock") }
 type hello struct {
 	Agent  string
 	Locked bool
+	Token  string `json:",omitempty"` // on a network, in place of the others
+}
+
+func parseHello(line []byte) (h hello, err error) {
+	if json.Unmarshal(line, &h) != nil {
+		err = errors.New("invalid request")
+	}
+	return h, err
 }
 
 type request struct {
@@ -59,6 +68,8 @@ type reply struct {
 	InTransaction bool
 }
 
+func (r reply) to(w io.Writer) bool { return json.NewEncoder(w).Encode(r) == nil }
+
 // Server shares one open database.
 type Server struct {
 	// IdleTransaction is how long a client may leave a transaction open without
@@ -69,6 +80,9 @@ type Server struct {
 	db   *aurex.DB
 	l    *net.UnixListener
 	path string
+
+	network   net.Listener  // or nil
+	strangers chan struct{} // holds a token for each client logging in
 
 	mu     sync.Mutex
 	closed bool
@@ -104,8 +118,22 @@ func Listen(db *aurex.DB, dir string) (*Server, error) {
 
 // Serve accepts clients until Close.
 func (s *Server) Serve() error {
+	if s.network == nil {
+		return s.accept(s.l, s.client)
+	}
+	done := make(chan error, 2)
+	go func() { done <- s.accept(s.l, s.client) }()
+	go func() { done <- s.accept(s.network, s.remote) }()
+	err := <-done
+	if err != nil { // the other is still running
+		return err
+	}
+	return <-done
+}
+
+func (s *Server) accept(l net.Listener, serve func(net.Conn)) error {
 	for {
-		c, err := s.l.Accept()
+		c, err := l.Accept()
 		s.mu.Lock()
 		if s.closed {
 			s.mu.Unlock()
@@ -123,7 +151,7 @@ func (s *Server) Serve() error {
 		s.mu.Unlock()
 		go func() {
 			defer s.wg.Done()
-			s.client(c)
+			serve(c)
 			s.mu.Lock()
 			delete(s.conns, c)
 			s.mu.Unlock()
@@ -145,19 +173,42 @@ func (s *Server) Close() error {
 	}
 	s.mu.Unlock()
 	err := errors.Join(s.l.Close(), os.Remove(s.path))
+	if s.network != nil {
+		err = errors.Join(err, s.network.Close())
+	}
 	s.wg.Wait()
 	return err
 }
 
 func (s *Server) client(c net.Conn) {
+	defer c.Close()
+	in := bufio.NewReader(c)
+	line, err := in.ReadBytes('\n')
+	if err != nil {
+		return
+	}
+	h, err := parseHello(line)
+	var ses *aurex.Session
+	if err == nil {
+		ses, err = s.db.Session(h.Agent, h.Locked)
+	}
+	if err != nil {
+		reply{Error: err.Error()}.to(c)
+		return
+	}
+	s.session(c, in, ses)
+}
+
+// session answers a client that has said who it is.
+func (s *Server) session(c net.Conn, from io.Reader, ses *aurex.Session) {
+	defer ses.Close()
 	gone := make(chan struct{})
 	defer close(gone)
-	defer c.Close()
 	lines := make(chan job)
 	go func() {
 		defer close(lines)
 		stop := func() {} // for the latest request
-		in := bufio.NewScanner(c)
+		in := bufio.NewScanner(from)
 		in.Buffer(nil, maxRequest)
 		for in.Scan() {
 			if b := in.Bytes(); len(b) < 100 && bytes.Contains(b, stopLine) {
@@ -177,30 +228,12 @@ func (s *Server) client(c net.Conn) {
 			}
 		}
 	}()
-	enc := json.NewEncoder(c)
-
-	var h hello
-	first, ok := <-lines
-	if !ok {
-		return
-	}
-	first.done()
-	if err := json.Unmarshal(first.line, &h); err != nil {
-		enc.Encode(reply{Error: "invalid request"})
-		return
-	}
-	ses, err := s.db.Session(h.Agent, h.Locked)
-	if err != nil {
-		enc.Encode(reply{Error: err.Error()})
-		return
-	}
-	defer ses.Close()
 	send := func(rs []*aurex.Result, err error) bool {
 		r := reply{Results: rs, Agent: ses.Agent(), Branch: ses.Branch(), InTransaction: ses.InTransaction()}
 		if err != nil {
 			r.Error = err.Error()
 		}
-		return enc.Encode(r) == nil
+		return r.to(c)
 	}
 	if !send(nil, nil) {
 		return
@@ -264,9 +297,13 @@ func Dial(dir, agent string, locked bool) (*Client, error) {
 	if err != nil { // no socket, or one left by a server that was killed
 		return nil, ErrNoServer
 	}
+	return newClient(c, hello{Agent: agent, Locked: locked})
+}
+
+func newClient(c net.Conn, h hello) (*Client, error) {
 	k := &Client{c: c, r: json.NewDecoder(c)}
 	k.r.UseNumber() // keeps large integers exact
-	if _, err := k.send(hello{agent, locked}); err != nil {
+	if _, err := k.send(h); err != nil {
 		c.Close()
 		return nil, err
 	}

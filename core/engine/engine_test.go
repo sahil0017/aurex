@@ -387,7 +387,15 @@ var crashOptions = Options{PageSize: 4096, CachePages: 6, CheckpointBytes: 100 <
 // Cut the power at every single disk operation of a workload, sometimes again
 // during recovery, and require exactly the acknowledged state (or, for the
 // commit in flight, all of it or none of it).
-func TestCrashAtEveryOperation(t *testing.T) {
+func TestCrashAtEveryOperation(t *testing.T) { crashEverywhere(t, crashOptions) }
+
+func TestCrashAtEveryOperationEncrypted(t *testing.T) {
+	o := crashOptions
+	o.Key = bytes.Repeat([]byte{1}, vfs.KeySize)
+	crashEverywhere(t, o)
+}
+
+func crashEverywhere(t *testing.T, crashOptions Options) {
 	seeds, variants := 4, 3
 	if testing.Short() {
 		seeds, variants = 1, 1

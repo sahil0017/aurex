@@ -19,7 +19,8 @@ type Row []aql.Value
 //
 //	u8 format = 1 | a bit for each field, set if it has a value | the values
 //
-// with the values in the order of the schema's fields, which never changes. An
+// with the values in the order of the schema's fields. Alter writes records again if
+// it changes that. An
 // INT is a zigzag varint, a FLOAT eight bytes, a BOOL one, and anything else a
 // varint length and text. Conditions are tested on this form directly, so a search
 // builds a Row only for the records it returns.

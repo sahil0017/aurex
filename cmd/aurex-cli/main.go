@@ -3,12 +3,16 @@ package main
 
 import (
 	"bufio"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -16,19 +20,30 @@ import (
 	"github.com/sahil0017/aurex"
 	"github.com/sahil0017/aurex/agent"
 	"github.com/sahil0017/aurex/core/engine"
+	"github.com/sahil0017/aurex/core/vfs"
 	"github.com/sahil0017/aurex/server/local"
 	"github.com/sahil0017/aurex/server/mcp"
 )
 
-const usage = `usage: aurex-cli -db DIR [-cache MB] [-agent NAME] [-c AQL | mcp | serve]
+const usage = `usage: aurex-cli -db DIR [options] [-c AQL | mcp | serve | backup FOLDER]
 
   aurex-cli -db DIR                    interactive AQL shell, or run AQL from a pipe
   aurex-cli -db DIR -c "RECALL *"      run AQL and exit
   aurex-cli -db DIR -agent NAME mcp    serve an AI agent over MCP on stdin/stdout
   aurex-cli -db DIR serve              share the database until stopped with Ctrl-C
+  aurex-cli -db DIR backup FOLDER      copy the database, even while it is used
+  aurex-cli keygen FILE                make a key for an encrypted database
 
 Only one process can open a database. While "serve" is running, the other forms
 connect to it instead, so any number can be used at once.
+
+With "serve", -listen ADDRESS also serves other computers and containers, for example
+-listen :7878. They log in with a token, made with CREATE TOKEN FOR agent, and connect
+by giving -db the address that comes with it, or by setting AUREX_URL to it.
+
+-key-file FILE, or AUREX_KEY_FILE, is the key of an encrypted database. A new database
+given a key is encrypted. If the key is lost, so is the data. To encrypt an existing
+database, or change its key, close it and use: -new-key-file FILE backup FOLDER
 
 With "serve", -attached stops the server when its standard input closes, so that a
 program which starts one does not leave it running.
@@ -45,18 +60,34 @@ func main() {
 	name := flag.String("agent", "", "registered agent to act as")
 	code := flag.String("c", "", "AQL to run")
 	cache := flag.Int("cache", 32, "cache size in MB")
+	listen := flag.String("listen", "", "with serve, a network address to serve too")
+	keyFile := flag.String("key-file", os.Getenv("AUREX_KEY_FILE"), "file holding the encryption key")
+	newKeyFile := flag.String("new-key-file", "", "with backup, file holding the key for the copy")
 	attached := flag.Bool("attached", false, "with serve, stop when standard input closes")
 	flag.Usage = func() { fmt.Fprint(os.Stderr, usage) }
 	flag.Parse()
-	mode := flag.Arg(0)
-	if *dir == "" || *cache < 1 || flag.NArg() > 1 || mode != "" && *code != "" ||
-		mode != "" && mode != "mcp" && mode != "serve" ||
-		mode == "mcp" && *name == "" || mode == "serve" && *name != "" ||
+	mode, target := flag.Arg(0), flag.Arg(1)
+	if mode == "keygen" && flag.NArg() == 2 {
+		if err := keygen(target); err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if *dir == "" {
+		*dir = os.Getenv("AUREX_URL")
+	}
+	remote := local.IsAddress(*dir)
+	if *dir == "" || *cache < 1 || flag.NArg() > 2 || (target != "") != (mode == "backup") || mode != "" && *code != "" ||
+		mode != "" && mode != "mcp" && mode != "serve" && mode != "backup" ||
+		mode == "mcp" && *name == "" && !remote || remote && (mode == "serve" || mode == "backup" || *name != "") ||
+		mode != "serve" && *listen != "" || mode != "backup" && *newKeyFile != "" || mode == "serve" && *name != "" ||
 		mode != "serve" && *attached {
 		flag.Usage()
 		os.Exit(2)
 	}
-	if err := run(*dir, *name, *code, mode, *cache, *attached); err != nil {
+	o := options{*dir, *name, *code, mode, target, *listen, *keyFile, *newKeyFile, *cache, *attached}
+	if err := o.run(); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
@@ -71,12 +102,71 @@ type session interface {
 
 const pagesPerMB = 1 << 20 / 8192
 
-func run(dir, name, code, mode string, cache int, attached bool) error {
+type options struct {
+	dir, name, code, mode, target string
+	listen, keyFile, newKeyFile   string
+	cache                         int
+	attached                      bool
+}
+
+func keygen(path string) error {
+	b := make([]byte, vfs.KeySize)
+	rand.Read(b)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(f, hex.EncodeToString(b))
+	if err = errors.Join(err, f.Sync(), f.Close()); err == nil {
+		fmt.Fprintln(os.Stderr, "wrote", path, "- keep a copy somewhere safe; without it the data cannot be read")
+	}
+	return err
+}
+
+func readKey(path string) ([]byte, error) {
+	if path == "" {
+		return nil, nil
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	key, err := hex.DecodeString(strings.TrimSpace(string(b)))
+	if err != nil || len(key) != vfs.KeySize {
+		return nil, fmt.Errorf("%s does not hold a key; make one with: aurex-cli keygen FILE", path)
+	}
+	return key, nil
+}
+
+func (o options) run() error {
+	dir, name, code, mode := o.dir, o.name, o.code, o.mode
+	if local.IsAddress(dir) {
+		k, err := local.DialNetwork(dir)
+		if err != nil {
+			return err
+		}
+		defer k.Close()
+		return use(k, code, mode)
+	}
+	if mode == "backup" {
+		to, err := filepath.Abs(o.target) // a server may be running elsewhere
+		if err != nil {
+			return err
+		}
+		if _, err := os.Stat(dir); err != nil {
+			return err
+		}
+		code = `BACKUP TO "` + strings.ReplaceAll(to, `"`, `""`) + `"`
+	}
+	key, err := readKey(o.keyFile)
+	if err != nil {
+		return err
+	}
 	locked := name != ""
 	if !locked {
 		name = agent.Default
 	}
-	if mode != "serve" {
+	if mode != "serve" && o.newKeyFile == "" {
 		k, err := local.Dial(dir, name, locked)
 		if err == nil {
 			defer k.Close()
@@ -89,10 +179,13 @@ func run(dir, name, code, mode string, cache int, attached bool) error {
 	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
 		fmt.Fprintln(os.Stderr, "creating a new database in", dir)
 	}
-	db, err := aurex.Open(dir, aurex.Options{Engine: engine.Options{CachePages: cache * pagesPerMB}})
+	db, err := aurex.Open(dir, aurex.Options{Engine: engine.Options{CachePages: o.cache * pagesPerMB, Key: key}})
 	if errors.Is(err, syscall.EWOULDBLOCK) {
 		if k, err := local.Dial(dir, name, locked); err == nil { // only when asked to serve
 			k.Close()
+			if o.newKeyFile != "" {
+				return errors.New("stop the server first, to make a copy with another key")
+			}
 			return errors.New("a server is already running for this database")
 		}
 		return fmt.Errorf("%w\nto share it, stop that process and run: aurex-cli -db DIR serve", err)
@@ -101,7 +194,17 @@ func run(dir, name, code, mode string, cache int, attached bool) error {
 		return err
 	}
 	if mode == "serve" {
-		return errors.Join(serve(db, dir, attached), db.Close())
+		return errors.Join(serve(db, dir, o.listen, o.attached), db.Close())
+	}
+	if o.newKeyFile != "" {
+		key, err := readKey(o.newKeyFile)
+		if err == nil {
+			err = db.CopyTo(o.target, key)
+		}
+		if err == nil {
+			fmt.Println("copied to", o.target, "with the new key")
+		}
+		return errors.Join(err, db.Close())
 	}
 	s, err := db.Session(name, locked)
 	if err == nil {
@@ -111,10 +214,17 @@ func run(dir, name, code, mode string, cache int, attached bool) error {
 	return errors.Join(err, db.Close())
 }
 
-func serve(db *aurex.DB, dir string, attached bool) error {
+func serve(db *aurex.DB, dir, listen string, attached bool) error {
 	srv, err := local.Listen(db, dir)
 	if err != nil {
 		return err
+	}
+	if listen != "" {
+		at, fingerprint, err := srv.ListenNetwork(listen)
+		if err != nil {
+			return errors.Join(err, srv.Close())
+		}
+		fmt.Fprintf(os.Stderr, "listening on %s; clients log in with aurex://TOKEN@HOST:%d?cert=%s\n", at, at.(*net.TCPAddr).Port, fingerprint)
 	}
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)

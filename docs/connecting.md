@@ -1,18 +1,17 @@
 # Using AUREX in your projects
 
-A database is a folder. One process opens it and serves it; everything else connects
-through the socket file `aurex.sock` in that folder. There is no host, port, user name
-or password: whoever can access the folder can use the database. Give each project its
-own database.
+A database is a folder. One process opens it and serves it, and everything else connects
+to that. On the same computer they use the socket file `aurex.sock` in the folder, and
+whoever can access the folder can use the database. From elsewhere they log in over the
+network. Give each project its own database.
 
 | Your project | Use |
 |---|---|
 | Runs on this computer | [A local server](#on-this-computer) |
-| Runs in Docker | [A container and a shared volume](#in-docker) |
+| Runs in Docker, or connects to a database in Docker | [A container](#in-docker) |
+| Runs on another computer | [The network](#over-a-network) |
 | Is a single Go program | [The database inside the program](#inside-a-go-program), with no server |
 | Is an AI agent | [MCP](agentic.md#connecting-an-ai-agent) |
-
-It cannot yet be reached from another computer.
 
 ## On this computer
 
@@ -79,6 +78,50 @@ read one line per reply:
 A reply has `Results` (each with any of `message`, `columns`, `rows`, `notices`), `Error`,
 `Agent`, `Branch` and `InTransaction`.
 
+## Over a network
+
+Start the server with an address to listen at:
+
+```sh
+aurex-cli -db ./mydb -listen :7878 serve
+```
+
+Then, on the server's computer, make a token for each project:
+
+```sh
+aurex-cli -db ./mydb -c 'REGISTER AGENT shop; CREATE TOKEN FOR shop'
+```
+
+This gives an address such as `aurex://aurex_...@localhost:7878?cert=...`. Replace
+`localhost` by the server's name, and use it wherever a folder is expected:
+
+```python
+db = aurex.connect(os.environ["AUREX_URL"])
+```
+
+```js
+const db = await connect(process.env.AUREX_URL);
+```
+
+```go
+db, err := local.DialNetwork(os.Getenv("AUREX_URL"))
+```
+
+```sh
+export AUREX_URL='aurex://...'
+aurex-cli -c 'RECALL *'      # or a shell, or mcp for an AI agent
+```
+
+- **The address is a password.** It contains the token, so keep it out of your code. It is
+  shown only once. `REVOKE TOKENS FOR shop` cancels it.
+- **A session can act only as the token's agent.** Register it as `SANDBOXED` to let it
+  write only to its own branches. `LIMIT AGENT` [holds it back](aql.md#access).
+- **Everything is encrypted**, and `cert` makes sure that it is your server that answers.
+- Keep the port off the open internet. See [Security](../SECURITY.md).
+
+In another language, connect with TLS 1.3, check that the SHA-256 of the server's
+certificate is `cert`, and send `{"Token":"..."}` as the first line. The rest is the same.
+
 ## Inside a Go program
 
 ```go
@@ -99,7 +142,15 @@ docker exec -it mydb aurex-cli -db /data                      # shell
 docker exec mydb aurex-cli -db /data -c 'INSPECT DATABASE'    # one command
 ```
 
-A project's own container connects by mounting the same volume:
+It also listens on port 7878, where nobody can log in until you
+[create a token](#over-a-network):
+
+- **From a program on your computer,** add `-p 127.0.0.1:7878:7878` to `docker run`. The
+  address from `CREATE TOKEN` then works as it is.
+- **From another container,** put both on one network (`docker network create mynet`, then
+  `--network mynet`) and replace `localhost` in the address by the container's name, `mydb`.
+
+A container can also mount the same volume and use the socket, without a token:
 
 ```sh
 docker run -v mydb:/data myapp      # in the app: aurex.connect("/data")
@@ -107,20 +158,52 @@ docker run -v mydb:/data myapp      # in the app: aurex.connect("/data")
 
 To build the image yourself, run `docker build -t aurex .` in a copy of this repository.
 
-Your app must run as root or as user id 1000, because only the owner can use the socket.
-Start the AUREX container first, so that it creates the volume.
+Such an app must run as root or as user id 1000, because only the owner can use the
+socket. Start the AUREX container first, so that it creates the volume.
 
 - **Use a named volume, not a folder on the Mac.** The socket cannot be created in a Mac
   folder, so the server refuses to start there.
-- **Programs on the Mac cannot connect to a database in Docker**, and neither can the
-  macOS app. Use a local server for those. An AI agent can, by running the client in the
-  container: `docker exec -i mydb aurex-cli -db /data -agent NAME mcp`.
+- **The macOS app cannot open a database in Docker.** It uses only the socket.
 - **The data outlives the container.** `docker volume rm mydb` deletes it.
 
-To back up a database, stop its container first:
+## Backups
+
+This copies a database while it is in use:
 
 ```sh
-docker stop mydb
-docker run --rm -v mydb:/data:ro alpine:3 tar czf - -C /data . > mydb.tgz
-docker start mydb
+aurex-cli -db ./mydb backup ./mydb-monday
 ```
+
+The copy is a database like any other. To restore it, stop the server and put the copy in
+the place of the original. Clients keep working, as their tokens are part of the copy.
+
+In Docker:
+
+```sh
+docker exec mydb aurex-cli -db /data backup /tmp/copy
+docker cp mydb:/tmp/copy ./mydb-monday
+docker exec mydb rm -r /tmp/copy
+```
+
+## Encryption
+
+```sh
+aurex-cli keygen mydb.key
+aurex-cli -db ./mydb -key-file mydb.key serve
+```
+
+A new database that is given a key is encrypted. From then on the server needs the key each
+time. Clients do not. `AUREX_KEY_FILE` can name the file instead.
+
+**Without the key the data is lost**, and nobody can recover it. Keep a copy of the key,
+but not next to the backups, which are encrypted with it too.
+
+To encrypt an existing database, or change its key, stop the server and make a copy:
+
+```sh
+aurex-cli -db ./mydb -new-key-file mydb.key backup ./mydb-encrypted
+```
+
+For Docker, mount the key and name it:
+`-v "$PWD/mydb.key:/run/key:ro" -e AUREX_KEY_FILE=/run/key`. The file must be readable by
+user id 1000.

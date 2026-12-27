@@ -139,8 +139,7 @@ func open(tx *engine.Tx, name string) (*table, error) {
 	return t, nil
 }
 
-// findMeta reads a schema. Every change to one also creates or drops a collection, for
-// the records or an index, so schemas can be shared for as long as those stay the same.
+// findMeta reads a schema. They are shared until saveSchema or Drop changes one.
 func findMeta(tx *engine.Tx, name string) (*meta, error) {
 	shared := tx.Shared()
 	if shared != nil {
@@ -158,9 +157,9 @@ func findMeta(tx *engine.Tx, name string) (*meta, error) {
 	return m, err
 }
 
-// saveSchema must be part of a change that creates or drops a collection.
 func saveSchema(tx *engine.Tx, s Schema) error {
 	clear(tx.Memo)
+	tx.ForgetShared()
 	return kv.Put(tx, kv.Schemas, s.Name, s)
 }
 
@@ -239,11 +238,8 @@ func Create(tx *engine.Tx, q aql.CreateCollection) error {
 			}
 			target = t.meta
 		}
-		if k := target.primary(); k.Type != f.Type {
-			return fmt.Errorf("field %s is %s but the primary key of %s is %s", aql.Name(f.Name), f.Type, aql.Name(target.Name), k.Type)
-		}
-		if f.OnRemove == "SET NULL" && (f.NotNull || f.PrimaryKey) {
-			return fmt.Errorf("field %s cannot be both required and SET NULL", aql.Name(f.Name))
+		if err := checkReference(&f, target); err != nil {
+			return err
 		}
 		s.Indexes = append(s.Indexes, Index{Name: refIndex(f.Name), Fields: []string{f.Name}, Reference: true})
 	}

@@ -6,9 +6,9 @@ SQL and the optimizer. [decisions.md](decisions.md) explains why.
 | Phase | Scope | Status |
 |---|---|---|
 | 1 | Core storage engine | **Built** |
-| 2 | Query engine | **Partly built**: AQL, typed records, references, secondary indexes, `EXPLAIN`, totals and grouping, parameters. Not SQL or general joins |
+| 2 | Query engine | **Partly built**: AQL, typed records, references, secondary indexes, `EXPLAIN`, totals and grouping, parameters, changing fields. Not SQL or general joins |
 | 3 | Cognitive database | **Mostly built**: claims, evidence, validity, provenance, recall by keyword and by meaning |
-| 4 | Agent transactions | **Mostly built**: identities, branches, semantic merge, dependency tracking, checkpoint and resume. Not quotas or authentication |
+| 4 | Agent transactions | **Mostly built**: identities, branches, semantic merge, dependency tracking, checkpoint and resume, logins, limits on rate and time. Not limits on space |
 | 5 | Distribution: membership, sharding, partitions, Raft, failover | Not started |
 | 6 | Advanced distribution: online split and merge, distributed transactions | Not started |
 | 7 | Autonomous intelligence | Not started |
@@ -34,13 +34,13 @@ premises, sandboxed agents, fenced tasks, and a [macOS app](macos-app.md).
 - [ ] Automated failover and recovery tests
 - [ ] Cross-shard query execution
 - [ ] Workload-based rebalancing recommendations
-- [ ] Tenant isolation and resource quotas
+- [ ] Tenant isolation and resource quotas (*logins, and limits on rate and time; not on space, and no tenants*)
 - [ ] Benchmarks against established database systems (*SQLite done, see Measurements; no server or vector database yet*)
 
 ## Storage requirements without a phase
 
 PRD section 5.3 requires these, but its roadmap does not schedule them: LSM trees,
-hash indexes, Bloom filters, background compaction, MVCC and encryption at rest.
+hash indexes, Bloom filters, background compaction and MVCC. Encryption at rest is done.
 Suggested: hash indexes in Phase 2, MVCC early in Phase 4, and LSM trees with
 Bloom filters and compaction before Phase 5.
 
@@ -48,13 +48,12 @@ Bloom filters and compaction before Phase 5.
 
 1. Embeddings made for the caller by a local model, so that agents can search by
    meaning with plain text. (*Storing and searching supplied embeddings is done.*)
-2. Agent authentication and quotas.
-3. Less space on disk, and faster loading of claims. (*Records, claims and indexes have
+2. Less space on disk, and faster loading of claims. (*Records, claims and indexes have
    compact encodings, and lists of claims are packed into blocks.*)
-4. A record of outside actions, so that a resumed task does not repeat them.
-5. Records on branches.
-6. The SQL subset and general joins.
-7. Several machines: replication first, then sharding and failover.
+3. A record of outside actions, so that a resumed task does not repeat them.
+4. Records on branches.
+5. The SQL subset and general joins.
+6. Several machines: replication first, then sharding and failover.
 
 ## Measurements
 

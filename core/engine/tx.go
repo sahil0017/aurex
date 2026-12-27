@@ -391,6 +391,10 @@ func (tx *Tx) Shared() *sync.Map {
 	return nil
 }
 
+// ForgetShared makes later transactions start with an empty Shared, for a change to
+// what callers keep there that creates and drops no collection.
+func (tx *Tx) ForgetShared() { tx.catVer++ }
+
 func (tx *Tx) Collection(name string) (*Collection, error) {
 	if err := tx.check(false); err != nil {
 		return nil, err

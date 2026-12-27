@@ -93,7 +93,12 @@ trusted agent reviews its work and merges it.
 
 **Agent names are not authenticated.** A session opened with `-agent` is locked to
 that agent, which contains a model's mistakes. It is no protection against someone
-who can run the CLI or read the files.
+who can run the CLI or read the files. To keep an agent away from both, let it
+[log in over the network](connecting.md#over-a-network) instead.
+
+`LIMIT AGENT researcher TO 600 STATEMENTS PER MINUTE, 5 SECONDS` holds back an agent that
+runs away. The first counts all its sessions together. The second applies to each
+statement, and to each transaction as a whole.
 
 ## Tasks
 
@@ -129,7 +134,8 @@ aurex-cli -db mydb serve
 
 The commands above then connect to it by themselves. Start the server first: an
 agent that is already running with the database open blocks it. The server uses a
-socket file that only your user can access, and no network port. A client that
+socket file that only your user can access, and no network port unless you give it
+one with `-listen`. A client that
 leaves a transaction open for 30 seconds without activity loses it, because it
 would stop everyone else from writing.
 

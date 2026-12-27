@@ -7,9 +7,19 @@ GitHub page of this repository, which is private. Only the latest release gets f
 
 ## What AUREX does not protect against yet
 
-- **No logins.** Anyone who can access the database folder, or its socket, can read and
-  change everything. Agent names are not checked. Sandboxing prevents mistakes, and does
-  not stop someone who has access to the files.
-- **No encryption** of the data on disk.
-- **No network access.** The server listens only on a socket file. Do not forward that
-  socket to a network.
+- **Whoever can access the database folder**, or its socket, can read and change
+  everything, as any agent. Logins apply only to the network. An encryption key keeps the
+  files private from someone who does not have the key, but not from a running server's
+  own user.
+- **Changed files.** Encryption hides data. It does not prove that nobody altered it.
+- **Agents that are not sandboxed** can read and change all data, also over the network.
+  A sandboxed one can read everything, and write only to branches it created.
+- **Overload from the network.** `LIMIT AGENT` holds back an agent that has logged in. Do
+  not open the port to the whole internet; use a firewall or a private network.
+
+## How the network is protected
+
+Connections always use TLS 1.3. The server's certificate is its own, and clients accept
+only the one whose fingerprint is in their address. Tokens are 256 random bits, stored
+only as hashes. Tokens, limits and backups can be managed only through the socket, never
+over the network. The address holds the token, so treat it like a password.

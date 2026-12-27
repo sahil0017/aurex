@@ -19,6 +19,7 @@ type Agent struct {
 	Name      string
 	Sandboxed bool
 	At        time.Time
+	Limits
 }
 
 func Init(tx *engine.Tx, now time.Time) error {
@@ -43,7 +44,7 @@ func Register(tx *engine.Tx, name string, sandboxed bool, now time.Time) error {
 	} else if ok {
 		return fmt.Errorf("agent %s is already registered", aql.Name(name))
 	}
-	return kv.Put(tx, kv.Agents, name, Agent{name, sandboxed, now.UTC()})
+	return kv.Put(tx, kv.Agents, name, Agent{Name: name, Sandboxed: sandboxed, At: now.UTC()})
 }
 
 func List(tx *engine.Tx) (out []Agent, err error) {

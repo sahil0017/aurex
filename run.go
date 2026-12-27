@@ -18,7 +18,7 @@ import (
 
 func readOnly(st aql.Statement) bool {
 	switch st := st.(type) {
-	case aql.Recall, aql.Why, aql.Impact, aql.History, aql.Inspect, aql.Find, aql.Use, aql.Trace, aql.Path, aql.Explain:
+	case aql.Recall, aql.Why, aql.Impact, aql.History, aql.Inspect, aql.Find, aql.Use, aql.Trace, aql.Path, aql.Explain, aql.Backup:
 		return true
 	case aql.Reconcile:
 		return st.Prefer == ""
@@ -65,6 +65,8 @@ func (s *Session) run(tx *engine.Tx, st aql.Statement, now time.Time) (*Result, 
 		return s.branching(tx, st, now)
 	case aql.Register, aql.Assign, aql.Resume, aql.Checkpoint, aql.Complete:
 		return s.agents(tx, st, now)
+	case aql.CreateToken, aql.RevokeTokens, aql.LimitAgent, aql.Backup:
+		return s.access(tx, st, now)
 	case aql.Connect, aql.Disconnect, aql.Trace, aql.Path:
 		return s.graph(tx, st)
 	default:
@@ -363,13 +365,17 @@ func (s *Session) inspect(tx *engine.Tx, st aql.Inspect, now time.Time) (*Result
 		if err != nil {
 			return nil, err
 		}
-		r.Columns = []string{"agent", "sandboxed", "trust"}
+		tokens, err := agent.CountTokens(tx)
+		if err != nil {
+			return nil, err
+		}
+		r.Columns = []string{"agent", "sandboxed", "trust", "tokens", "limits"}
 		for _, a := range as {
 			t, _, _, err := v.Trust(cognitive.AgentSource(a.Name))
 			if err != nil {
 				return nil, err
 			}
-			r.row(a.Name, a.Sandboxed, round(t))
+			r.row(a.Name, a.Sandboxed, round(t), tokens[a.Name], a.Limits.String())
 		}
 	case "BRANCHES":
 		bs, err := cognitive.Branches(tx)
@@ -630,6 +636,14 @@ func (s *Session) records(tx *engine.Tx, st aql.Statement, now time.Time) (*Resu
 		return say("created collection %s", aql.Name(st.Name)), record.Create(tx, st)
 	case aql.DropCollection:
 		return say("dropped collection %s", aql.Name(st.Name)), record.Drop(tx, st.Name)
+	case aql.AlterCollection:
+		refs, err := record.Alter(tx, st)
+		if err != nil {
+			return nil, err
+		}
+		what := map[string]string{"ADD": "added field %s to %s", "RENAME": "renamed field %s in %s", "DROP": "dropped field %s from %s"}[st.What]
+		r := say(what, aql.Name(st.Field.Name), aql.Name(st.Collection))
+		return r, s.noteStale(tx, r, refs, now)
 	case aql.CreateIndex:
 		return say("created index %s on %s", aql.Name(st.Name), aql.Name(st.Collection)), record.CreateIndex(tx, st)
 	case aql.DropIndex:

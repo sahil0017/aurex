@@ -62,13 +62,17 @@ type Options struct {
 	CheckpointBytes int64
 	// FS is the filesystem. Nil means the operating system's.
 	FS vfs.FS
+	// Key encrypts everything stored. It is chosen when the database is created, has
+	// vfs.KeySize bytes, and is needed each time. Without it the data is lost.
+	Key []byte
 }
 
 // DB is safe for concurrent use. One write transaction runs at a time. Any
 // number of read transactions run alongside it, but a commit waits for active
 // readers to finish before publishing its changes.
 type DB struct {
-	fs   vfs.FS
+	base vfs.FS // as given
+	fs   vfs.FS // and encrypted, if there is a key
 	dir  string
 	opts Options
 	lock io.Closer
@@ -105,11 +109,14 @@ func Open(dir string, opts Options) (*DB, error) {
 	if opts.PageSize != 0 && !page.ValidSize(opts.PageSize) {
 		return nil, fmt.Errorf("page size %d is not a power of two from %d to %d", opts.PageSize, page.MinSize, page.MaxSize)
 	}
-	db := &DB{fs: opts.FS, dir: dir, opts: opts}
+	files, err := withKey(opts.FS, opts.Key)
+	if err != nil {
+		return nil, err
+	}
+	db := &DB{base: opts.FS, fs: files, dir: dir, opts: opts}
 	if err := db.fs.MkdirAll(filepath.Join(dir, walName)); err != nil {
 		return nil, err
 	}
-	var err error
 	if db.lock, err = db.fs.Lock(filepath.Join(dir, lockName)); err != nil {
 		return nil, err
 	}
@@ -225,6 +232,9 @@ func readPageSize(f vfs.File) (int, error) {
 	b := make([]byte, metaEnd)
 	if _, err := f.ReadAt(b, 0); err != nil {
 		return 0, fmt.Errorf("%w: cannot read the data file header: %v", ErrCorrupt, err)
+	}
+	if vfs.IsEncrypted(b) {
+		return 0, vfs.ErrNoKey
 	}
 	if string(b[page.HeaderSize:][:8]) != metaMagic {
 		return 0, fmt.Errorf("%w: not an AUREX data file", ErrCorrupt)

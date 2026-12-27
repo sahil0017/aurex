@@ -4,10 +4,15 @@
 //   await db.rows("FIND RECORDS IN users WHERE name = $1", "Ann");  // array of objects
 //   db.close();
 //
-// Needs `aurex-cli -db /path/to/mydb serve` to be running, and no other packages.
+// Needs `aurex-cli -db /path/to/mydb serve` to be running, and no other packages. For a
+// server elsewhere, use the address that CREATE TOKEN gives in place of the path:
+//
+//   await connect(process.env.AUREX_URL)   // aurex://TOKEN@host:7878?cert=FINGERPRINT
+//
 // Whole numbers beyond Number.MAX_SAFE_INTEGER lose precision in JavaScript.
 import net from "node:net";
 import path from "node:path";
+import tls from "node:tls";
 
 /** The server refused the statements. `results` has those that ran before. */
 export class AurexError extends Error {
@@ -81,12 +86,37 @@ class Connection {
   }
 }
 
-export async function connect(dir, { agent = "user", locked = false } = {}) {
+/** Connects to a server on a network and returns the socket and the token. */
+async function dial(address) {
+  const url = new URL(address);
+  const cert = (url.searchParams.get("cert") ?? "").toLowerCase();
+  if (!url.username || !url.hostname || cert.length !== 64)
+    throw new Error("an address looks like aurex://TOKEN@host:7878?cert=FINGERPRINT");
+  // The certificate is not signed by an authority. It must be exactly the one expected.
+  const host = url.hostname.replace(/^\[|\]$/g, "");
+  const socket = tls.connect({ host, port: Number(url.port || 7878), rejectUnauthorized: false, minVersion: "TLSv1.3" });
+  socket.setTimeout(10_000, () => socket.destroy(new Error("timed out connecting to AUREX")));
+  await new Promise((resolve, reject) => socket.once("secureConnect", resolve).once("error", reject));
+  socket.setTimeout(0);
+  if (socket.getPeerCertificate().fingerprint256?.replaceAll(":", "").toLowerCase() !== cert) {
+    socket.destroy();
+    throw new Error("this is not the expected server: its certificate has another fingerprint");
+  }
+  return { socket, hello: { Token: decodeURIComponent(url.username) } };
+}
+
+async function open(dir, hello) {
   const socket = net.connect(path.join(dir, "aurex.sock"));
   await new Promise((resolve, reject) => socket.once("connect", resolve).once("error", reject));
+  return { socket, hello };
+}
+
+/** Connects to a database folder, or to an aurex:// address, whose token decides the agent. */
+export async function connect(where, { agent = "user", locked = false } = {}) {
+  const { socket, hello } = where.startsWith("aurex://") ? await dial(where) : await open(where, { Agent: agent, Locked: locked });
   const db = new Connection(socket);
   try {
-    await db.send({ Agent: agent, Locked: locked });
+    await db.send(hello);
   } catch (err) {
     socket.destroy();
     throw err;

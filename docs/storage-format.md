@@ -12,6 +12,21 @@ mydb/
 
 A `.tmp` file is a leftover from an interrupted creation and is ignored.
 
+An encrypted database has the same files. Each `data.aurex` and `.wal` file then starts
+with 4,096 bytes of its own, and what follows is shifted by that much and encrypted with
+AES-256-XTS, in units of 512 bytes numbered from 0:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 8 | `AUREXENC` |
+| 8 | 4 | Version, 1 |
+| 12 | 16 | Random file id |
+| 28 | 32 | HMAC-SHA-256 with the database key, of `aurex key check` and the file id |
+
+The two AES keys are 64 bytes from HKDF-SHA-256 of the database key, with the file id as
+salt and `aurex file` as info: first the one for data, then the one for tweaks. The file's
+length is rounded up to 16 bytes, which readers of the log ignore.
+
 ## Page
 
 | Offset | Size | Field |

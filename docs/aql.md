@@ -202,6 +202,24 @@ be in `GROUP BY`. `WHERE` chooses records and `HAVING` chooses groups. Groups co
 order of their `GROUP BY` values unless `ORDER BY` says otherwise. `AS` names can be used
 in `HAVING` and `ORDER BY`.
 
+### Changing fields
+
+```
+ALTER COLLECTION c ADD FIELD f: TYPE [NOT NULL] [REFERENCES ...] [FILL value]
+ALTER COLLECTION c RENAME FIELD f TO g
+ALTER COLLECTION c DROP FIELD f
+```
+
+`FILL` gives existing records a value. It is not a default for later ones. A `NOT NULL`
+field needs it unless the collection is empty. A field used by an index cannot be dropped
+until the index is. The primary key can be renamed but not dropped.
+
+The type of a field cannot be changed. Add another field instead.
+
+These statements read every record, and all but a few write them again, in one
+transaction that must fit in memory. Claims that rest on a record become stale if its
+content changes, which includes the name of a field that has a value.
+
 ### Indexes
 
 An index is used when conditions joined by `AND` fix its first fields with `=` or
@@ -259,6 +277,33 @@ Each comes with the relation that led to it, as `from` and `to`.
 missing value is neither true nor false, so the row is not selected, even under
 `NOT`.
 
+## Access
+
+```
+CREATE TOKEN FOR agent
+REVOKE TOKENS FOR agent
+LIMIT AGENT agent TO n STATEMENTS PER MINUTE, n SECONDS
+LIMIT AGENT agent NONE
+```
+
+A token lets an agent [log in over a network](connecting.md#over-a-network). It is shown
+once and cannot be read again. An agent can have several, which helps when replacing one.
+`REVOKE TOKENS` removes them all, and open sessions are refused from their next request.
+
+`LIMIT AGENT` takes either limit or both, and replaces earlier ones. The statements are
+counted over all of an agent's sessions, and the allowance refills steadily. `COMMIT` is
+never refused for lack of it. The seconds apply to each statement and to each transaction
+as a whole. Time spent waiting for another session's transaction does not count.
+
+These, and `BACKUP`, are refused in a session that is locked to an agent, which includes
+every session over the network or MCP. `INSPECT AGENTS` shows tokens and limits.
+
+## Backup
+
+`BACKUP TO "folder"` writes a copy of the database as it is at that moment, while others
+read and write. The folder must be empty or not exist, and is on the server's computer.
+Open the copy like any database. It includes tokens, and is encrypted if the database is.
+
 ## Inspecting
 
 `INSPECT` followed by `AGENTS`, `BRANCHES`, `TASKS`, `CONFLICTS`, `DECISIONS`,
@@ -273,5 +318,5 @@ their average time, and what is held in memory.
 ## Differences from the original plan
 
 The syntax in the original product plan was a proposal. `EXECUTE`, `REASON`, `EXPLORE`,
-`ALTER`, `GRANT`, `PARTITION` and `DISTRIBUTE` do not exist yet. `DECIDE`, `WHY`,
+`GRANT`, `PARTITION` and `DISTRIBUTE` do not exist yet. `DECIDE`, `WHY`,
 `IMPACT`, `HISTORY`, `CONFIRM`, `EMBED`, `NEAR` and `AS OF` are additions.

@@ -147,8 +147,9 @@ Other known limitations:
 - A long-running reader does not delay commits, but the old pages it may need stay
   in memory until it finishes.
 - The data file never shrinks. Freed pages are reused.
-- Data is not encrypted.
-- There is no backup command. Copy the directory only while the database is closed.
+- Encryption hides data but does not detect deliberate changes. File sizes are visible.
+- Copying the directory is safe only while the database is closed. Otherwise use
+  `BACKUP TO`, which copies one moment while others read and write.
 
 ## How it is tested
 

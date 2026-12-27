@@ -9,8 +9,8 @@ An agent saves a conclusion along with the evidence and reasoning behind it. If 
 it relied on changes later, AUREX marks the conclusion, and every decision built on it, as
 stale. No agent has to remember to check.
 
-> **Early preview.** The file format may still change, so keep backups. There are no logins,
-> encryption or network access yet, and it runs on one machine.
+> **Early preview.** The file format may still change, so keep backups. It runs on
+> one machine.
 
 ## What it does
 
@@ -27,14 +27,14 @@ stale. No agent has to remember to check.
 | **Typed records** | Collections with schemas, references, indexes, totals and `EXPLAIN` |
 | **Search** | By words, by meaning (with your own embeddings), or both |
 | **Relations** | Follow connections between things, and find paths |
+| **Safe to share** | Tokens and TLS on the network, limits for each agent, encryption on disk |
 | **Durable** | Crash-safe transactions, tested by simulating a power cut at every disk operation |
 
 One small program written in Go, with no other dependencies. You query it in **AQL**, its
 own language.
 
 **A good fit for** agent memory, research assistants, and local tools that must explain their
-conclusions. **Use something else for** access over a network, several servers, SQL tools, or
-data that must be encrypted.
+conclusions. **Use something else for** several servers or SQL tools.
 
 ## Quick start
 
@@ -446,12 +446,28 @@ claude mcp add aurex -- docker exec -i mydb aurex-cli -db /data -agent researche
 A sandboxed agent can read everything, but can change only branches that it created. You review
 and merge its work.
 
-## Backups
+## Connect from your computer or another container
+
+The image listens on port 7878, where nobody can log in until you create a token. Start it with
+`-p 127.0.0.1:7878:7878`, then:
 
 ```sh
-docker stop mydb
-docker run --rm -v mydb:/data:ro alpine:3 tar czf - -C /data . > mydb.tgz
-docker start mydb
+docker exec mydb aurex-cli -db /data -c 'REGISTER AGENT shop; CREATE TOKEN FOR shop'
+```
+
+This prints an `aurex://` address, once. Give it to a
+[client](https://github.com/sahil0017/aurex/blob/main/docs/connecting.md#over-a-network) in place
+of the folder. From another container on the same Docker network, replace `localhost` by `mydb`.
+The address contains the token, so treat it like a password.
+
+## Backups
+
+The database can stay in use:
+
+```sh
+docker exec mydb aurex-cli -db /data backup /tmp/copy
+docker cp mydb:/tmp/copy ./mydb-monday
+docker exec mydb rm -r /tmp/copy
 ```
 
 `docker volume rm mydb` deletes the data.
@@ -459,14 +475,14 @@ docker start mydb
 ## Limits
 
 - One machine, with one process holding the database. Others connect through it.
-- No SQL, general joins, logins, encryption or network port.
-- Agent names are not checked: sandboxing prevents mistakes, and is not security.
+- No SQL or general joins.
+- Logins apply to the network. Whoever can run commands in the container can do anything.
 - Searching by meaning needs embeddings from your own model.
 - One write transaction runs at a time, though waiting writers share disk syncs.
 
 ## Tags and links
 
-`latest`, and one tag for each version, such as `0.1.0`, for `amd64` and `arm64`. The same images
+`latest`, and one tag for each version, such as `0.2.0`, for `amd64` and `arm64`. The same images
 are at `ghcr.io/sahil0017/aurex`.
 
 [Source](https://github.com/sahil0017/aurex) ·

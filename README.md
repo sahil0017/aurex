@@ -31,8 +31,10 @@ What it does today:
 - **Durable storage:** crash-safe transactions, tested by cutting power at every
   disk operation.
 
-It is an early version for a single machine. There is no SQL,
-network server, authentication, encryption or clustering yet; see the
+- **Safe to share:** network access with tokens and encrypted connections, limits for
+  each agent, encryption on disk, and backups while the database is in use.
+
+It is an early version for a single machine. There is no SQL or clustering yet; see the
 [roadmap](docs/roadmap.md). The file format may still change.
 
 ## Try it
@@ -40,7 +42,7 @@ network server, authentication, encryption or clustering yet; see the
 With Docker:
 
 ```sh
-docker run -d --name mydb -v mydb:/data sahil0012/aurex
+docker run -d --name mydb -p 127.0.0.1:7878:7878 -v mydb:/data sahil0012/aurex
 docker exec -it mydb aurex-cli -db /data    # shell; type HELP; for the language
 ```
 

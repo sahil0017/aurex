@@ -33,6 +33,9 @@ BRANCHES
 
 AGENTS AND TASKS (tasks have ids such as t7)
   REGISTER AGENT name [SANDBOXED]                  USE AGENT name
+  CREATE TOKEN FOR agent        lets it log in over the network; shown once
+  REVOKE TOKENS FOR agent       logs it out everywhere
+  LIMIT AGENT name TO 600 STATEMENTS PER MINUTE, 5 SECONDS | LIMIT AGENT name NONE
   ASSIGN TASK "title" TO agent                     RESUME t7
   CHECKPOINT t7 STATE "any text"                   COMPLETE t7 [RESULT "text"]
 
@@ -42,6 +45,9 @@ RECORDS
     refer to another collection's primary key with
       customer: INT REFERENCES customers [ON REMOVE REFUSE | CASCADE | SET NULL]
     and reach its fields in FIND, WHERE and ORDER BY as customer.name
+  ALTER COLLECTION c ADD FIELD f: TYPE [NOT NULL] [REFERENCES ...] [FILL value]
+    FILL gives existing records a value            ALTER COLLECTION c DROP FIELD f
+  ALTER COLLECTION c RENAME FIELD f TO g
   CREATE [UNIQUE] INDEX i ON c (field, ...)        DROP INDEX i ON c
   INSERT INTO c { id: 1, name: "x" }, { ... }
   FIND RECORDS | field [AS name], ... IN c [WHERE condition] [ORDER BY field [DESC]] [LIMIT n] [OFFSET m]
@@ -68,5 +74,6 @@ PARAMETERS
 
 OTHER
   BEGIN; ... COMMIT; or ROLLBACK;                  all or nothing; any error rolls back
+  BACKUP TO "folder"                               a copy of the database, made while it is used
   INSPECT AGENTS | BRANCHES | TASKS | CONFLICTS | DECISIONS | SOURCES | COLLECTIONS | GRAPH | ENTITIES | ROUTER | DATABASE
   HELP`

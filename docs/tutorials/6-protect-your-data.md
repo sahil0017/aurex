@@ -36,4 +36,4 @@ and `ROLLBACK;` does so by choice.
 
 `UPDATE` and `REMOVE` need a `WHERE`, or `ALL` if you mean everything. Put `EXPLAIN` in front to
 see what they would do without doing it. To keep a copy of everything, see
-[Backups](../connecting.md#in-docker).
+[Backups](../connecting.md#backups).

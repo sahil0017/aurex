@@ -33,12 +33,13 @@ const (
 	Branches   = "sys/branches"
 	Agents     = "sys/agents"
 	Tasks      = "sys/tasks"
+	Tokens     = "sys/tokens" // hash of a secret -> the agent it logs in as
 	Schemas    = "sys/schemas"
 	Edges      = "sys/edges"
 	Vectors    = "sys/vectors" // seq -> embedding of a claim's text
 )
 
-var system = []string{Meta, Claims, Headers, Origins, BySubject, Words, Dependents, ByBranch, Outcomes, Branches, Agents, Tasks, Schemas, Edges, Vectors}
+var system = []string{Meta, Claims, Headers, Origins, BySubject, Words, Dependents, ByBranch, Outcomes, Branches, Agents, Tasks, Tokens, Schemas, Edges, Vectors}
 
 // Init creates any missing system collections.
 func Init(tx *engine.Tx) error {

@@ -135,6 +135,15 @@ type (
 		Name      string
 		Sandboxed bool
 	}
+	CreateToken  struct{ Agent string }
+	RevokeTokens struct{ Agent string }
+	// LimitAgent replaces an agent's limits. 0 means none.
+	LimitAgent struct {
+		Agent               string
+		Statements, Seconds int // per minute, and for each statement or transaction
+	}
+	Backup struct{ To string }
+
 	Assign     struct{ Title, Agent string }
 	Resume     struct{ Task string }
 	Checkpoint struct{ Task, State string }
@@ -164,6 +173,13 @@ type (
 	Explain struct {
 		Statement Statement
 		Analyze   bool
+	}
+	// AlterCollection changes one field. What is "ADD", "RENAME" or "DROP".
+	AlterCollection struct {
+		Collection, What string
+		Field            Field  // to add, or with only the name of an existing one
+		To               string // the new name
+		Fill             *Value // what existing records get in an added field
 	}
 	Insert struct {
 		Collection string

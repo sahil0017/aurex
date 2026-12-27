@@ -3,12 +3,18 @@
     with aurex.connect("/path/to/mydb") as db:
         db.rows("FIND RECORDS IN users WHERE name = $1", "Ann")   # list of dicts
 
-Needs `aurex-cli -db /path/to/mydb serve` to be running, and no other packages.
+Needs `aurex-cli -db /path/to/mydb serve` to be running, and no other packages. For a
+server elsewhere, use the address that CREATE TOKEN gives in place of the path:
+
+    aurex.connect(os.environ["AUREX_URL"])   # aurex://TOKEN@host:7878?cert=FINGERPRINT
 """
+import hashlib
 import json
 import os
 import socket
+import ssl
 import threading
+import urllib.parse
 
 
 class AurexError(Exception):
@@ -19,17 +25,48 @@ class AurexError(Exception):
         self.results = list(results)
 
 
+def _dial(address):
+    """Connects to a server on a network and returns the socket and the token."""
+    url = urllib.parse.urlsplit(address)
+    cert = urllib.parse.parse_qs(url.query).get("cert", [""])[0].lower()
+    if not url.username or not url.hostname or len(cert) != 64:
+        raise ValueError("an address looks like aurex://TOKEN@host:7878?cert=FINGERPRINT")
+    # The certificate is not signed by an authority. It must be exactly the one expected.
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    plain = socket.create_connection((url.hostname, url.port or 7878), timeout=10)
+    try:
+        sock = context.wrap_socket(plain, server_hostname=url.hostname)
+    except BaseException:
+        plain.close()
+        raise
+    if hashlib.sha256(sock.getpeercert(True)).hexdigest() != cert:
+        sock.close()
+        raise ConnectionError("this is not the expected server: its certificate has another fingerprint")
+    sock.settimeout(None)
+    return sock, url.username
+
+
 class Connection:
     """One session. Threads take turns; use one connection each for transactions."""
 
     def __init__(self, path, agent="user", locked=False):
         self._lock = threading.Lock()
-        self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self._in = None
+        path = os.fspath(path)
+        if path.startswith("aurex://"):  # the token decides the agent
+            self._sock, token = _dial(path)
+            hello = {"Token": token}
+        else:
+            self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            hello = {"Agent": agent, "Locked": locked}
         try:
-            self._sock.connect(os.path.join(path, "aurex.sock"))
+            if "Token" not in hello:
+                self._sock.connect(os.path.join(path, "aurex.sock"))
             self._in = self._sock.makefile("rb")
-            self._send({"Agent": agent, "Locked": locked})
+            self._send(hello)
         except BaseException:
             self.close()
             raise

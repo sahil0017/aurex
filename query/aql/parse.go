@@ -458,6 +458,18 @@ func (p *parser) statement() Statement {
 		return Use{w, p.name("a name")}
 	case p.word("REGISTER", "AGENT"):
 		return Register{p.name("an agent name"), p.word("SANDBOXED")}
+	case p.word("CREATE", "TOKEN"):
+		p.need("FOR")
+		return CreateToken{p.name("an agent name")}
+	case p.word("REVOKE", "TOKENS"):
+		p.need("FOR")
+		return RevokeTokens{p.name("an agent name")}
+	case p.word("LIMIT", "AGENT"):
+		return p.limitAgent()
+	case p.word("BACKUP", "TO"):
+		return Backup{p.text1("a folder")}
+	case p.word("ALTER", "COLLECTION"):
+		return p.alter()
 	case p.word("ASSIGN", "TASK"):
 		s := Assign{Title: p.text1("a task title")}
 		p.need("TO")
@@ -609,36 +621,82 @@ func (p *parser) recall() Statement {
 	}
 }
 
+func (p *parser) limitAgent() Statement {
+	s := LimitAgent{Agent: p.name("an agent name")}
+	if p.word("NONE") {
+		return s
+	}
+	p.need("TO")
+	for {
+		n := p.count()
+		switch {
+		case s.Statements == 0 && p.word("STATEMENTS", "PER", "MINUTE"):
+			s.Statements = n
+		case s.Seconds == 0 && p.word("SECONDS"):
+			s.Seconds = n
+		default:
+			p.fail("expected STATEMENTS PER MINUTE or SECONDS, each once")
+		}
+		if !p.punct(",") {
+			return s
+		}
+	}
+}
+
+func (p *parser) alter() Statement {
+	s := AlterCollection{Collection: p.name("a collection name")}
+	s.What = p.oneOf("ADD", "RENAME", "DROP")
+	p.need("FIELD")
+	switch s.What {
+	case "ADD":
+		s.Field = p.field()
+		if p.word("FILL") {
+			v := p.literal()
+			s.Fill = &v
+		}
+	case "RENAME":
+		s.Field.Name = p.name("a field name")
+		p.need("TO")
+		s.To = p.name("a new field name")
+	case "DROP":
+		s.Field.Name = p.name("a field name")
+	}
+	return s
+}
+
+func (p *parser) field() Field {
+	f := Field{Name: p.name("a field name")}
+	p.needPunct(":")
+	f.Type = p.oneOf("TEXT", "INT", "FLOAT", "BOOL", "TIMESTAMP", "UUID")
+	for {
+		if p.word("PRIMARY", "KEY") {
+			f.PrimaryKey = true
+		} else if p.word("NOT", "NULL") {
+			f.NotNull = true
+		} else if f.References == "" && p.word("REFERENCES") {
+			f.References = p.name("a collection name")
+			if p.word("ON", "REMOVE") {
+				switch {
+				case p.word("CASCADE"):
+					f.OnRemove = "CASCADE"
+				case p.word("SET", "NULL"):
+					f.OnRemove = "SET NULL"
+				case !p.word("REFUSE"):
+					p.fail("expected REFUSE, CASCADE or SET NULL")
+				}
+			}
+		} else {
+			return f
+		}
+	}
+}
+
 func (p *parser) create() Statement {
 	s := CreateCollection{Name: p.name("a collection name")}
 	p.need("WITH", "SCHEMA")
 	p.needPunct("{")
 	for {
-		f := Field{Name: p.name("a field name")}
-		p.needPunct(":")
-		f.Type = p.oneOf("TEXT", "INT", "FLOAT", "BOOL", "TIMESTAMP", "UUID")
-		for {
-			if p.word("PRIMARY", "KEY") {
-				f.PrimaryKey = true
-			} else if p.word("NOT", "NULL") {
-				f.NotNull = true
-			} else if f.References == "" && p.word("REFERENCES") {
-				f.References = p.name("a collection name")
-				if p.word("ON", "REMOVE") {
-					switch {
-					case p.word("CASCADE"):
-						f.OnRemove = "CASCADE"
-					case p.word("SET", "NULL"):
-						f.OnRemove = "SET NULL"
-					case !p.word("REFUSE"):
-						p.fail("expected REFUSE, CASCADE or SET NULL")
-					}
-				}
-			} else {
-				break
-			}
-		}
-		s.Fields = append(s.Fields, f)
+		s.Fields = append(s.Fields, p.field())
 		if !p.punct(",") {
 			break
 		}
