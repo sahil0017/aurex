@@ -14,8 +14,13 @@ struct Records: View {
     @State private var editing: Edit?
     @State private var deleting: Deletion?
     @State private var view = Part.data
-    /// Changes not saved yet, by primary key and then field.
-    @State private var draft: [Value: [String: Value]] = [:]
+    /// Changes not saved yet, by branch, primary key and then field. Each is saved only on
+    /// the branch it was made on.
+    @State private var drafts: [String: [Value: [String: Value]]] = [:]
+    private var draft: [Value: [String: Value]] {
+        get { drafts[store.branch] ?? [:] }
+        nonmutating set { drafts[store.branch] = newValue.isEmpty ? nil : newValue }
+    }
     @State private var focus: Cell?
     @State private var reviewing = false
     @State private var importing: Incoming?
@@ -56,9 +61,10 @@ struct Records: View {
             .controlSize(.small).padding(.horizontal, 10).frame(height: 30)
         }
         .task(id: "\(active) \(store.revision) \(look.hashValue) \(offset)") { if active { await load() } }
-        .onChange(of: draft.isEmpty) {
+        .onChange(of: store.openBranches.map(\.name)) { _, open in drafts = drafts.filter { open.contains($0.key) } }
+        .onChange(of: drafts.isEmpty) {
             let me = Page.collection(collection.name)
-            if draft.isEmpty { store.drafts.remove(me) } else { store.drafts.insert(me); store.keep(tab: me) }
+            if drafts.isEmpty { store.drafts.remove(me) } else { store.drafts.insert(me); store.keep(tab: me) }
         }
         .onAppear { typed = look.condition }
         .onChange(of: look) { (offset, focus, typed) = (0, nil, look.condition) }
@@ -97,6 +103,8 @@ struct Records: View {
                 Button("Discard") { draft = [:] }
                 Button("Save") { save() }.keyboardShortcut("s").buttonStyle(.borderedProminent).help("Save all changes in one transaction (⌘S)")
             }
+            let others = drafts.keys.filter { $0 != store.branch }.sorted()
+            if !others.isEmpty { Text("unsaved on \(others.joined(separator: ", "))").font(.caption).foregroundStyle(.orange).lineLimit(1).help("Switch back to save or discard those changes") }
             ValueToggle()
         }
         .controlSize(.small).padding(.horizontal, 10).frame(height: 34)
@@ -238,7 +246,8 @@ struct Records: View {
     private func save() {
         var args: [Value] = []
         let all = updates { args.append($0); return "$\(args.count)" }
-        Task { if await store.change((["BEGIN"] + all + ["COMMIT"]).joined(separator: "; "), args) { draft = [:] } }
+        let branch = store.branch
+        Task { if await store.change((["BEGIN"] + all + ["COMMIT"]).joined(separator: "; "), args) { drafts[branch] = nil } }
     }
 
     private var example: String {

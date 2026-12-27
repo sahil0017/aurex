@@ -114,10 +114,12 @@ func join(es []aql.Expr) (out aql.Expr) {
 // uses finds the sources that a clean condition mentions.
 func (sc *scope) uses(e aql.Expr) (s sources) {
 	_ = e.Walk(func(c *aql.Comparison) error {
-		i, _ := sc.at(c.Field)
-		s |= 1 << i
+		names := []string{c.Field}
 		if c.Other != "" {
-			i, _ = sc.at(c.Other)
+			names = append(names, c.Other)
+		}
+		for _, name := range leaves(names) {
+			i, _ := sc.at(name)
 			s |= 1 << i
 		}
 		return nil
@@ -136,9 +138,13 @@ func (sc *scope) within(e aql.Expr) aql.Expr {
 		return aql.Not{X: sc.within(e.X)}
 	}
 	c := *e.(*aql.Comparison)
-	_, c.Field = sc.at(c.Field)
+	bare := func(name string) string {
+		name, _ = aql.MapLeaves(name, func(leaf string) (string, error) { _, rest := sc.at(leaf); return rest, nil })
+		return name
+	}
+	c.Field = bare(c.Field)
 	if c.Other != "" {
-		_, c.Other = sc.at(c.Other)
+		c.Other = bare(c.Other)
 	}
 	return &c
 }
@@ -506,7 +512,7 @@ func (b *builder) step(i int, have sources, rows, share float64, on []clause, le
 // equality describes a clause that is one between source i and others.
 func (b *builder) equality(cl clause, i int) (x equality, ok bool, err error) {
 	c, is := cl.e.(*aql.Comparison)
-	if !is || c.Op != "=" || c.Other == "" || cl.uses == 1<<i || !cl.uses.has(i) {
+	if !is || c.Op != "=" || c.Other == "" || cl.uses == 1<<i || !cl.uses.has(i) || aql.IsCalc(c.Field) || aql.IsCalc(c.Other) {
 		return
 	}
 	mine, from := c.Field, c.Other
@@ -565,11 +571,20 @@ func (b *builder) distinct(c col) (int, error) {
 }
 
 func (c col) of(now []Row) (aql.Value, error) {
+	if c.calc != nil {
+		return c.calc(now)
+	}
 	r := now[c.src]
 	if r == nil {
 		return aql.Value{}, nil
 	}
 	return c.get(r)
+}
+
+func (j *joining) need(c col) {
+	for _, l := range c.leaves() {
+		j.want[l.src][l.at] = true
+	}
 }
 
 // compile prepares conditions on combinations, and notes the fields they need.
@@ -580,7 +595,7 @@ func (j *joining) compile(cs []clause) (out []rowTest, err error) {
 			if err != nil {
 				return nil, err
 			}
-			j.want[a.src][a.at] = true
+			j.need(a)
 			if c.Other == "" {
 				return func(now []Row) (aql.Truth, error) {
 					v, err := a.of(now)
@@ -591,7 +606,7 @@ func (j *joining) compile(cs []clause) (out []rowTest, err error) {
 			if err != nil {
 				return nil, err
 			}
-			j.want[b.src][b.at] = true
+			j.need(b)
 			return func(now []Row) (aql.Truth, error) {
 				v, err := a.of(now)
 				if err != nil {

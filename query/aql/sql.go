@@ -26,7 +26,7 @@ func (p *parser) isName() bool {
 	return t.kind == ident && !slices.ContainsFunc(after, func(w string) bool { return strings.EqualFold(w, t.text) })
 }
 
-func (p *parser) selectFrom() Statement {
+func (p *parser) selectFrom() Find {
 	s := Find{Short: true}
 	p.named = nil
 	s.Distinct = p.word("DISTINCT")
@@ -37,10 +37,13 @@ func (p *parser) selectFrom() Statement {
 	if !p.punct("*") {
 		names, named := []string{}, false
 		for {
-			f, ok := p.aggregate()
-			if !ok {
-				f = p.selected()
-			}
+			f := p.valued(func() string {
+				f, ok := p.aggregate()
+				if !ok {
+					f = p.selected()
+				}
+				return f
+			})
 			as := ""
 			if p.word("AS") || p.isName() || p.peek().kind == str {
 				if as = p.name("a name for the result"); strings.HasSuffix(f, PathSep+PathSep) {
@@ -70,15 +73,8 @@ func (p *parser) selectFrom() Statement {
 	}
 	p.need("FROM")
 	p.from(&s, true)
-	switch t := p.peek(); {
-	case t.kind == punct && t.text == ",":
+	if t := p.peek(); t.kind == punct && t.text == "," {
 		p.fail("write JOIN ... ON to use several tables")
-	case t.kind == ident:
-		for _, w := range after {
-			if strings.EqualFold(t.text, w) {
-				p.fail("this is not in the part of SQL that AUREX has (see docs/sql.md)")
-			}
-		}
 	}
 	return s
 }
@@ -97,15 +93,25 @@ func (p *parser) selected() string {
 
 // sortedBy reads what to sort by. In SQL it can be the position of a result.
 func (p *parser) sortedBy(s *Find, sql bool) string {
-	if t := p.peek(); sql && t.kind == number {
-		at := p.i
-		if n := p.count(); n <= len(s.Fields) && !slices.ContainsFunc(s.Fields, func(f string) bool { return strings.HasSuffix(f, PathSep+PathSep) }) {
-			return s.Fields[n-1]
-		}
+	at := p.i
+	f := p.sum(p.result)
+	if op, _, _, _, _ := SplitCalc(f); op == '#' {
 		p.i = at
-		p.fail("expected a field, or the position of one of the results named after SELECT")
+		return p.position(s, sql)
 	}
-	return p.result()
+	return f
+}
+
+// position reads the number of one of the results named after SELECT.
+func (p *parser) position(s *Find, sql bool) string {
+	at := p.i
+	if v, ok := p.literal().V.(int64); sql && ok && v >= 1 && v <= int64(len(s.Fields)) &&
+		!slices.ContainsFunc(s.Fields, func(f string) bool { return strings.HasSuffix(f, PathSep+PathSep) }) {
+		return s.Fields[v-1]
+	}
+	p.i = at
+	p.fail("expected a field, or the position of one of the results named after SELECT")
+	return ""
 }
 
 // insertValues reads the rest of INSERT INTO table (a, b) VALUES (1, 2), ...

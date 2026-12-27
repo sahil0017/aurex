@@ -100,7 +100,7 @@ func TestSQL(t *testing.T) {
 	for q, want := range map[string]string{
 		`DELETE FROM orders`:                                                   "or ALL to affect every record",
 		`SELECT * FROM orders, customers`:                                      "JOIN ... ON",
-		`SELECT * FROM orders UNION SELECT * FROM orders`:                      "not in the part of SQL",
+		`SELECT * FROM orders INTERSECT SELECT * FROM orders`:                  "not in the part of SQL",
 		`SELECT * FROM orders o RIGHT JOIN customers c ON o.id = c.id`:         "not in the part of SQL",
 		`SELECT DISTINCT COUNT(*) FROM orders`:                                 "DISTINCT cannot be used",
 		`SELECT * FROM orders GROUP BY id`:                                     "name the fields",
@@ -195,12 +195,37 @@ func TestSQLAgreesWithSQLite(t *testing.T) {
 				}
 			}
 			cmp := func() string { return pick("=", "=", "<", "<=", ">", ">=", "<>") }
+			// num is a number, which may be calculated. Halves and small numbers add up
+			// to the same in any order, but the results of dividing do not.
+			num := func(most int, divide bool) string {
+				a := field(most, "NUM")
+				switch r.Intn(6) {
+				case 0:
+					return a + pick(" + ", " - ", " * ") + field(most, "NUM")
+				case 1:
+					return "(" + a + pick(" + ", " - ") + pick("1", "2.5") + ") * " + field(most, "INT")
+				case 2:
+					return "-" + a + " * 2 - " + field(most, "INT") + " % 3"
+				case 3:
+					if divide {
+						return a + " / " + field(most, "NUM")
+					}
+				}
+				return a
+			}
+			sub := func(kind string) (from, f string) {
+				t := pick("r", "c", "o")
+				for k := ""; k != kind && !(kind == "NUM" && k == "INT"); {
+					k, f, _ = strings.Cut(pick(fields[t]...), " ")
+				}
+				return " FROM " + t + " AS s WHERE s." + keys[t] + pick(" <> ", " < ", " > ") + map[bool]string{true: "'r2'", false: "7"}[t == "r"], "s." + f
+			}
 			var cond func(most, depth int) string
 			cond = func(most, depth int) string {
 				if depth > 0 && r.Intn(2) == 0 {
 					return "(" + cond(most, depth-1) + pick(" AND ", " AND ", " OR ") + cond(most, depth-1) + ")"
 				}
-				switch r.Intn(9) {
+				switch r.Intn(12) {
 				case 0:
 					return field(most, "") + pick(" IS NULL", " IS NOT NULL")
 				case 1:
@@ -217,8 +242,20 @@ func TestSQLAgreesWithSQLite(t *testing.T) {
 					return field(most, "TEXT") + " " + cmp() + " " + field(most, "TEXT")
 				case 7:
 					return field(most, "NUM") + pick(" BETWEEN ", " NOT BETWEEN ") + "0 AND 2"
+				case 8:
+					kind := pick("NUM", "TEXT")
+					from, f := sub(kind)
+					if r.Intn(2) == 0 {
+						from += " AND " + f + " IS NOT NULL"
+					}
+					return field(most, kind) + pick(" IN ", " IN ", " NOT IN ") + "(SELECT " + f + from + ")"
+				case 9:
+					from, f := sub("NUM")
+					return num(most, true) + " " + cmp() + " (SELECT " + pick("MIN", "MAX", "AVG", "SUM") + "(" + f + ")" + from + ")"
+				case 10:
+					return num(most, true) + " " + cmp() + " " + num(most, true)
 				default:
-					return field(most, "NUM") + " " + cmp() + " " + fmt.Sprint(r.Intn(8)-1)
+					return num(most, true) + " " + cmp() + " " + fmt.Sprint(r.Intn(8)-1)
 				}
 			}
 			from := " FROM " + tables[0] + " AS t0"
@@ -248,7 +285,20 @@ func TestSQLAgreesWithSQLite(t *testing.T) {
 			if r.Intn(4) == 0 {
 				limit = " LIMIT " + pick("1", "3", "10") + pick("", " OFFSET 1", " OFFSET 4")
 			}
-			switch r.Intn(5) {
+			switch r.Intn(8) {
+			case 5:
+				g := num(n, true)
+				total := "SUM(" + num(n, false) + ")"
+				q = "SELECT " + g + " AS g, " + total + " * 2 - COUNT(*) AS x, MAX(" + num(n, true) + ")" + from + " GROUP BY " + g + " HAVING COUNT(*) + 1 > " + pick("1", "2")
+				order = " ORDER BY " + g
+			case 6, 7:
+				a, b, c, d := num(n, true), field(n, "TEXT"), num(n, true), field(n, "TEXT")
+				q = "SELECT " + a + " AS x, " + b + " AS y" + from
+				q += pick(" UNION ", " UNION ALL ") + "SELECT " + c + ", " + d + from
+				if r.Intn(2) == 0 {
+					q += pick(" UNION ", " UNION ALL ") + "SELECT s.n, s.note FROM o AS s"
+				}
+				q += " ORDER BY " + pick("1, 2", "x DESC, y", "2, x DESC")
 			case 0:
 				g := field(n, "")
 				q = "SELECT " + g + ", COUNT(*), COUNT(DISTINCT " + field(n, "TEXT") + "), SUM(" + field(n, "NUM") + "), MIN(" + field(n, "TEXT") + "), MAX(" + field(n, "NUM") + ")" + from + " GROUP BY " + g
@@ -302,6 +352,9 @@ func TestSQLAgreesWithSQLite(t *testing.T) {
 				var b strings.Builder
 				for _, r := range rows {
 					for _, v := range r {
+						if v == 0.0 {
+							v = 0.0 // or it could be negative zero, which is equal
+						}
 						fmt.Fprintf(&b, "%v|", v)
 					}
 					b.WriteByte('\n')
@@ -313,11 +366,16 @@ func TestSQLAgreesWithSQLite(t *testing.T) {
 			_ = json.Unmarshal(back, &mine)
 			how := do(t, e.s, "EXPLAIN ANALYZE "+q)
 			if a, b := show(mine), show(want[setups+i]); a != b {
-				t.Fatalf("seed %d: %s\n%s\nAUREX:\n%.1500s\nSQLite:\n%.1500s", seed, q, how, a, b)
+				x, y := strings.Split(a, "\n"), strings.Split(b, "\n")
+				at := 0
+				for at < min(len(x), len(y)) && x[at] == y[at] {
+					at++
+				}
+				t.Fatalf("seed %d: %s\n%s\nAUREX has %d rows and SQLite %d, which differ from %d:\n%.300q\n%.300q", seed, q, how, len(x)-1, len(y)-1, at, x[at:min(at+4, len(x))], y[at:min(at+4, len(y))])
 			}
 			rows += len(mine)
 			queries++
-			for _, k := range []string{"for each, look up", "by primary key: ", "by index a", "by index b", "by index c", "by index d", "by index e", " reference\"", "in memory by", "in memory,", "sort by primary keys", "without a match", "then only where"} {
+			for _, k := range []string{"for each, look up", "by primary key: ", "by index a", "by index b", "by index c", "by index d", "by index e", " reference\"", "in memory by", "in memory,", "sort by primary keys", "without a match", "then only where", "in parentheses", "leaving out repeats"} {
 				if strings.Contains(how, k) {
 					plans[k]++
 				}

@@ -24,7 +24,7 @@ const (
 	Meta       = "sys/meta"
 	Claims     = "sys/claims"     // claim, branch, seq -> version
 	Headers    = "sys/headers"    // claim, branch, seq -> binary summary of the version
-	Origins    = "sys/origins"    // claim -> where it was first made
+	Origins    = "sys/origins"    // where each claim was first made, which only earlier versions kept
 	BySubject  = "sys/bysubject"  // subject, attribute, claim
 	Words      = "sys/words"      // word, claim
 	Dependents = "sys/dependents" // premise, claim
@@ -42,7 +42,7 @@ const (
 	Unembedded = "sys/unembedded" // claim, branch, seq -> text that waits for an embedding
 )
 
-var system = []string{Meta, Claims, Headers, Origins, BySubject, Words, Dependents, ByBranch, Outcomes, Branches, Forks, Agents, Tasks, Actions, Tokens, Schemas, Edges, Vectors, Unembedded}
+var system = []string{Meta, Claims, Headers, BySubject, Words, Dependents, ByBranch, Outcomes, Branches, Forks, Agents, Tasks, Actions, Tokens, Schemas, Edges, Vectors, Unembedded}
 
 // Init creates any missing system collections.
 func Init(tx *engine.Tx) error {

@@ -167,7 +167,7 @@ func lexInto(out []token, s string) ([]token, error) {
 					n = 2
 				}
 			}
-			if n == 1 && (c >= utf8.RuneSelf || strings.IndexByte("=<>(){}[],;:.*", byte(c)) < 0) {
+			if n == 1 && (c >= utf8.RuneSelf || strings.IndexByte("=<>(){}[],;:.*+-/%", byte(c)) < 0) {
 				return nil, errAt(s, i, fmt.Sprintf("unexpected %q", string(c)))
 			}
 			i += n

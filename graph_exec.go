@@ -9,7 +9,6 @@ import (
 	"github.com/sahil0017/aurex/core/engine"
 	"github.com/sahil0017/aurex/core/index/graph"
 	"github.com/sahil0017/aurex/core/router"
-	"github.com/sahil0017/aurex/internal/kv"
 	"github.com/sahil0017/aurex/query/aql"
 	"github.com/sahil0017/aurex/record"
 )
@@ -119,7 +118,7 @@ func (s *Session) explainGraph(tx *engine.Tx, st aql.Statement, analyze bool) (*
 func (s *Session) inspectGraph(tx *engine.Tx) (*Result, error) {
 	counts := map[string]int{}
 	total := 0
-	err := kv.Scan[router.Relation](tx, kv.Edges, "", func(_ string, e router.Relation) error {
+	err := router.Relations(tx, "", func(e router.Relation) error {
 		counts[e.Relation]++
 		total++
 		return nil
@@ -148,7 +147,7 @@ const maxEntities = 1000
 func (s *Session) inspectEntities(tx *engine.Tx) (*Result, error) {
 	type degree struct{ out, in int }
 	found := map[string]degree{}
-	err := kv.Scan[router.Relation](tx, kv.Edges, "", func(_ string, e router.Relation) error {
+	err := router.Relations(tx, "", func(e router.Relation) error {
 		d := found[e.Src]
 		d.out++
 		found[e.Src] = d

@@ -386,26 +386,27 @@ not in Docker. **Bold** is better by more than 10%.
 
 | Operation | AUREX | SQLite |
 |---|---|---|
-| Find an order by primary key | **0.003 ms** | 0.005 ms |
-| Find 10 orders by an indexed field | **0.012 ms** | 0.017 ms |
-| Find 10 orders by the customer's name (join) | 0.014 ms | **0.011 ms** |
-| Join 20,000 orders with customers, total by name | **6.5 ms** | 7.9 ms |
-| Search 20,000 orders without an index | **0.77 ms** | 0.94 ms |
-| Total of 20,000 orders | 1.13 ms | **0.99 ms** |
-| Count and total for each of 2,000 customers | **2.9 ms** | 7.3 ms |
-| Follow relations 3 deep | **0.020 ms** | 0.043 ms |
+| Find an order by primary key | **0.004 ms** | 0.005 ms |
+| Find 10 orders by an indexed field | **0.013 ms** | 0.017 ms |
+| Find 10 orders by the customer's name (join) | 0.015 ms | **0.011 ms** |
+| Join 20,000 orders with customers, total by name | **6.8 ms** | 8.0 ms |
+| Search 20,000 orders without an index | **0.76 ms** | 0.94 ms |
+| Total of 20,000 orders | 1.16 ms | **0.99 ms** |
+| Count and total for each of 2,000 customers | **3.0 ms** | 7.4 ms |
+| Follow relations 3 deep | **0.011 ms** | 0.044 ms |
 | Text search, 1 match | **0.008 ms** | 0.062 ms |
 | Text search, best 10 of 100 matches | **0.14 ms** | 0.19 ms |
 | Insert or update one order | 4.0 ms | 4.0 ms |
-| 50 writers at once | **5,369/s** | 195/s |
-| Load 20,000 orders | 137,000/s | 129,000/s |
-| Load 10,000 claims (SQLite: rows in a text index) | 88,000/s | **122,000/s** |
-| Size on disk, in use | 16.0 MB | **6.6 MB** |
-| Size on disk, closed | 6.0 MB | **2.4 MB** |
-| Size on disk, after `compact` and `VACUUM` | 4.3 MB | **2.3 MB** |
+| 50 writers at once | **5,300/s** | 191/s |
+| Load 20,000 orders | 124,000/s | 124,000/s |
+| Load 10,000 claims (SQLite: rows in a text index) | 95,000/s | **121,000/s** |
+| Size on disk, in use | 13.8 MB | **7.0 MB** |
+| Size on disk, closed | 4.9 MB | **2.4 MB** |
+| Size on disk, after `compact` and `VACUUM` | 3.6 MB | **2.3 MB** |
 
 **In short:** AUREX is quicker at most lookups, at grouping and text search, and much quicker with
-many writers. SQLite loads claims faster and takes about half the space or less.
+many writers. SQLite loads claims faster and takes about half the space, or two thirds
+once both are compacted.
 
 Read these with care:
 
@@ -502,7 +503,7 @@ database, earlier ones refuse it.
 ## Limits
 
 - One machine, with one process holding the database. Others connect through it.
-- Part of SQL: no subqueries, `UNION` or arithmetic.
+- Part of SQL: no window functions, `CASE`, or subqueries that depend on the query around them.
 - Logins apply to the network. Whoever can run commands in the container can do anything.
 - Searching by meaning needs a model in Ollama, or embeddings that you compute.
 - Transactions are saved one after another. `BEGIN CONCURRENT` lets them work at once, and may

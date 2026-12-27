@@ -99,7 +99,7 @@ func (t *table) clock() func() time.Duration {
 
 // usable reports whether index order agrees with how the comparison works.
 func (t *table) usable(c *aql.Comparison) bool {
-	if c.Other != "" {
+	if c.Other != "" || c.List != nil || aql.IsCalc(c.Field) {
 		return false
 	}
 	f, err := t.field(c.Field)
@@ -374,7 +374,7 @@ func (t *table) through(where aql.Expr, cs []*aql.Comparison, look *lookup, offe
 				continue
 			}
 			used = append(used, c)
-			d := &aql.Comparison{Field: rest, Op: c.Op, Value: c.Value}
+			d := &aql.Comparison{Field: rest, Op: c.Op, Value: c.Value, List: c.List}
 			if there == nil {
 				there = d
 			} else {
@@ -575,6 +575,9 @@ func (p *plan) advice() string {
 		var eq, rng []string
 		var far string
 		for _, c := range conjuncts(q.where, nil) {
+			if aql.IsCalc(c.Field) || c.List != nil {
+				continue
+			}
 			head, rest, isPath := strings.Cut(c.Field, aql.PathSep)
 			if isPath {
 				f, err := q.t.field(head)
@@ -633,6 +636,13 @@ type Explanation struct {
 // ExplainFind describes how FIND would run, and runs it if analyze is set.
 func ExplainFind(tx *engine.Tx, branch string, q aql.Find, analyze bool) (*Explanation, error) {
 	tx.Timed = analyze
+	if q.Union != nil {
+		u, err := newUnion(tx, branch, q)
+		if err != nil {
+			return nil, err
+		}
+		return u.explain(analyze)
+	}
 	f, err := newFind(tx, branch, q)
 	if err != nil {
 		return nil, err
@@ -642,12 +652,17 @@ func ExplainFind(tx *engine.Tx, branch string, q aql.Find, analyze bool) (*Expla
 			return nil, err
 		}
 	}
-	x := &Explanation{Ran: analyze}
+	return f.explain(analyze), nil
+}
+
+func (f *find) explain(analyze bool) *Explanation {
+	x, q := &Explanation{Ran: analyze}, f.q
 	if f.join != nil {
 		x.Steps, x.Advice = f.join.explain(), f.join.advice
 	} else {
 		x.Steps, x.Advice = f.plan.steps(), f.plan.advice()
 	}
+	x.Steps = append(slices.Clone(f.first), x.Steps...)
 	step := func(what string, actual int, took time.Duration) {
 		x.Steps = append(x.Steps, Step{What: what, Estimate: -1, Actual: actual, Time: took})
 	}
@@ -674,23 +689,25 @@ func ExplainFind(tx *engine.Tx, branch string, q aql.Find, analyze bool) (*Expla
 		step(fmt.Sprintf("keep %d", q.Limit), f.returned, 0)
 	}
 	if f.groups != nil {
-		return x, nil
+		return x
 	}
-	for _, p := range f.fields {
-		if _, p = f.sc.at(p); f.q.Distinct {
-			continue
-		}
+	for _, p := range leaves(f.fields) {
+		_, p = f.sc.at(p)
 		if head, _, ok := strings.Cut(p, aql.PathSep); ok {
 			step("follow "+aql.Name(head)+" to fetch "+aql.PathName(p), f.returned, 0)
 		}
 	}
-	return x, nil
+	return x
 }
 
 // ExplainChange describes how UPDATE or REMOVE would find its records.
 func ExplainChange(tx *engine.Tx, branch, collection string, where aql.Expr) (*Explanation, error) {
 	t, err := open(tx, branch, collection)
 	if err != nil {
+		return nil, err
+	}
+	s := &solver{tx: tx, branch: branch}
+	if where, err = s.solve(where); err != nil {
 		return nil, err
 	}
 	if err := t.prepare(where); err != nil {
@@ -700,5 +717,5 @@ func ExplainChange(tx *engine.Tx, branch, collection string, where aql.Expr) (*E
 	if err != nil {
 		return nil, err
 	}
-	return &Explanation{Steps: p.steps(), Advice: p.advice()}, nil
+	return &Explanation{Steps: append(s.steps, p.steps()...), Advice: p.advice()}, nil
 }

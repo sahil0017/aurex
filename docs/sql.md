@@ -29,10 +29,13 @@ LIMIT 10;
 | Statement | Notes |
 |---|---|
 | `SELECT [DISTINCT] * \| field [AS name], ... FROM table [alias]` | Also `table.*`, and the totals `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` and `COUNT(DISTINCT field)` |
+| Arithmetic: `+`, `-`, `*`, `/`, `%` and parentheses | Wherever a field can stand, in totals too: `SUM(price * n)`. See [below](#arithmetic) |
+| Queries in parentheses | After a comparison, `IN` or `NOT IN`. See [below](#queries-within-queries) |
+| `UNION [ALL]` | Between any number of queries. `ORDER BY`, `LIMIT` and `OFFSET` come last, and are for the whole |
 | `[INNER] JOIN`, `LEFT [OUTER] JOIN ... ON condition` | Up to 15, on any condition |
 | `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT`, `OFFSET` | `ORDER BY` takes several fields, names given with `AS`, or positions |
 | `INSERT INTO table (fields) VALUES (...), ...` | The fields must be named |
-| `UPDATE table SET field = value, ... WHERE condition` | Write `ALL` instead of `WHERE` to change every record |
+| `UPDATE table SET field = value, ... WHERE condition` | The value can be another field or a calculation, as in `SET n = n - 1`. Write `ALL` instead of `WHERE` to change every record |
 | `DELETE FROM table WHERE condition` | The same |
 | `CREATE TABLE [IF NOT EXISTS]` | With `PRIMARY KEY`, `NOT NULL`, `UNIQUE`, `REFERENCES` and `FOREIGN KEY` |
 | `DROP TABLE [IF EXISTS]` | |
@@ -42,8 +45,8 @@ LIMIT 10;
 | `EXPLAIN [ANALYZE] SELECT ...` | |
 
 Conditions can use `=`, `<>`, `!=`, `<`, `<=`, `>`, `>=`, `[NOT] LIKE`, `[NOT] IN (values)`,
-`[NOT] BETWEEN`, `IS [NOT] NULL`, `AND`, `OR` and `NOT`. They compare a field with a value or
-with another field.
+`[NOT] BETWEEN`, `IS [NOT] NULL`, `AND`, `OR` and `NOT`. They compare a field or a
+calculation with a value, another field or a calculation.
 
 Types are `TEXT`, `INT`, `FLOAT`, `BOOL`, `TIMESTAMP`, `UUID` and `DECIMAL(digits, places)`.
 Common other names for them work too, such as `INTEGER`, `BIGINT`, `VARCHAR`, `REAL`,
@@ -51,6 +54,36 @@ Common other names for them work too, such as `INTEGER`, `BIGINT`, `VARCHAR`, `R
 
 Following a reference with a dot, as in [AQL](aql.md#references), saves many joins:
 `SELECT id, customer.name FROM orders`.
+
+### Arithmetic
+
+```sql
+SELECT id, price * n AS total FROM lines WHERE price * n > 100 ORDER BY total DESC;
+SELECT customer, SUM(price * n) / COUNT(*) AS typical FROM lines GROUP BY customer;
+UPDATE stock SET n = n - 1 WHERE id = 7;
+```
+
+- `INT` and `DECIMAL` are exact. A result that does not fit is an error, never a wrong number.
+- Dividing two `INT` drops the fraction, as in PostgreSQL and SQLite: `7 / 2` is 3. Dividing
+  a `DECIMAL`, or anything with a `FLOAT`, gives a `FLOAT`.
+- Dividing by zero, or calculating with a missing value, gives a missing value.
+- `UPDATE` rounds a calculated number to the places of a `DECIMAL` field, halves away from
+  zero. Every new value is worked out from what the record was before.
+- Put spaces around a minus: `n - 1`. Names can contain hyphens, so `n-1` is a name.
+- An index on a field is not used to find a calculation on it: write `n > 9` rather than
+  `n + 1 > 10`.
+
+### Queries within queries
+
+```sql
+SELECT name FROM customers WHERE id IN (SELECT customer FROM orders WHERE total > 100);
+SELECT id FROM orders WHERE total > (SELECT AVG(total) FROM orders);
+DELETE FROM orders WHERE customer NOT IN (SELECT id FROM customers WHERE tier = 1);
+```
+
+The inner query is run once, first. So it cannot use fields of the query around it; use a
+`JOIN` for that. It must return one field, and after a comparison at most one value. As in all
+of SQL, `NOT IN` finds nothing if the inner query returns a missing value.
 
 ## What differs from other databases
 
@@ -68,7 +101,7 @@ Following a reference with a dot, as in [AQL](aql.md#references), saves many joi
 
 ## What there is not
 
-Subqueries, `UNION`, arithmetic, functions other than the totals, `CASE`, window functions,
-`WITH`, views, `RIGHT` and `FULL JOIN`, `USING`, `DEFAULT`, `CHECK`, triggers and `INSERT ...
+`EXISTS`, queries that depend on the one around them, queries after `FROM` or `SELECT`,
+`INTERSECT`, `EXCEPT`, functions other than the totals, `CASE`, window functions, `WITH`, views, `RIGHT` and `FULL JOIN`, `USING`, `DEFAULT`, `CHECK`, triggers and `INSERT ...
 SELECT`. These are errors, never ignored. Programs that speak the PostgreSQL or MySQL
 protocol cannot connect.

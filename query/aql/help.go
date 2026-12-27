@@ -70,7 +70,9 @@ RECORDS
 
 SQL works too, for records: SELECT [DISTINCT] ... FROM t [LEFT] JOIN u ON ... WHERE ... GROUP BY ...
   HAVING ... ORDER BY ... LIMIT n; INSERT INTO t (a, b) VALUES (1, 'x'); UPDATE; DELETE FROM;
-  CREATE | ALTER | DROP TABLE. No subqueries, UNION, arithmetic or functions other than totals.
+  CREATE | ALTER | DROP TABLE; UNION [ALL]. No functions other than totals, no CASE, no EXISTS.
+  FIND, UPDATE and SQL take + - * / % with spaces around them: SUM(price * n), SET n = n - 1
+  and a query for a value, run once by itself: x IN (SELECT ...), x > (SELECT AVG(x) FROM t)
 
 GRAPH
   CONNECT src TO dst AS relation [WEIGHT w] [WITH { k: "v", ... }]

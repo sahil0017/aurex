@@ -37,8 +37,16 @@ struct Editor: NSViewRepresentable {
         scroll.verticalRulerView = LineNumbers(v)
         scroll.hasVerticalRuler = true
         scroll.rulersVisible = true
-        if editable { DispatchQueue.main.async { v.window?.makeFirstResponder(v) } }
+        if editable { Self.focus(v) }
         return scroll
+    }
+
+    /// Gives an editor the keyboard once it is in a window, which can take a moment.
+    private static func focus(_ v: NSTextView, tries: Int = 40) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + (tries == 40 ? 0 : 0.05)) { [weak v] in
+            guard let v else { return }
+            if let w = v.window { w.makeFirstResponder(v) } else if tries > 0 { focus(v, tries: tries - 1) }
+        }
     }
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {

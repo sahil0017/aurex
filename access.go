@@ -20,8 +20,10 @@ import (
 	"github.com/sahil0017/aurex/agent"
 	"github.com/sahil0017/aurex/cognitive"
 	"github.com/sahil0017/aurex/core/engine"
+	"github.com/sahil0017/aurex/core/router"
 	"github.com/sahil0017/aurex/internal/kv"
 	"github.com/sahil0017/aurex/query/aql"
+	"github.com/sahil0017/aurex/record"
 )
 
 // DefaultPort is where AUREX listens on a network.
@@ -162,9 +164,50 @@ func (s *Session) access(tx *engine.Tx, st aql.Statement, now time.Time) (*Resul
 }
 
 // Compact rewrites a database that nothing has open so that its file has no unused space,
-// and returns the size in bytes before and after.
+// and returns the size in bytes before and after. Collections made by an earlier version
+// also get the shorter keys that new ones have, and relations their shorter form.
 func Compact(dir string, o Options) (before, after int64, err error) {
-	return engine.Compact(dir, o.Engine)
+	eng, err := engine.Open(dir, o.Engine)
+	if err != nil {
+		return 0, 0, err
+	}
+	before, err = eng.Size()
+	if err == nil {
+		err = shorten(eng)
+	}
+	if err = errors.Join(err, eng.Close()); err != nil {
+		return 0, 0, err
+	}
+	_, after, err = engine.Compact(dir, o.Engine)
+	return before, after, err
+}
+
+// shorten does one collection at a time, so an interruption leaves each of them whole.
+func shorten(eng *engine.DB) error {
+	err := eng.Update(func(tx *engine.Tx) error {
+		if err := router.Rewrite(tx); err != nil {
+			return err
+		}
+		if err := tx.DropCollection(kv.Origins); !errors.Is(err, engine.ErrNoCollection) {
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	var names []string
+	err = eng.View(func(tx *engine.Tx) (err error) {
+		names, err = record.Earlier(tx)
+		return err
+	})
+	for _, name := range names {
+		if err != nil {
+			break
+		}
+		err = eng.Update(func(tx *engine.Tx) error { return record.Shorten(tx, name) })
+	}
+	return err
 }
 
 // CopyTo writes a copy of the database to a folder, with another encryption key, or none

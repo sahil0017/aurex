@@ -85,6 +85,7 @@ import SwiftUI
         try await form("41-import", ImportSheet(collection: store.collections.first { $0.name == "customers" }!,
                                                 text: "Name;id;tier;since\nVandelay;20;2;2025-01-01\n\"Stark; Sons\";21;many;\nWayne;22;1;\n", from: "customers.csv"))
         try await form("42-changes", Changes(statements: ["UPDATE customers SET name = \"Globex Ltd\", tier = 2 WHERE id = 2", "UPDATE customers SET since = NULL WHERE id = 5"], discard: {}, save: {}))
+        try await branching(store, window, shoot)
         try await actions(store, sales)
         try await again(store, db)
         store.page = .overview
@@ -350,6 +351,79 @@ import SwiftUI
         check(failed == nil && now == .int(Int64(was + 20_000)), String(format: "20,000 rows are added in %.1f s", spent))
         await store.change("REMOVE FROM regions WHERE id >= 100", quiet: true)
         store.looks["customers"] = nil
+    }
+
+    /// Editing records on a branch, by typing into the grid, and merging it.
+    static func branching(_ store: Store, _ window: NSWindow, _ shoot: (String, NSWindow) throws -> Void) async throws {
+        func find<V: NSView>(_ type: V.Type, in v: NSView?) -> [V] {
+            guard let v, !v.isHiddenOrHasHiddenAncestor else { return [] }
+            return ((v as? V).map { [$0] } ?? []) + v.subviews.flatMap { find(type, in: $0) }
+        }
+        func grid() -> Grid.Coordinator? {
+            find(CopyingTable.self, in: window.contentView).first { ($0.delegate as? Grid.Coordinator)?.grid?.columns.contains("tier") == true }?.delegate as? Grid.Coordinator
+        }
+        func key(_ s: String, _ code: UInt16 = 0) {
+            window.sendEvent(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                                              characters: s, charactersIgnoringModifiers: s, isARepeat: false, keyCode: code)!)
+        }
+        func save() {
+            _ = window.performKeyEquivalent(with: NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: window.windowNumber,
+                                                                   context: nil, characters: "s", charactersIgnoringModifiers: "s", isARepeat: false, keyCode: 1)!)
+        }
+        func type(_ row: Int, _ text: String) async {
+            _ = grid()?.edit(row, 1)
+            await pause(200)
+            for c in text { key(String(c)) }
+            key("\r", 36)
+            await pause(300)
+        }
+        func shown(_ row: Int) -> String { grid()?.grid?.rows[row][1].display ?? "nothing" }
+        func stored(_ row: Int) async throws -> String { try await store.read("FIND name IN customers ORDER BY id").rows[row][0].display }
+
+        /// Waits for something that takes a moment, for at most five seconds.
+        func soon(_ ok: () async throws -> Bool) async rethrows -> Bool {
+            for _ in 0..<50 { if try await ok() { return true }; await pause(100) }
+            return false
+        }
+
+        store.page = .collection("customers")
+        await pause()
+        let before = try await stored(0)
+        check(await store.change("BRANCH trial"), "a branch is made")
+        await store.followPages()
+        await pause()
+        check(store.branch == "trial" && shown(0) == before, "it starts with the same records: \(shown(0))")
+        await type(0, "Only Here")
+        save()
+        await pause()
+        check(try await soon { try await stored(0) == "Only Here" && store.drafts.isEmpty }, "a cell typed on a branch is saved: \(shown(0))")
+        try shoot("43-branch-editing", window)
+        await type(1, "Not Yet")
+        check(shown(1) == "Not Yet" && !store.drafts.isEmpty, "another is typed, and not saved")
+        await store.use(branch: "main")
+        await pause()
+        let second = try await stored(1)
+        check(shown(0) == before && shown(1) == second && second != "Not Yet", "main shows neither: \(shown(0)), \(shown(1))")
+        try shoot("44-branch-elsewhere", window)
+        save()
+        await pause()
+        check(try await stored(1) == second, "saving on main does not save what was typed on the branch")
+        await type(2, "Mainly")
+        save()
+        await pause()
+        check(try await soon { try await stored(2) == "Mainly" } && !store.drafts.isEmpty, "main saves its own edit, and the branch keeps its own")
+        await store.use(branch: "trial")
+        await pause()
+        check(shown(1) == "Not Yet" && shown(2) != "Mainly", "back on the branch, what was typed is still there: \(shown(1)), \(shown(2))")
+        save()
+        await pause()
+        check(try await soon { try await stored(1) == "Not Yet" && store.drafts.isEmpty }, "and can be saved there")
+        check(await store.change("INSERT INTO customers { id: 77, name: \"Branched\", tier: 1 }; REMOVE FROM customers WHERE id = 77"), "rows are added and deleted on it")
+        await store.use(branch: "main")
+        check(await store.change("MERGE trial"), "it is merged: \(store.problem ?? "no conflict")")
+        await store.followPages()
+        await pause()
+        check(await soon { shown(0) == "Only Here" && shown(1) == "Not Yet" && shown(2) == "Mainly" }, "main has the edits of both: \(shown(0)), \(shown(1)), \(shown(2))")
     }
 
     /// Closing the database and opening it again.

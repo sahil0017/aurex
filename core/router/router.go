@@ -95,7 +95,7 @@ func bump(tx *engine.Tx) error {
 
 // Connect stores a relation, replacing one with the same ends and name.
 func Connect(tx *engine.Tx, e Relation) error {
-	if err := kv.Put(tx, kv.Edges, kv.Key(e.Src, e.Dst, e.Relation), e); err != nil {
+	if err := put(tx, e); err != nil {
 		return err
 	}
 	return bump(tx)
@@ -136,7 +136,7 @@ func (r *Router) current(tx *engine.Tx) (*graph.Index, uint64, error) {
 
 func (r *Router) load(tx *engine.Tx, version uint64) (*graph.Index, error) {
 	g := graph.New()
-	err := kv.Scan(tx, kv.Edges, "", func(_ string, e Relation) error {
+	err := Relations(tx, "", func(e Relation) error {
 		g.Connect(e.Src, e.Dst, e.Relation, e.Weight, e.Props)
 		return nil
 	})
@@ -198,7 +198,7 @@ func walk(tx *engine.Tx, from string, o graph.TraceOptions) (out []graph.TraceNo
 	for depth := 1; depth <= o.MaxDepth && len(level) > 0; depth++ {
 		var next []string
 		for _, id := range level {
-			err := kv.Scan(tx, kv.Edges, kv.Key(id, ""), func(_ string, e Relation) error {
+			err := Relations(tx, id, func(e Relation) error {
 				if read++; read > maxWalk {
 					return engine.ErrStop
 				}

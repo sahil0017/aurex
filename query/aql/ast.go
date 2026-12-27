@@ -35,6 +35,9 @@ const PathSep = "\x00"
 
 // PathName renders a field path, as in customer.name.
 func PathName(path string) string {
+	if op, a, b, v, ok := SplitCalc(path); ok {
+		return calcName(op, a, b, v)
+	}
 	if fn, of, ok := SplitAggregate(path); ok {
 		switch {
 		case of == "":
@@ -58,7 +61,7 @@ func Aggregate(fn, path string) string { return PathSep + fn + PathSep + path }
 
 // SplitAggregate undoes Aggregate. ok is false for a field.
 func SplitAggregate(field string) (fn, path string, ok bool) {
-	if !strings.HasPrefix(field, PathSep) {
+	if !strings.HasPrefix(field, PathSep) || IsCalc(field) {
 		return "", field, false
 	}
 	fn, path, _ = strings.Cut(field[1:], PathSep)
@@ -231,8 +234,9 @@ type (
 		Order      []Order
 		Limit      int
 		Offset     int
-		Distinct   bool // return each different result once
-		Short      bool // name results by the last part of their path, as SQL does
+		Distinct   bool    // return each different result once
+		Short      bool    // name results by the last part of their path, as SQL does
+		Union      []Union // added to these; Order, Limit and Offset are then for the whole
 	}
 	// Join adds the records of another collection that meet a condition with those
 	// before. Left keeps those that none meets it with.
@@ -243,12 +247,20 @@ type (
 	}
 	Order struct {
 		By   string
+		At   int // for a Union, the position of the result, instead of By
 		Desc bool
+	}
+	// Union adds the results of another query. Unless All is set, results that are the
+	// same as another before them are left out.
+	Union struct {
+		All  bool
+		Find Find
 	}
 	Update struct {
 		Collection string
 		Set        map[string]Value
-		Where      Expr // nil for ALL
+		From       map[string]string // fields to set from another field or a calculation
+		Where      Expr              // nil for ALL
 	}
 	Remove struct {
 		Collection string

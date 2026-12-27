@@ -120,7 +120,7 @@ func (v *View) AsOf(a *aql.AsOf) (*View, error) {
 		c.reset()
 		return &c, nil
 	}
-	o, ok, err := kv.Get[origin](v.tx, kv.Origins, a.Claim)
+	o, ok, err := v.origin(a.Claim)
 	if err != nil {
 		return nil, err
 	}
@@ -321,30 +321,72 @@ func (v *View) Assess(id string) (*Assessment, error) {
 		return nil, err
 	}
 	if a.State == Active {
-		peers, err := v.about(c.Subject, c.Attribute)
-		if err != nil {
+		if err := v.dispute(a); err != nil {
 			return nil, err
-		}
-		for _, pid := range peers {
-			p, err := v.find(pid)
-			if err != nil {
-				return nil, err
-			}
-			if p == nil || !contradicts(c, p) {
-				continue
-			}
-			if s, _, err := v.standing(pid); err != nil {
-				return nil, err
-			} else if s == Active {
-				a.Conflicts = append(a.Conflicts, pid)
-			}
-		}
-		if len(a.Conflicts) > 0 {
-			a.State, a.Because = Disputed, "contradicted by "+strings.Join(a.Conflicts, ", ")
 		}
 	}
 	a.Confidence, err = v.confidence(id)
 	return a, err
+}
+
+// dispute looks for claims that contradict an active one.
+func (v *View) dispute(a *Assessment) error {
+	peers, err := v.about(a.Subject, a.Attribute)
+	if err != nil {
+		return err
+	}
+	for _, pid := range peers {
+		if pid == a.ID {
+			continue
+		}
+		p, err := v.find(pid)
+		if err != nil {
+			return err
+		}
+		if p == nil || !contradicts(a.Version, p) {
+			continue
+		}
+		if s, _, err := v.standing(pid); err != nil {
+			return err
+		} else if s == Active {
+			a.Conflicts = append(a.Conflicts, pid)
+		}
+	}
+	if len(a.Conflicts) > 0 {
+		a.State, a.Because = Disputed, "contradicted by "+strings.Join(a.Conflicts, ", ")
+	}
+	return nil
+}
+
+// assessNew is Assess for a claim that was just made. Most rest on nothing and have a
+// source of which nothing was ever checked, which a transaction needs to find out once.
+func (w *Writer) assessNew(c *Version) (*Assessment, error) {
+	if len(c.Premises)+len(c.Records) > 0 || c.From != nil || c.Until != nil || c.Invalid {
+		return w.Assess(c.ID)
+	}
+	unchecked := uncheckedKey + c.Source
+	if w.tx.Memo[unchecked] == nil {
+		ids, err := w.ids(kv.Outcomes, kv.Key(c.Source, ""))
+		if err != nil {
+			return nil, err
+		}
+		if len(ids) > 0 {
+			return w.Assess(c.ID)
+		}
+		memo(w.tx, unchecked, true)
+	}
+	now := *c
+	a := &Assessment{Version: &now, State: Active, Confidence: c.Conf}
+	return a, w.dispute(a)
+}
+
+const uncheckedKey = "unchecked source "
+
+func memo(tx *engine.Tx, key string, v any) {
+	if tx.Memo == nil {
+		tx.Memo = map[string]any{}
+	}
+	tx.Memo[key] = v
 }
 
 func (v *View) confidence(id string) (float64, error) {
@@ -410,11 +452,35 @@ func (v *View) Trust(source string) (trust float64, right, wrong int, err error)
 // all returns the ids of every claim on any branch.
 func (v *View) all() ([]string, error) {
 	var out []string
-	err := kv.ScanKeys(v.tx, kv.Origins, "", func(k, _ []byte) error {
-		out = append(out, string(k))
+	err := kv.ScanKeys(v.tx, kv.Headers, "", func(k, _ []byte) error {
+		id := k[:max(0, bytes.IndexByte(k, 0))]
+		if n := len(out); n == 0 || out[n-1] != string(id) {
+			out = append(out, string(id))
+		}
 		return nil
 	})
 	return out, err
+}
+
+// origin is where a claim was first made: its first version, which is always kept.
+type origin struct {
+	Branch string
+	Seq    uint64
+}
+
+func (v *View) origin(id string) (o origin, ok bool, err error) {
+	err = kv.ScanKeys(v.tx, kv.Headers, kv.Key(id, ""), func(k, _ []byte) error {
+		branch, last, _ := strings.Cut(string(k[len(id)+1:]), "\x00")
+		seq, err := kv.VersionSeq(last)
+		if err != nil {
+			return fmt.Errorf("%w: claim header key", engine.ErrCorrupt)
+		}
+		if !ok || seq < o.Seq {
+			o, ok = origin{branch, seq}, true
+		}
+		return nil
+	})
+	return o, ok, err
 }
 
 // Each assesses every claim visible in the view.

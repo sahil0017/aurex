@@ -84,7 +84,7 @@ func ageStore(tx *engine.Tx) error {
 	}
 	var add []entry
 	drop := map[string][]string{}
-	for _, coll := range []string{kv.Claims, kv.Headers, kv.Origins, kv.Words, kv.ByBranch, kv.BySubject} {
+	for _, coll := range []string{kv.Claims, kv.Headers, kv.Words, kv.ByBranch, kv.BySubject} {
 		if err := kv.ScanBytes(tx, coll, "", func(k string, b []byte) error {
 			drop[coll] = append(drop[coll], k)
 			b = slices.Clone(b)
@@ -104,18 +104,6 @@ func ageStore(tx *engine.Tx) error {
 					}
 				}
 				add = append(add, entry{coll, kv.Key(p[0], p[1], kv.Seq(seq)), b})
-				return nil
-			}
-			if coll == kv.Origins {
-				var o origin
-				if err := o.UnmarshalBinary(b); err != nil {
-					return err
-				}
-				b, _ = json.Marshal(struct {
-					Branch string
-					Seq    uint64
-				}{o.Branch, o.Seq})
-				add = append(add, entry{coll, k, b})
 				return nil
 			}
 			if coll == kv.BySubject {

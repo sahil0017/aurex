@@ -3,9 +3,10 @@
 Integers are little-endian. Checksums are CRC-32C. The format may change without a
 migration path until a first release.
 
-Version 2 differs from 1 only in what the entries of record indexes hold, which is now
-nothing. Version 1 is read, and marked as 2 when it is opened, so that earlier programs, which
-would misread new entries, refuse it.
+Since version 2, the entries of record indexes hold no value. Since version 3, a relation's
+value leaves out its ends and name, which are its key, and there is no list of where claims
+were first made, which their first versions show. Earlier versions are read, and marked as 3
+when they are opened, so that earlier programs, which would misread new entries, refuse them.
 
 ```
 mydb/
@@ -75,7 +76,7 @@ body less one slot.
 | Offset in page | Size | Field |
 |---|---|---|
 | 40 | 8 | `AUREXDB\0` |
-| 48 | 4 | Format version, 2 |
+| 48 | 4 | Format version, 3 |
 | 52 | 4 | Page size |
 | 56 | 8 | Pages allocated |
 | 64 | 8 | First free page, or 0 |

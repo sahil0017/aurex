@@ -39,10 +39,11 @@ const (
 	walName   = "wal"
 	lockName  = "LOCK"
 	metaMagic = "AUREXDB\x00"
-	// Since format 2, entries of record indexes do not repeat the primary key. Format 1
-	// is still read, and becomes 2 when opened, so that an earlier AUREX, which would
-	// misread them, refuses the database.
-	metaFormat = 2
+	// Since format 2, entries of record indexes do not repeat the primary key. Since 3,
+	// relations are not JSON, and claims have no list of where they were made. Earlier
+	// formats are still read, and become the present one when opened, so that an earlier
+	// AUREX, which would misread it, refuses the database.
+	metaFormat = 3
 
 	// Meta page fields.
 	metaVersion  = page.HeaderSize + 8

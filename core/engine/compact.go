@@ -50,13 +50,18 @@ func Compact(dir string, opts Options) (before, after int64, err error) {
 	return before, after, errors.Join(err, f.Close(), removeCompact(from.base, dir))
 }
 
-// compactInto makes the copy, and returns the present size. It leaves the log empty, so
-// that the data file alone is the database.
-func (db *DB) compactInto(temp string) (int64, error) {
+// Size is the size of the data file once it holds everything written.
+func (db *DB) Size() (int64, error) {
 	if err := db.Checkpoint(); err != nil {
 		return 0, err
 	}
-	size, err := db.file.Size()
+	return db.file.Size()
+}
+
+// compactInto makes the copy, and returns the present size. It leaves the log empty, so
+// that the data file alone is the database.
+func (db *DB) compactInto(temp string) (int64, error) {
+	size, err := db.Size()
 	if err != nil {
 		return 0, err
 	}

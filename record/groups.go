@@ -14,9 +14,8 @@ import (
 
 // grouped reports whether the results are totals over groups of records.
 func grouped(q aql.Find) bool {
-	total := func(f string) bool { _, _, ok := aql.SplitAggregate(f); return ok }
-	return q.GroupBy != nil || q.Having != nil || slices.ContainsFunc(q.Fields, total) ||
-		slices.ContainsFunc(q.Order, func(o aql.Order) bool { return total(o.By) })
+	return q.GroupBy != nil || q.Having != nil || slices.ContainsFunc(q.Fields, aql.HasTotal) ||
+		slices.ContainsFunc(q.Order, func(o aql.Order) bool { return aql.HasTotal(o.By) })
 }
 
 // groups says how to total records. Without GROUP BY there is one group, even if it is
@@ -58,7 +57,11 @@ func newGroups(sc *scope, q aql.Find) (*groups, error) {
 		}
 	}
 	// resolve finds the type of a result, and notes that it is needed.
-	resolve := func(name string) (*aql.Field, error) {
+	var resolve func(name string) (*aql.Field, error)
+	resolve = func(name string) (*aql.Field, error) {
+		if aql.IsCalc(name) && !slices.Contains(g.by, name) {
+			return typed(name, resolve)
+		}
 		fn, path, ok := aql.SplitAggregate(name)
 		if !ok {
 			f, err := sc.resolve(name)
@@ -248,6 +251,9 @@ func (f *find) runGroups() ([][]any, error) {
 		if rs != nil {
 			return c.of(rs)
 		}
+		if c.calc != nil {
+			return c.stored(b)
+		}
 		v, err := t.value(b, c.at)
 		if err == nil && c.next != nil {
 			v, err = c.follow(v)
@@ -328,7 +334,7 @@ func (f *find) runGroups() ([][]any, error) {
 			return err
 		}
 		for i, p := range of {
-			if p.path == nil {
+			if p.path == nil && p.calc == nil {
 				x.totals[i].n++
 				continue
 			}
@@ -371,11 +377,39 @@ func (f *find) runGroups() ([][]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	get := func(x *group, name string) aql.Value {
+	// The results of a group: its values, its totals, and calculations on those.
+	made := map[string]reader[*group]{}
+	kind := func(name string) (*aql.Field, error) {
 		if i := slices.Index(g.totals, name); i >= 0 {
-			return x.done[i]
+			return g.kinds[i], nil
 		}
-		return x.by[slices.Index(g.by, name)]
+		return sc.resolve(name)
+	}
+	var result func(name string) (reader[*group], error)
+	result = func(name string) (reader[*group], error) {
+		if i := slices.Index(g.by, name); i >= 0 {
+			return func(x *group) (aql.Value, error) { return x.by[i], nil }, nil
+		}
+		if i := slices.Index(g.totals, name); i >= 0 {
+			return func(x *group) (aql.Value, error) { return x.done[i], nil }, nil
+		}
+		return calculate(name, kind, result)
+	}
+	var failed error
+	get := func(x *group, name string) aql.Value {
+		read := made[name]
+		if read == nil {
+			if read, err = result(name); err != nil {
+				failed = err
+				return aql.Value{}
+			}
+			made[name] = read
+		}
+		v, err := read(x)
+		if err != nil {
+			failed = err
+		}
+		return v
 	}
 	out := make([]*group, 0, len(all))
 	for _, x := range all {
@@ -416,5 +450,5 @@ func (f *find) runGroups() ([][]any, error) {
 		}
 		rows = append(rows, row)
 	}
-	return rows, nil
+	return rows, failed
 }

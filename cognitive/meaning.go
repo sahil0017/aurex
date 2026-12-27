@@ -20,6 +20,9 @@ import (
 
 const modelKey = "embedding model"
 
+// noModel is noted by a transaction that found none.
+const noModel = "no embedding model"
+
 var models kv.Cache[model.Model]
 
 // Model returns the model in use, or nil.
@@ -83,6 +86,7 @@ func SetModel(tx *engine.Tx, m model.Model, again bool) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	delete(tx.Memo, noModel)
 	return n, kv.Put(tx, kv.Meta, modelKey, m)
 }
 
@@ -115,9 +119,16 @@ func remove(tx *engine.Tx, coll, key string) error {
 
 // awaitEmbedding lists a version that has new text as waiting, if there is a model.
 func (w *Writer) awaitEmbedding(v *Version) error {
+	if w.tx.Memo[noModel] != nil {
+		return nil
+	}
 	m, err := Model(w.tx)
-	if err != nil || m == nil {
+	if err != nil {
 		return err
+	}
+	if m == nil {
+		memo(w.tx, noModel, true)
+		return nil
 	}
 	return kv.List(w.tx, kv.Unembedded, kv.VersionKey(v.ID, v.Branch, v.Seq))
 }

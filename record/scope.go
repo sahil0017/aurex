@@ -27,6 +27,19 @@ type scope struct {
 type col struct {
 	src int
 	*path
+
+	// Or a calculation, on the rows of every source, and the fields it needs. With one
+	// source, stored does it on a stored record.
+	calc   reader[[]Row]
+	on     []col
+	stored reader[[]byte]
+}
+
+func (c col) leaves() []col {
+	if c.calc != nil {
+		return c.on
+	}
+	return []col{c}
 }
 
 func newScope(tx *engine.Tx, branch string, q *aql.Find) (*scope, error) {
@@ -88,6 +101,9 @@ func (sc *scope) split(name string) (int, string, error) {
 
 // clean rewrites a path or total so that it has one form.
 func (sc *scope) clean(name string) (string, error) {
+	if aql.IsCalc(name) {
+		return aql.MapLeaves(name, sc.clean)
+	}
 	if fn, of, ok := aql.SplitAggregate(name); ok {
 		if of == "" {
 			return name, nil
@@ -116,6 +132,9 @@ func (sc *scope) cleanExpr(e aql.Expr) error {
 
 // resolve finds the field at the end of a clean path.
 func (sc *scope) resolve(name string) (*aql.Field, error) {
+	if aql.IsCalc(name) {
+		return typed(name, sc.resolve)
+	}
 	i, rest := sc.at(name)
 	return sc.sources[i].t.resolve(rest)
 }
@@ -129,10 +148,20 @@ func (sc *scope) at(name string) (int, string) {
 	return slices.IndexFunc(sc.sources, func(s source) bool { return s.name == head }), rest
 }
 
-func (sc *scope) col(name string) (col, error) {
-	i, rest := sc.at(name)
-	p, err := sc.sources[i].look.path(rest)
-	return col{i, p}, err
+func (sc *scope) col(name string) (c col, err error) {
+	if !aql.IsCalc(name) {
+		i, rest := sc.at(name)
+		p, err := sc.sources[i].look.path(rest)
+		return col{src: i, path: p}, err
+	}
+	if c.calc, err = calculate(name, sc.resolve, func(leaf string) (reader[[]Row], error) {
+		x, err := sc.col(leaf)
+		c.on = append(c.on, x)
+		return x.of, err
+	}); err == nil && !sc.joined() {
+		c.stored, err = sc.sources[0].look.reader(name)
+	}
+	return c, err
 }
 
 // tidy makes every name in a FIND clean, writes out the fields that * stands for, and
@@ -182,7 +211,7 @@ func (sc *scope) tidy(q *aql.Find) (names []string, err error) {
 		uses = map[string]int{}
 	}
 	for i, f := range fields {
-		if _, _, total := aql.SplitAggregate(f); q.Short && !total && as[i] == "" {
+		if _, _, total := aql.SplitAggregate(f); q.Short && !total && !aql.IsCalc(f) && as[i] == "" {
 			uses[last(f)]++
 		}
 	}
@@ -192,7 +221,7 @@ func (sc *scope) tidy(q *aql.Find) (names []string, err error) {
 		switch {
 		case as[i] != "":
 			names = append(names, as[i])
-		case total:
+		case total, aql.IsCalc(f):
 			names = append(names, aql.PathName(f))
 		case q.Short && uses[last(f)] == 1:
 			names = append(names, last(f))

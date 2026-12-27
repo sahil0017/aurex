@@ -46,8 +46,9 @@ Bloom filters and compaction before Phase 5.
 
 ## Proposed next steps
 
-1. Faster loading of claims, and less space for them. (*Index entries no longer repeat the
-   primary key, integers in keys take one to nine bytes, and `compact` leaves pages full.*)
+1. Faster loading of claims, and less space for them. (*The smallest a
+   database gets is about 1.6 times SQLite's, and claims load at about 80% of its rate. Much of
+   the rest is what a claim keeps besides its text.*)
 2. Several machines: replication first, then sharding and failover.
 
 ## Measurements
@@ -103,26 +104,26 @@ SQLite 3.54.1, median times:
 
 | Operation | AUREX | SQLite |
 |---|---|---|
-| Load orders, 1,000 per transaction | 137,000/s | 129,000/s |
-| Load claims (SQLite: rows in a text index) | 88,000/s | 122,000/s |
-| Find an order by primary key | 0.003 ms | 0.005 ms |
-| Find 10 orders by an indexed field | 0.012 ms | 0.017 ms |
-| Find 10 orders by the customer's name | 0.014 ms | 0.011 ms |
-| Join 20,000 orders with customers, total by name | 6.5 ms | 7.9 ms |
-| Search 20,000 orders without an index | 0.77 ms | 0.94 ms |
-| Total of 20,000 orders | 1.13 ms | 0.99 ms |
-| Count and total for each of 2,000 customers | 2.9 ms | 7.3 ms |
-| Follow relations 3 deep | 0.020 ms | 0.043 ms |
+| Load orders, 1,000 per transaction | 124,000/s | 124,000/s |
+| Load claims (SQLite: rows in a text index) | 95,000/s | 121,000/s |
+| Find an order by primary key | 0.004 ms | 0.005 ms |
+| Find 10 orders by an indexed field | 0.013 ms | 0.017 ms |
+| Find 10 orders by the customer's name | 0.015 ms | 0.011 ms |
+| Join 20,000 orders with customers, total by name | 6.8 ms | 8.0 ms |
+| Search 20,000 orders without an index | 0.76 ms | 0.94 ms |
+| Total of 20,000 orders | 1.16 ms | 0.99 ms |
+| Count and total for each of 2,000 customers | 3.0 ms | 7.4 ms |
+| Follow relations 3 deep | 0.011 ms | 0.044 ms |
 | Text search, 1 match | 0.008 ms | 0.062 ms |
 | Text search, best 10 of 100 matches | 0.14 ms | 0.19 ms |
 | Insert or update one order, synced | 4.0 ms | 4.0 ms |
-| 50 writers at once, each insert synced | 5,400/s | 195/s |
-| Size on disk, in use, with logs | 16.0 MB | 6.6 MB |
-| Size on disk, closed | 6.0 MB | 2.4 MB |
-| Size on disk, after `compact` and `VACUUM` | 4.3 MB | 2.3 MB |
+| 50 writers at once, each insert synced | 5,300/s | 191/s |
+| Size on disk, in use, with logs | 13.8 MB | 7.0 MB |
+| Size on disk, closed | 4.9 MB | 2.4 MB |
+| Size on disk, after `compact` and `VACUUM` | 3.6 MB | 2.3 MB |
 
 SQLite is faster at loading claims, on finding a few orders by the customer's name and on a
-plain total, about level on loading orders, and about half the size on disk.
+plain total, level on loading orders, and smaller on disk.
 
 Read these with care:
 

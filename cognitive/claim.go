@@ -7,7 +7,6 @@
 package cognitive
 
 import (
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"slices"
@@ -95,25 +94,6 @@ func (v *Version) String() string {
 		op = "HAS"
 	}
 	return aql.Name(v.Subject) + "." + aql.Name(v.Attribute) + " " + op + " " + v.Value.String()
-}
-
-type origin struct {
-	Branch string
-	Seq    uint64
-}
-
-// The sequence number, then the branch. Origins used to be stored as JSON.
-func (o origin) MarshalBinary() ([]byte, error) {
-	return append(binary.AppendUvarint([]byte{1}, o.Seq), o.Branch...), nil
-}
-
-func (o *origin) UnmarshalBinary(b []byte) error {
-	seq, n := binary.Uvarint(b[1:])
-	if b[0] != 1 || n <= 0 {
-		return errors.New("malformed origin")
-	}
-	*o = origin{string(b[1+n:]), seq}
-	return nil
 }
 
 // getVersion reads one version, whose key may have been written by an earlier AUREX.
@@ -211,6 +191,7 @@ func (w *Writer) write(v *Version, fresh bool) error {
 		list(kv.Dependents, p.String(), v.ID)
 	}
 	if v.Outcome != "" {
+		delete(w.tx.Memo, uncheckedKey+v.Source)
 		list(kv.Outcomes, v.Source, v.ID)
 	}
 	if err != nil {
@@ -314,10 +295,6 @@ func (w *Writer) create(v *Version) error {
 		return err
 	}
 	v.ID, v.Agent = kv.ClaimID(name), w.Agent
-	b, _ := origin{w.branch, s.Seq}.MarshalBinary()
-	if err := kv.PutLater(w.tx, kv.Origins, v.ID, b); err != nil {
-		return err
-	}
 	return w.write(v, true)
 }
 
@@ -344,7 +321,7 @@ func (w *Writer) Remember(s aql.Remember) (*Assessment, error) {
 	if err := w.embed(v, s.Embedding); err != nil {
 		return nil, err
 	}
-	return w.Assess(v.ID)
+	return w.assessNew(v)
 }
 
 func (w *Writer) Decide(s aql.Decide) (*Assessment, error) {

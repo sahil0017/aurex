@@ -21,9 +21,27 @@ type find struct {
 	unordered        bool     // the order of what is totalled does not matter
 	sorted, returned int
 	sort             time.Duration
+	first            []Step // queries within this, which were run to plan it
+	one              [1]Row // space for value
+}
+
+// leaves lists the fields that names mention, once each.
+func leaves(names []string) (out []string) {
+	for _, n := range names {
+		for _, x := range aql.Leaves(n) {
+			if !slices.Contains(out, x) {
+				out = append(out, x)
+			}
+		}
+	}
+	return out
 }
 
 func newFind(tx *engine.Tx, branch string, q aql.Find) (*find, error) {
+	s := &solver{tx: tx, branch: branch}
+	if err := s.all(&q); err != nil {
+		return nil, err
+	}
 	sc, err := newScope(tx, branch, &q)
 	if err != nil {
 		return nil, err
@@ -38,7 +56,7 @@ func newFind(tx *engine.Tx, branch string, q aql.Find) (*find, error) {
 		}
 		q.GroupBy = slices.Clone(q.Fields)
 	}
-	f := &find{q: q, sc: sc, t: sc.sources[0].t, fields: q.Fields, names: names}
+	f := &find{q: q, sc: sc, t: sc.sources[0].t, fields: q.Fields, names: names, first: s.steps}
 	needed := q.Fields[:len(q.Fields):len(q.Fields)]
 	if grouped(q) {
 		if f.groups, err = newGroups(sc, q); err != nil {
@@ -86,6 +104,7 @@ func newFind(tx *engine.Tx, branch string, q aql.Find) (*find, error) {
 			return nil, err
 		}
 	}
+	needed = leaves(needed)
 	paths := make([]col, len(needed))
 	for i, x := range needed {
 		if paths[i], err = sc.col(x); err != nil {
@@ -112,6 +131,10 @@ type rest struct {
 func (f *find) value(c col, it *item) (aql.Value, error) {
 	if f.join != nil {
 		return c.of(it.rest.rs)
+	}
+	if c.calc != nil {
+		f.one[0] = it.r
+		return c.calc(f.one[:])
 	}
 	if c.next == nil {
 		return it.r[c.at], nil
@@ -241,11 +264,12 @@ func (f *find) run() ([][]any, error) {
 // each reads the fields needed of the records of one source.
 func (f *find) each(cols, by []col, add func(item) error) error {
 	want := make([]bool, len(f.t.Fields))
-	for _, c := range cols {
-		want[c.at] = true
-	}
-	for _, c := range by {
-		want[c.at] = true
+	for _, list := range [][]col{cols, by} {
+		for _, c := range list {
+			for _, l := range c.leaves() {
+				want[l.at] = true
+			}
+		}
 	}
 	width := len(f.t.Fields)
 	space := make(Row, max(1, len(f.plan.found))*width)
@@ -266,6 +290,14 @@ func (f *find) each(cols, by []col, add func(item) error) error {
 
 // Find returns the names of the results and the matching rows.
 func Find(tx *engine.Tx, branch string, q aql.Find) ([]string, [][]any, error) {
+	if q.Union != nil {
+		u, err := newUnion(tx, branch, q)
+		if err != nil {
+			return nil, nil, err
+		}
+		rows, err := u.run()
+		return u.names, rows, err
+	}
 	f, err := newFind(tx, branch, q)
 	if err != nil {
 		return nil, nil, err

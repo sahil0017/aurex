@@ -206,6 +206,11 @@ CREATE [UNIQUE] INDEX index ON name (field, ...)
 DROP INDEX index ON name
 ```
 
+A field can also be a calculation, such as `price * n` or `SUM(price * n) / COUNT(*)`, and a
+condition can compare with what a query finds: `customer IN (FIND id IN customers WHERE tier =
+1)`. `UNION [ALL]` joins the results of queries. [SQL](sql.md#arithmetic) has the details, which
+are the same here.
+
 Types are `TEXT`, `INT` (64-bit), `FLOAT`, `BOOL`, `TIMESTAMP` and `UUID`. Each
 collection has one primary key, of type `TEXT`, `INT`, `TIMESTAMP` or `UUID`.
 `DECIMAL(12, 2)` holds exact numbers, such as money, with up to 12 digits of which 2 come
@@ -437,7 +442,8 @@ nothing has the database open:
 aurex-cli -db DIR compact
 ```
 
-It writes a full copy beside the database and then swaps them in one step, so an interruption
+Collections made before 0.3.0 also get shorter keys then, unless an open branch has records
+of its own. It writes a full copy beside the database and then swaps them in one step, so an interruption
 leaves the database as it was. It needs that much free space meanwhile.
 
 ## Inspecting

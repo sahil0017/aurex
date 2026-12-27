@@ -11,6 +11,7 @@ import (
 	"github.com/sahil0017/aurex/core/engine"
 	"github.com/sahil0017/aurex/core/vfs"
 	"github.com/sahil0017/aurex/internal/kv"
+	"github.com/sahil0017/aurex/record"
 )
 
 // both runs a statement on two databases, which must answer the same.
@@ -228,6 +229,45 @@ func TestEarlierKeysAndEntries(t *testing.T) {
 				rng.Intn(9), num(), num(), num(), num(), num(), num(), num()))
 			do(t, a.s, "INSPECT DATABASE")
 			do(t, b.s, "INSPECT DATABASE")
+			if i != 150 {
+				continue
+			}
+			// From here on, the earlier collections have the keys of new ones. While a
+			// branch has records of its own, they are left alone.
+			left := func() (n int) {
+				if err := shorten(b.db.eng); err != nil {
+					t.Fatal(err)
+				}
+				_ = b.db.eng.View(func(tx *engine.Tx) error {
+					names, err := record.Earlier(tx)
+					n = len(names)
+					return err
+				})
+				return n
+			}
+			keys := func() (n int) {
+				_ = b.db.eng.View(func(tx *engine.Tx) error {
+					for _, name := range []string{"rec/p", "idx/p\x00pn", "idx/q\x00qn"} {
+						c, err := tx.Collection(name)
+						if err != nil {
+							t.Fatal(err)
+						}
+						_ = c.Scan(nil, nil, func(k, _ []byte) error { n += len(k); return nil })
+					}
+					return nil
+				})
+				return n
+			}
+			was := keys()
+			both(t, a, b, `BRANCH x; UPDATE p SET name = "here" WHERE id > 0; USE BRANCH main`)
+			if left(); keys() != was {
+				t.Fatal("keys changed under a branch")
+			}
+			both(t, a, b, `FIND RECORDS IN p; USE BRANCH x; FIND RECORDS IN p; USE BRANCH main; DISCARD BRANCH x`)
+			if n := left(); n != 0 || keys() >= was {
+				t.Fatalf("%d collections left, keys took %d bytes and now %d", n, was, keys())
+			}
+			both(t, a, b, `FIND RECORDS IN p; FIND RECORDS IN q`)
 		}
 	}
 }

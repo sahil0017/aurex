@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -57,7 +58,11 @@ func (s *Schema) field(name string) (*aql.Field, error) {
 			return &s.Fields[i], nil
 		}
 	}
-	return nil, fmt.Errorf("collection %s has no field %s", aql.Name(s.Name), aql.Name(name))
+	hint := ""
+	if i := strings.IndexByte(name, '-'); i > 0 && slices.ContainsFunc(s.Fields, func(f aql.Field) bool { return f.Name == name[:i] }) {
+		hint = "; to subtract, put spaces around the -"
+	}
+	return nil, fmt.Errorf("collection %s has no field %s%s", aql.Name(s.Name), aql.Name(name), hint)
 }
 
 // meta is a schema with what is worked out from it. It is shared, so it must never
@@ -193,6 +198,9 @@ func (t *table) follow(f *aql.Field) (*table, error) {
 
 // resolve finds the field at the end of a path such as customer.region.name.
 func (t *table) resolve(path string) (*aql.Field, error) {
+	if aql.IsCalc(path) {
+		return typed(path, t.resolve)
+	}
 	head, rest, more := strings.Cut(path, aql.PathSep)
 	f, err := t.field(head)
 	if err != nil || !more {
@@ -678,21 +686,10 @@ func prepare(e aql.Expr, resolve func(path string) (*aql.Field, error)) error {
 			}
 			return nil
 		}
-		if _, ok := c.Value.V.(float64); ok && f.Type == "INT" {
-			return nil // comparing an integer field with 1.5 is meaningful
+		if c.List != nil {
+			return suitList(f, c.List)
 		}
-		if f.Type == "DECIMAL" { // as is comparing with more places, or a larger number
-			d, err := aql.ToDecimal(c.Value)
-			if err != nil {
-				return fmt.Errorf("field %s is %s: %w", aql.Name(f.Name), f.TypeName(), err)
-			}
-			if same, ok := d.To(f.Places); ok {
-				d = same
-			}
-			c.Value = aql.Value{V: d}
-			return nil
-		}
-		c.Value, err = coerce(f, c.Value)
+		c.Value, err = suit(f, c.Value, c.Found)
 		return err
 	})
 }
@@ -823,7 +820,25 @@ func Update(tx *engine.Tx, branch string, q aql.Update) ([]aql.RecordRef, error)
 	if err != nil {
 		return nil, err
 	}
-	for name := range q.Set {
+	names := slices.Collect(maps.Keys(q.Set))
+	from := map[string]reader[Row]{}
+	look := newLookup(t)
+	for name, src := range q.From {
+		names = append(names, name)
+		if _, err := t.resolve(src); err != nil {
+			return nil, fmt.Errorf("%w; if it is text, put it in quotes", err)
+		}
+		if from[name], err = calculate(src, t.resolve, func(leaf string) (reader[Row], error) {
+			p, err := look.path(leaf)
+			if err != nil {
+				return nil, err
+			}
+			return p.get, nil
+		}); err != nil {
+			return nil, err
+		}
+	}
+	for _, name := range names {
 		f, err := t.field(name)
 		if err != nil {
 			return nil, err
@@ -832,7 +847,11 @@ func Update(tx *engine.Tx, branch string, q aql.Update) ([]aql.RecordRef, error)
 			return nil, fmt.Errorf("the primary key %s cannot be changed; insert a new record", aql.Name(name))
 		}
 	}
-	olds, err := t.matching(q.Where)
+	where, err := (&solver{tx: tx, branch: branch}).solve(q.Where)
+	if err != nil {
+		return nil, err
+	}
+	olds, err := t.matching(where)
 	if err != nil {
 		return nil, err
 	}
@@ -842,6 +861,16 @@ func Update(tx *engine.Tx, branch string, q aql.Update) ([]aql.RecordRef, error)
 		r := slices.Clone(old)
 		for name, v := range q.Set {
 			r[t.at[name]] = v
+		}
+		for name, read := range from { // all from what the record was
+			i := t.at[name]
+			v, err := read(old)
+			if err == nil {
+				r[i], err = fit(&t.Fields[i], v)
+			}
+			if err != nil {
+				return nil, err
+			}
 		}
 		if err := t.complete(r); err != nil {
 			return nil, err
@@ -901,7 +930,11 @@ func Remove(tx *engine.Tx, branch string, q aql.Remove) (*Removed, error) {
 	if err != nil {
 		return nil, err
 	}
-	rows, err := t.matching(q.Where)
+	where, err := (&solver{tx: tx, branch: branch}).solve(q.Where)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := t.matching(where)
 	if err != nil {
 		return nil, err
 	}

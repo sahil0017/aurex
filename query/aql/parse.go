@@ -383,9 +383,9 @@ func (p *parser) statement() Statement {
 			}
 		}
 	case p.word("FIND"):
-		return p.find()
+		return p.query(false)
 	case p.word("SELECT"):
-		return p.selectFrom()
+		return p.query(true)
 	case p.word("DELETE", "FROM"):
 		s := Remove{Collection: p.name("a table name")}
 		s.Where = p.whereOrAll()
@@ -613,7 +613,24 @@ func (p *parser) statement() Statement {
 		for {
 			f := p.name("a field")
 			p.needPunct("=")
-			p.set(s.Set, f)
+			if _, dup := s.From[f]; dup {
+				p.fail("field " + f + " is given twice")
+			}
+			if t := p.peek(); t.kind == str || t.kind == constant || t.kind == ident && isLiteral(t.text) {
+				p.set(s.Set, f)
+			} else if from := p.sum(p.plain); true {
+				if _, dup := s.Set[f]; dup {
+					p.fail("field " + f + " is given twice")
+				}
+				if op, _, _, v, _ := SplitCalc(from); op == '#' {
+					s.Set[f] = v
+				} else {
+					if s.From == nil {
+						s.From = map[string]string{}
+					}
+					s.From[f] = from
+				}
+			}
 			if !p.punct(",") {
 				break
 			}
@@ -857,7 +874,7 @@ func (p *parser) aggregate() (string, bool) {
 				p.i--
 			}
 		}
-		of = p.fieldPath("a field name")
+		of = p.valued(p.plain)
 	}
 	p.needPunct(")")
 	return Aggregate(fn, of), true
@@ -875,16 +892,19 @@ func (p *parser) result() string {
 	return f
 }
 
-func (p *parser) find() Statement {
+func (p *parser) find() Find {
 	var s Find
 	p.named = nil
 	if !p.word("RECORDS") {
 		names := make([]string, 0, 8)
 		for {
-			f, ok := p.aggregate()
-			if !ok {
-				f = p.fieldPath("RECORDS or a field name")
-			}
+			f := p.valued(func() string {
+				f, ok := p.aggregate()
+				if !ok {
+					f = p.fieldPath("RECORDS or a field name")
+				}
+				return f
+			})
 			as := ""
 			if p.word("AS") {
 				as = p.name("a name for the result")
@@ -941,7 +961,16 @@ func (p *parser) from(s *Find, sql bool) {
 	}
 	if p.word("GROUP", "BY") {
 		for {
-			s.GroupBy = append(s.GroupBy, p.fieldPath("a field name"))
+			at := p.i
+			f := p.sum(p.plain)
+			if op, _, _, _, _ := SplitCalc(f); op == '#' {
+				p.i = at
+				if f = p.position(s, sql); HasTotal(f) {
+					p.i--
+					p.fail("this is a total, so it cannot be grouped by")
+				}
+			}
+			s.GroupBy = append(s.GroupBy, f)
 			if !p.punct(",") {
 				break
 			}
@@ -951,24 +980,6 @@ func (p *parser) from(s *Find, sql bool) {
 		p.having = true
 		s.Having = p.expr()
 		p.having = false
-	}
-	if p.word("ORDER", "BY") {
-		for {
-			o := Order{By: p.sortedBy(s, sql)}
-			if o.Desc = p.word("DESC"); !o.Desc {
-				p.word("ASC")
-			}
-			s.Order = append(s.Order, o)
-			if !p.punct(",") {
-				break
-			}
-		}
-	}
-	if p.word("LIMIT") {
-		s.Limit = p.count()
-	}
-	if p.word("OFFSET") {
-		s.Offset = p.nonNegCount()
 	}
 }
 
@@ -1088,28 +1099,21 @@ func (p *parser) andExpr() Expr {
 }
 
 func (p *parser) unary() Expr {
-	if p.depth++; p.depth > maxDepth {
-		p.fail("condition is nested too deeply")
-	}
+	p.deeper()
 	defer func() { p.depth-- }()
 	if p.word("NOT") {
 		return Not{p.unary()}
 	}
-	if p.punct("(") {
+	if (p.claims || !p.calculates()) && p.punct("(") {
 		e := p.expr()
 		p.needPunct(")")
 		return e
 	}
 	c := &Comparison{}
-	if p.having {
-		c.Field = p.result()
+	if p.claims {
+		c.Field = p.plain()
 	} else {
-		at := p.i
-		if _, ok := p.aggregate(); ok {
-			p.i = at
-			p.fail("a condition on a total goes after GROUP BY, in HAVING")
-		}
-		c.Field = p.fieldPath("a field")
+		c.Field = p.valued(p.compared())
 	}
 	if p.word("IS") {
 		not := p.word("NOT")
@@ -1143,6 +1147,10 @@ func (p *parser) unary() Expr {
 		return c
 	}
 	if p.word("IN") {
+		if c.Sub = p.sub(); c.Sub != nil {
+			c.Op = "IN"
+			return negate(c)
+		}
 		p.needPunct("(")
 		var out Expr
 		for {
@@ -1165,46 +1173,20 @@ func (p *parser) unary() Expr {
 		return negate(out)
 	}
 	if p.word("BETWEEN") {
-		lo := p.literal()
-		if lo.V == nil {
-			p.i--
-			p.fail("BETWEEN bounds cannot be NULL")
-		}
+		lo := p.against(c.Field, ">=", "BETWEEN bounds cannot be NULL")
 		p.need("AND")
-		hi := p.literal()
-		if hi.V == nil {
-			p.i--
-			p.fail("BETWEEN bounds cannot be NULL")
-		}
-		return negate(And{
-			L: &Comparison{Field: c.Field, Op: ">=", Value: lo},
-			R: &Comparison{Field: c.Field, Op: "<=", Value: hi},
-		})
+		return negate(And{L: lo, R: p.against(c.Field, "<=", "BETWEEN bounds cannot be NULL")})
 	}
 	for _, op := range []string{"=", "!=", "<>", "<=", ">=", "<", ">"} {
 		if p.punct(op) {
 			if op == "<>" {
 				op = "!="
 			}
-			c.Op = op
-			if t := p.peek(); !p.claims && p.isName() && !isLiteral(t.text) {
-				if p.having {
-					c.Other = p.result()
-				} else {
-					at := p.i
-					if _, ok := p.aggregate(); ok {
-						p.i = at
-						p.fail("a condition on a total goes after GROUP BY, in HAVING")
-					}
-					c.Other = p.fieldPath("a field")
-				}
+			if c.Sub = p.sub(); c.Sub != nil {
+				c.Op = op
 				return c
 			}
-			if c.Value = p.literal(); c.Value.V == nil {
-				p.i--
-				p.fail("use IS NULL to test for a missing value")
-			}
-			return c
+			return p.against(c.Field, op, "use IS NULL to test for a missing value")
 		}
 	}
 	p.fail("expected a comparison")

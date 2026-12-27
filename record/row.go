@@ -312,6 +312,27 @@ func compile[T any](e aql.Expr, leaf func(*aql.Comparison) (func(T) (aql.Truth, 
 }
 
 func (l *lookup) compare(c *aql.Comparison) (test, error) {
+	if aql.IsCalc(c.Field) || aql.IsCalc(c.Other) {
+		a, err := l.reader(c.Field)
+		if err != nil {
+			return nil, err
+		}
+		if c.Other == "" {
+			return func(b []byte) (aql.Truth, error) {
+				v, err := a(b)
+				return c.Test(v), err
+			}, nil
+		}
+		o, err := l.reader(c.Other)
+		return func(b []byte) (aql.Truth, error) {
+			v, err := a(b)
+			if err != nil {
+				return aql.Unknown, err
+			}
+			w, err := o(b)
+			return c.TestBoth(v, w), err
+		}, err
+	}
 	p, err := l.path(c.Field)
 	if err != nil {
 		return nil, err
@@ -335,7 +356,7 @@ func (l *lookup) compare(c *aql.Comparison) (test, error) {
 			return c.TestBoth(v, w), err
 		}, err
 	}
-	if p.next == nil {
+	if p.next == nil && c.List == nil {
 		if n, ok := c.Value.V.(int64); ok && m.kinds[i] == kInt {
 			if t := m.testInt(i, c.Op, n); t != nil {
 				return t, nil
