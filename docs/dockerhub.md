@@ -376,7 +376,7 @@ Step by step, with everything you need to run them:
 | `chmod /data/aurex.sock.new: invalid argument` | Use a named volume (`-v mydb:/data`), not a folder on a Mac |
 | `rolled back after 30s without activity` | Keep transactions short: an idle one is undone, so that others can write. One started with `BEGIN CONCURRENT` may wait 10 minutes |
 | `others changed what this transaction depends on` | Nothing was saved. Run the whole transaction again |
-| `unsupported data format version 2` | Version 0.3.0 or later has opened this database, so use that |
+| `unsupported data format version 2`, or `3` | Version 0.3.0 or later has opened this database, or for `3`, 0.4.0 or later. Use that version |
 
 ## Benchmark
 
@@ -497,8 +497,8 @@ docker run --rm -v mydb:/data --entrypoint aurex-cli sahil0012/aurex -db /data c
 docker start mydb
 ```
 
-**Upgrading from 0.2.0 or earlier:** make a backup first. Once version 0.3.0 has opened a
-database, earlier ones refuse it.
+**Upgrading from 0.3.0 or earlier:** make a backup first. Once version 0.4.0 has opened a
+database, earlier ones refuse it. Run `compact` afterwards to make an older database smaller.
 
 ## Limits
 
@@ -511,7 +511,7 @@ database, earlier ones refuse it.
 
 ## Tags and links
 
-`latest`, and one tag for each version, such as `0.3.0`, for `amd64` and `arm64`. The same images
+`latest`, and one tag for each version, such as `0.4.0`, for `amd64` and `arm64`. The same images
 are at `ghcr.io/sahil0017/aurex`.
 
 [Source](https://github.com/sahil0017/aurex) ·

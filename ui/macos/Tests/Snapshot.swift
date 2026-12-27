@@ -4,6 +4,7 @@ import SwiftUI
 
 @MainActor enum Snapshot {
     static var awake: NSObjectProtocol?
+    static var guest: Any?
 
     static func start(_ store: Store) {
         let env = ProcessInfo.processInfo.environment
@@ -12,6 +13,13 @@ import SwiftUI
         if let id = Bundle.main.bundleIdentifier { UserDefaults.standard.removePersistentDomain(forName: id) }
         // In the background, macOS would stretch every pause.
         awake = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical], reason: "checks")
+        // The checks send their events to the window itself. Real ones, from whoever is using
+        // the Mac, would disturb them. Only ⌘Q gets through.
+        guest = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .leftMouseUp, .rightMouseDown, .leftMouseDragged, .scrollWheel]) { e in
+            if e.type == .keyDown, e.modifierFlags.contains(.command), e.charactersIgnoringModifiers == "q" { return e }
+            if e.type != .scrollWheel && e.type != .leftMouseDragged { print("ignored", e.type == .keyDown ? "a key" : "a click") }
+            return nil
+        }
         Task {
             do { try await run(store, URL(fileURLWithPath: db), URL(fileURLWithPath: out)) } catch { print("FAILED:", error.localizedDescription) }
             NSApp.terminate(nil)
@@ -94,7 +102,29 @@ import SwiftUI
         print("done")
     }
 
+    /// For what is true at once, must not happen, or changes something: looks only once.
     static func check(_ ok: Bool, _ what: String) { print(ok ? "ok    " : "FAILED", what) }
+
+    /// For what takes the app a moment: looks again until it is true, for ten seconds at most.
+    static func expect(_ ok: @autoclosure () async throws -> Bool, _ what: @autoclosure () -> String) async rethrows {
+        check(try await until(try await ok()), what())
+    }
+
+    @discardableResult
+    static func until(_ ok: @autoclosure () async throws -> Bool) async rethrows -> Bool {
+        let end = Date(timeIntervalSinceNow: 10)
+        while Date() < end { if try await ok() { return true }; await pause(50) }
+        return try await ok()
+    }
+
+    /// Whether typing goes into some text.
+    static func typing(_ window: NSWindow) -> Bool { window.firstResponder is NSTextView }
+
+    /// Presses a shortcut, once something is there to take it.
+    static func shortcut(_ window: NSWindow, _ s: String, _ code: UInt16, _ flags: NSEvent.ModifierFlags) async {
+        await until(window.performKeyEquivalent(with: NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: window.windowNumber,
+                                                                       context: nil, characters: s, charactersIgnoringModifiers: s, isARepeat: false, keyCode: code)!))
+    }
 
     /// Types into the app as a person would.
     static func interface(_ store: Store, _ sales: QueryTab, _ window: NSWindow, _ shoot: (String, NSWindow) throws -> Void) async throws {
@@ -108,12 +138,13 @@ import SwiftUI
         store.page = .overview
         store.searching = true
         await pause()
+        await until(typing(window))
         for c in "churn" { key(String(c)) }
-        await pause()
+        await pause(1000)
         try shoot("35-palette", window)
         key("\r", 36)
         await pause()
-        check(!store.searching && store.page == .claims && store.claim == "k2", "the palette finds a claim and opens it (\(store.claim ?? "none"))")
+        await expect(!store.searching && store.page == .claims && store.claim == "k2", "the palette finds a claim and opens it (\(store.claim ?? "none"))")
         try shoot("36-found", window)
         store.show(claim: try await store.read("RECALL * WHERE id = \"k1\"").records.map(Claim.init)[0])
         check(store.claim == "k1" && store.trail == ["k2"], "a claim opened from another remembers the way back")
@@ -121,14 +152,16 @@ import SwiftUI
         check(store.claim == "k2" && store.trail.isEmpty, "and goes back")
         store.searching = true
         await pause()
+        await until(typing(window))
         key("\u{F701}", 125); key("\r", 36)
         await pause()
-        check(store.page == .review, "the arrow keys choose")
+        await expect(store.page == .review, "the arrow keys choose")
         store.searching = true
         await pause()
+        await until(typing(window))
         key("\u{1B}", 53)
         await pause(300)
-        check(!store.searching, "Escape closes the palette")
+        await expect(!store.searching, "Escape closes the palette")
 
         store.asOf = Date(timeIntervalSinceNow: -86400 * 365)
         store.page = .claims
@@ -145,6 +178,7 @@ import SwiftUI
         store.page = .overview
         await pause(300)
         let tree = find(NSOutlineView.self, in: window.contentView?.superview).first
+        await until((tree?.numberOfRows ?? 0) > 8)
         var reached = Set<Page>()
         for i in 0..<(tree?.numberOfRows ?? 0) {
             tree?.selectRowIndexes([i], byExtendingSelection: false)
@@ -159,7 +193,11 @@ import SwiftUI
         store.page = .collection("customers")
         check(store.tabs.contains(.collection("orders")), "a kept tab stays")
         await pause()
-        let grid = find(CopyingTable.self, in: window.contentView).first { ($0.delegate as? Grid.Coordinator)?.grid?.columns.contains("tier") == true }
+        func customers() -> CopyingTable? {
+            find(CopyingTable.self, in: window.contentView).first { ($0.delegate as? Grid.Coordinator)?.grid?.columns.contains("tier") == true }
+        }
+        await until((customers()?.delegate as? Grid.Coordinator)?.grid?.rows.count == 5)
+        let grid = customers()
         let editor = grid?.delegate as? Grid.Coordinator
         check(editor?.edit(1, 1) == true && editor?.edit(1, 0) == false, "a cell can be edited, but not a primary key")
         editor?.edit(1, 1)
@@ -173,19 +211,20 @@ import SwiftUI
         // Another program adds a record above the one being edited.
         _ = try await store.read("INSERT INTO customers { id: 0, name: \"Zeroth\" }")
         await store.refresh()
+        await until(editor?.grid?.rows.count == 6)
         await pause(300)
         key("\r", 36)
-        await pause(300)
-        let drafted = editor?.grid.map { g in g.rows.map { "\($0[0].display) \($0[1].display) \($0[2].display)" } } ?? []
-        check(drafted.contains("2 Globex Ltd 2") && drafted.contains("4 U 7") && drafted.contains("3 Initech 3"), "each edit stays with its record: \(drafted)")
+        func drafted() -> [String] { editor?.grid.map { g in g.rows.map { "\($0[0].display) \($0[1].display) \($0[2].display)" } } ?? [] }
+        await expect(drafted().contains("2 Globex Ltd 2") && drafted().contains("4 U 7") && drafted().contains("3 Initech 3"), "each edit stays with its record: \(drafted())")
         _ = try await store.read("REMOVE FROM customers WHERE id = 0")
         await store.refresh()
+        await until(editor?.grid?.rows.count == 5)
         await pause(300)
         editor?.edit(2, 2)
         for c in "abc" { key(String(c)) }
         key("\r", 36)
         await pause(300)
-        check(store.problem?.contains("whole number") == true, "a value of the wrong type is refused: \(store.problem ?? "nothing")")
+        await expect(store.problem?.contains("whole number") == true, "a value of the wrong type is refused: \(store.problem ?? "nothing")")
         store.problem = nil
         await pause(300)
         editor?.grid?.onEdit?(4, 5, nil)
@@ -198,30 +237,28 @@ import SwiftUI
         store.page = .collection("customers")
         await pause(200)
         check(store.drafts == [.collection("customers")], "edits survive a change of tab")
-        let save = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: window.windowNumber, context: nil,
-                                    characters: "s", charactersIgnoringModifiers: "s", isARepeat: false, keyCode: 1)!
-        _ = window.performKeyEquivalent(with: save)
-        await pause()
+        await until((customers()?.delegate as? Grid.Coordinator)?.grid?.rows.count == 5)
+        await shortcut(window, "s", 1, .command)
+        await until(store.drafts.isEmpty)
         let saved = try await name(), tier = try await store.read("FIND tier IN customers WHERE id = 4").rows[0][0]
         check(saved[0][0] == .text("Globex Ltd") && saved[1][1] == .null && tier == .int(7) && store.drafts.isEmpty, "⌘S saves every edit: \(saved)")
 
         let q = store.newQuery()
         await pause()
+        await until(typing(window))
         for c in "FIND RECORDS IN cust" { key(String(c)) }
         await pause(300)
         try shoot("38-suggest", window)
         key("\t", 48)
         await pause(300)
-        check(q.text == "FIND RECORDS IN customers ", "Tab completes a name: \(q.text)")
-        let f5 = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .function, timestamp: 0, windowNumber: window.windowNumber, context: nil,
-                                  characters: "\u{F708}", charactersIgnoringModifiers: "\u{F708}", isARepeat: false, keyCode: 96)!
-        _ = window.performKeyEquivalent(with: f5)
+        await expect(q.text == "FIND RECORDS IN customers ", "Tab completes a name: \(q.text)")
+        await shortcut(window, "\u{F708}", 96, .function)
         await pause()
-        check(q.tables.first?.rows.count == 5 && sales.tables.count == 2, "F5 runs the editor in view only")
+        await expect(q.tables.first?.rows.count == 5 && sales.tables.count == 2, "F5 runs the editor in view only")
         q.text = "\n RECALL *;\nFIND id IN orders WHERE ~ 1"
         await q.run(q.text)
         await pause()
-        check(q.mark.map { (q.text as NSString).substring(from: $0) } == "~ 1", "the error is marked where it is")
+        await expect(q.mark.map { (q.text as NSString).substring(from: $0) } == "~ 1", "the error is marked where it is")
         try shoot("39-error", window)
         await q.run("BEGIN; INSERT INTO regions {id: 9, name: \"New\"}")
         await sales.run("FIND id IN regions")
@@ -240,7 +277,7 @@ import SwiftUI
         p.standardOutput = FileHandle.nullDevice
         try p.run()
         await pause(2500)
-        check(store.stale.count == was + 1, "a change by another program appears by itself (\(was) then \(store.stale.count))")
+        await expect(store.stale.count == was + 1, "a change by another program appears by itself (\(was) then \(store.stale.count))")
         let quiet = store.revision
         await pause(2500)
         check(store.revision == quiet, "nothing reloads while nothing changes")
@@ -263,40 +300,39 @@ import SwiftUI
 
         store.page = .collection("orders")
         await pause()
-        let arrows = find(NSButton.self, in: table("total")).filter { $0.superview is GridCell }
-        check(arrows.count == grid("total")?.grid?.rows.count, "every reference has an arrow (\(arrows.count))")
+        func arrows() -> [NSButton] { find(NSButton.self, in: table("total")).filter { $0.superview is GridCell } }
+        await expect(arrows().count == 6 && grid("total")?.grid?.rows.count == 6, "every reference has an arrow (\(arrows().count))")
         try shoot("15-references", window)
-        if arrows.count > 2 { arrows[2].performClick(nil) }
+        if arrows().count > 2 { arrows()[2].performClick(nil) }
         await pause()
-        check(store.page == .collection("customers") && grid("tier")?.grid?.rows.map { $0[0] } == [.int(2)], "an arrow opens the record it refers to: \(store.looks["customers"]?.clause ?? "")")
+        await expect(store.page == .collection("customers") && grid("tier")?.grid?.rows.map { $0[0] } == [.int(2)], "an arrow opens the record it refers to: \(store.looks["customers"]?.clause ?? "")")
         let back = grid("tier")?.grid?.actions?(0, 0).first { $0.title.hasPrefix("Records That Refer") }?.children
         check(back?.map(\.title) == ["orders by customer"], "a record offers what refers to it: \(back?.map(\.title) ?? [])")
         back?.first?.run()
         await pause()
-        check(store.page == .collection("orders") && grid("total")?.grid?.rows.map { $0[0] } == [.int(3), .int(6)], "and shows it")
+        await expect(store.page == .collection("orders") && grid("total")?.grid?.rows.map { $0[0] } == [.int(3), .int(6)], "and shows it")
         store.followBack(); store.followBack()
         await pause()
-        check(store.page == .collection("orders") && grid("total")?.grid?.rows.count == 6 && store.cameFrom.isEmpty, "going back undoes both steps")
+        await expect(store.page == .collection("orders") && grid("total")?.grid?.rows.count == 6 && store.cameFrom.isEmpty, "going back undoes both steps")
 
         store.page = .collection("customers")
         store.looks["customers"] = nil
-        await pause()
+        func names() -> [String] { grid("tier")?.grid?.rows.map { $0[1].display } ?? [] }
+        await until(names().count == 5)
         func filter(_ row: Int, _ column: Int, _ title: String) { grid("tier")?.grid?.actions?(row, column).first?.children.first { $0.title == title }?.run() }
         filter(1, 4, "Is true")
-        await pause(300)
+        await until(names().count < 5 && names().first == "Globex Ltd")
         filter(0, 1, "Is Not Globex Ltd")
-        await pause()
-        let left = grid("tier")?.grid?.rows.map { $0[1].display } ?? []
-        check(left == ["U", "Hooli"] && store.looks["customers"]?.filters.count == 2, "filters add up: \(left)")
+        await expect(names() == ["U", "Hooli"] && store.looks["customers"]?.filters.count == 2, "filters add up: \(names())")
         store.viewingValue = false
         window.makeFirstResponder(table("tier"))
         table("tier")?.selectRowIndexes([0], byExtendingSelection: false)
         press(124, "\u{F703}"); press(49, " ")
         await pause()
-        check(store.viewingValue && grid("tier")?.grid?.focus?.wrappedValue == Cell(row: 0, column: 1), "the arrow keys choose a cell, and Space shows its value")
+        await expect(store.viewingValue && grid("tier")?.grid?.focus?.wrappedValue == Cell(row: 0, column: 1), "the arrow keys choose a cell, and Space shows its value")
         press(125, "\u{F701}")
         await pause(300)
-        check(grid("tier")?.grid?.focus?.wrappedValue == Cell(row: 1, column: 1), "the choice moves down with the row")
+        await expect(grid("tier")?.grid?.focus?.wrappedValue == Cell(row: 1, column: 1), "the choice moves down with the row")
         try shoot("16-filters-value", window)
         store.viewingValue = false
         if let x = table("tier")?.tableColumns.last { x.width = 213 }
@@ -309,7 +345,7 @@ import SwiftUI
         _ = await store.add((0..<20_000).map { [.int($0), .text("Name \($0)")] }, to: "big", fields: big.fields) { _ in true }
         let long = Task { await q.run(String(repeating: "FIND COUNT(*) IN big WHERE name CONTAINS \"zz\";", count: 5000)) }
         await pause(700)
-        check(q.running, "a long query is running")
+        await expect(q.running, "a long query is running")
         try shoot("17-running", window)
         let asked = Date()
         q.stop()
@@ -318,7 +354,7 @@ import SwiftUI
         check(q.error?.contains("stopped") == true && took < 2 && store.phase == .open, "Stop stops it in \(String(format: "%.1f", took)) s: \(q.error ?? "it finished")")
         let wait = Task { try await store.read(String(repeating: "FIND COUNT(*) IN big WHERE name CONTAINS \"zz\";", count: 5000)) }
         await pause(1500)
-        check(store.slow, "a page that waits long says so")
+        await expect(store.slow, "a page that waits long says so")
         store.stop()
         let ended = await wait.result
         if case .failure(let e) = ended { check(e.localizedDescription.contains("stopped") && !store.slow, "and can be stopped: \(e.localizedDescription), slow \(store.slow)") } else { check(false, "it finished before it was stopped") }
@@ -366,25 +402,24 @@ import SwiftUI
             window.sendEvent(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
                                               characters: s, charactersIgnoringModifiers: s, isARepeat: false, keyCode: code)!)
         }
-        func save() {
+        func press() {
             _ = window.performKeyEquivalent(with: NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: window.windowNumber,
                                                                    context: nil, characters: "s", charactersIgnoringModifiers: "s", isARepeat: false, keyCode: 1)!)
         }
+        func save() async { await shortcut(window, "s", 1, .command) }
         func type(_ row: Int, _ text: String) async {
-            _ = grid()?.edit(row, 1)
+            await until(grid()?.edit(row, 1) == true)
             await pause(200)
+            await until(typing(window))
             for c in text { key(String(c)) }
             key("\r", 36)
-            await pause(300)
+            await until(shown(row) == text)
         }
-        func shown(_ row: Int) -> String { grid()?.grid?.rows[row][1].display ?? "nothing" }
+        func shown(_ row: Int) -> String {
+            guard let rows = grid()?.grid?.rows, row < rows.count else { return "nothing" }
+            return rows[row][1].display
+        }
         func stored(_ row: Int) async throws -> String { try await store.read("FIND name IN customers ORDER BY id").rows[row][0].display }
-
-        /// Waits for something that takes a moment, for at most five seconds.
-        func soon(_ ok: () async throws -> Bool) async rethrows -> Bool {
-            for _ in 0..<50 { if try await ok() { return true }; await pause(100) }
-            return false
-        }
 
         store.page = .collection("customers")
         await pause()
@@ -392,38 +427,39 @@ import SwiftUI
         check(await store.change("BRANCH trial"), "a branch is made")
         await store.followPages()
         await pause()
-        check(store.branch == "trial" && shown(0) == before, "it starts with the same records: \(shown(0))")
+        await expect(store.branch == "trial" && shown(0) == before, "it starts with the same records: \(shown(0))")
         await type(0, "Only Here")
-        save()
+        await save()
         await pause()
-        check(try await soon { try await stored(0) == "Only Here" && store.drafts.isEmpty }, "a cell typed on a branch is saved: \(shown(0))")
+        try await expect(try await stored(0) == "Only Here" && store.drafts.isEmpty, "a cell typed on a branch is saved: \(shown(0))")
         try shoot("43-branch-editing", window)
         await type(1, "Not Yet")
-        check(shown(1) == "Not Yet" && !store.drafts.isEmpty, "another is typed, and not saved")
+        await expect(shown(1) == "Not Yet" && !store.drafts.isEmpty, "another is typed, and not saved")
         await store.use(branch: "main")
         await pause()
         let second = try await stored(1)
+        await until(shown(0) == before && shown(1) == second)
         check(shown(0) == before && shown(1) == second && second != "Not Yet", "main shows neither: \(shown(0)), \(shown(1))")
         try shoot("44-branch-elsewhere", window)
-        save()
-        await pause()
+        press()
+        await pause(1000)
         check(try await stored(1) == second, "saving on main does not save what was typed on the branch")
         await type(2, "Mainly")
-        save()
+        await save()
         await pause()
-        check(try await soon { try await stored(2) == "Mainly" } && !store.drafts.isEmpty, "main saves its own edit, and the branch keeps its own")
+        try await expect(try await stored(2) == "Mainly" && !store.drafts.isEmpty, "main saves its own edit, and the branch keeps its own")
         await store.use(branch: "trial")
         await pause()
-        check(shown(1) == "Not Yet" && shown(2) != "Mainly", "back on the branch, what was typed is still there: \(shown(1)), \(shown(2))")
-        save()
+        await expect(shown(1) == "Not Yet" && shown(2) != "Mainly", "back on the branch, what was typed is still there: \(shown(1)), \(shown(2))")
+        await save()
         await pause()
-        check(try await soon { try await stored(1) == "Not Yet" && store.drafts.isEmpty }, "and can be saved there")
+        try await expect(try await stored(1) == "Not Yet" && store.drafts.isEmpty, "and can be saved there")
         check(await store.change("INSERT INTO customers { id: 77, name: \"Branched\", tier: 1 }; REMOVE FROM customers WHERE id = 77"), "rows are added and deleted on it")
         await store.use(branch: "main")
         check(await store.change("MERGE trial"), "it is merged: \(store.problem ?? "no conflict")")
         await store.followPages()
         await pause()
-        check(await soon { shown(0) == "Only Here" && shown(1) == "Not Yet" && shown(2) == "Mainly" }, "main has the edits of both: \(shown(0)), \(shown(1)), \(shown(2))")
+        await expect(shown(0) == "Only Here" && shown(1) == "Not Yet" && shown(2) == "Mainly", "main has the edits of both: \(shown(0)), \(shown(1)), \(shown(2))")
     }
 
     /// Closing the database and opening it again.

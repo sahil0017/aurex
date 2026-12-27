@@ -1,4 +1,4 @@
-# Storage format, version 2
+# Storage format, version 3
 
 Integers are little-endian. Checksums are CRC-32C. The format may change without a
 migration path until a first release.

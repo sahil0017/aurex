@@ -356,7 +356,25 @@ with one writer, whose crash safety is well tested.
 have been the same. A total over a busy collection conflicts with every change to it. `BEGIN`
 still makes others wait, as before, and never has to be repeated.
 
-## 34. Repository layout
+## 34. Relations are stored in binary, and origins are derived
+
+A relation's ends and name are its key, so its value no longer repeats them, and holds nothing
+when the weight is 1 and there are no properties. The list of where each claim was first made
+is gone, as the claim's first version shows it. `compact` rewrites relations from earlier
+versions, and shortens the keys of collections made before 0.3.0.
+
+**Cost:** the data format is now version 3. A database opened by this version cannot be opened
+by an earlier one.
+
+## 35. A query within a query runs once, first
+
+A subquery cannot depend on the query around it, so it is answered before the outer one and
+replaced by its values, which can then use an index as any constant does.
+
+**Cost:** there is no `EXISTS`, and no subquery that refers to the outer row. Most of those can
+be written as a join.
+
+## 36. Repository layout
 
 This follows the PRD, with these differences: transactions and recovery are part of
 `core/engine`, as they share its private state; `core/vfs` is added for crash
