@@ -1,0 +1,15 @@
+# Only the Go source is needed to build the server.
+*
+!go.mod
+!LICENSE
+!*.go
+!agent
+!cmd
+!cognitive
+!core
+!internal
+!query
+!record
+!server
+**/.DS_Store
+**/*_test.go

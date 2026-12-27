@@ -1,0 +1,224 @@
+// Package aql parses AQL, the Autonomous Query Language. See docs/aql.md.
+package aql
+
+import (
+	"strings"
+	"time"
+)
+
+type Statement interface{}
+
+// Details are the optional clauses shared by REMEMBER and REVISE. Nil fields
+// were not given.
+type Details struct {
+	Kind        string
+	Confidence  *float64
+	Source      *string
+	Evidence    []string
+	From, Until *time.Time
+	Premises    []string    // not nil if DERIVED FROM was given
+	Records     []RecordRef // also from DERIVED FROM
+	Note        *string
+	Embedding   []float32
+}
+
+// RecordRef names a record by its primary key, as in customers(42).
+type RecordRef struct {
+	Collection string
+	Key        Value
+}
+
+func (r RecordRef) String() string { return Name(r.Collection) + "(" + r.Key.String() + ")" }
+
+// PathSep joins the parts of a field reached through references.
+const PathSep = "\x00"
+
+// PathName renders a field path, as in customer.name.
+func PathName(path string) string {
+	if fn, of, ok := SplitAggregate(path); ok {
+		switch {
+		case of == "":
+			return fn + "(*)"
+		case fn == CountDistinct:
+			return "COUNT(DISTINCT " + PathName(of) + ")"
+		}
+		return fn + "(" + PathName(of) + ")"
+	}
+	parts := strings.Split(path, PathSep)
+	for i, p := range parts {
+		parts[i] = Name(p)
+	}
+	return strings.Join(parts, ".")
+}
+
+// Aggregate names a total over a group of records, such as SUM(customer.tier), so that
+// it can stand where a field can. No field path starts with PathSep. The path is empty
+// for COUNT(*).
+func Aggregate(fn, path string) string { return PathSep + fn + PathSep + path }
+
+// SplitAggregate undoes Aggregate. ok is false for a field.
+func SplitAggregate(field string) (fn, path string, ok bool) {
+	if !strings.HasPrefix(field, PathSep) {
+		return "", field, false
+	}
+	fn, path, _ = strings.Cut(field[1:], PathSep)
+	return fn, path, true
+}
+
+// CountDistinct is the function of COUNT(DISTINCT field).
+const CountDistinct = "COUNT DISTINCT"
+
+type (
+	Remember struct {
+		Subject, Attribute string
+		Many               bool // HAS rather than =
+		Value              Value
+		Details
+	}
+	Decide struct {
+		Title    string
+		Premises []string
+		Records  []RecordRef
+		Note     *string
+	}
+	Revise struct {
+		ID    string
+		Value *Value
+		Details
+		Reason string
+	}
+	// Embed gives a claim's present text an embedding.
+	Embed struct {
+		ID        string
+		Embedding []float32
+	}
+	Confirm    struct{ ID, Reason string }
+	Validate   struct{ ID string }
+	Invalidate struct {
+		ID, Reason string
+		Wrong      bool
+	}
+	Recall struct {
+		Subject, Attribute string // empty for any
+		Matching           string
+		Near               []float32 // rank by likeness to this embedding
+		NearClaim          string    // or to that of this claim
+		Where              Expr
+		ValidAt            *time.Time
+		AsOf               *AsOf
+		RequireEvidence    bool
+		Stale, All         bool
+		Budget, Limit      int // 0 for none
+	}
+	// AsOf is a time or the moment a claim was made.
+	AsOf struct {
+		Time  *time.Time
+		Claim string
+	}
+	Why struct {
+		ID   string
+		AsOf *AsOf
+	}
+	Impact struct {
+		ID     string
+		Record *RecordRef // instead of ID
+	}
+	History   struct{ ID string }
+	Reconcile struct{ Subject, Attribute, Prefer, Reason string }
+
+	Branch  struct{ Name, From string }
+	Merge   struct{ Name, Prefer string } // Prefer is "", "BRANCH" or "TARGET"
+	Discard struct{ Name string }
+	Use     struct{ What, Name string } // What is BRANCH or AGENT
+
+	Register struct {
+		Name      string
+		Sandboxed bool
+	}
+	Assign     struct{ Title, Agent string }
+	Resume     struct{ Task string }
+	Checkpoint struct{ Task, State string }
+	Complete   struct{ Task, Result string }
+
+	// Inspect names what to show; Name is used only by INSPECT MERGE.
+	Inspect struct{ What, Name string }
+
+	Field struct {
+		Name, Type          string
+		PrimaryKey, NotNull bool
+		References          string // a collection, or empty
+		OnRemove            string // "" to refuse, "CASCADE" or "SET NULL"
+	}
+	CreateCollection struct {
+		Name   string
+		Fields []Field
+	}
+	DropCollection struct{ Name string }
+	CreateIndex    struct {
+		Name, Collection string
+		Fields           []string
+		Unique           bool
+	}
+	DropIndex struct{ Name, Collection string }
+	// Explain shows how a statement would run. Analyze also runs it.
+	Explain struct {
+		Statement Statement
+		Analyze   bool
+	}
+	Insert struct {
+		Collection string
+		Rows       [][]Named
+	}
+	// Named is a field given a value.
+	Named struct {
+		Name  string
+		Value Value
+	}
+	Find struct {
+		Collection string
+		Fields     []string // empty for all; may be aggregates
+		As         []string // names for the results, or empty; as long as Fields
+		Where      Expr
+		GroupBy    []string
+		Having     Expr
+		OrderBy    string
+		Desc       bool
+		Limit      int
+		Offset     int
+	}
+	Update struct {
+		Collection string
+		Set        map[string]Value
+		Where      Expr // nil for ALL
+	}
+	Remove struct {
+		Collection string
+		Where      Expr // nil for ALL
+	}
+
+	Connect struct {
+		Src, Dst, Relation string
+		Weight             float64 // 0 means default 1.0
+		Props              map[string]string
+	}
+	Disconnect struct {
+		Src, Dst, Relation string
+	}
+	Trace struct {
+		From      string
+		Relations []string
+		Direction string // "", "OUTGOING", "INCOMING", "BOTH"
+		Depth     int
+		MinWeight float64
+		Limit     int
+	}
+	Path struct {
+		From, To  string
+		Relations []string
+	}
+
+	Begin    struct{}
+	Commit   struct{}
+	Rollback struct{}
+	Help     struct{}
+)

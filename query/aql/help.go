@@ -1,0 +1,72 @@
+package aql
+
+// Summary is the short reference shown by HELP and given to agents over MCP.
+const Summary = `AQL statements end with ; and keywords are case-insensitive. Text goes in quotes.
+Names with spaces or symbols also need quotes: "Acme Corp".revenue
+
+KNOWLEDGE (claims have ids such as k12)
+  REMEMBER subject.attribute = value [clauses]     one value; differing claims conflict
+  REMEMBER subject.attribute HAS value [clauses]   one of many values; never conflicts
+    clauses: AS FACT|OBSERVATION|HYPOTHESIS|INFERENCE   CONFIDENCE 0..1   SOURCE "s"
+             EVIDENCE "e", ...   DERIVED FROM k1, customers(42), ...   NOTE "n"
+             VALID FROM "2026-01-01"   VALID UNTIL "2027-01-01"   EMBEDDING [0.1, -0.2, ...]
+    a FACT needs EVIDENCE; an INFERENCE needs DERIVED FROM
+    customers(42) is a record by primary key; the claim becomes stale if it changes
+  RECALL subject | subject.attribute | *  [MATCHING "words"] [NEAR [0.1, -0.2, ...] | NEAR k12]
+    [WHERE condition] [REQUIRE EVIDENCE] [INCLUDE STALE | INCLUDE ALL] [VALID AT "time"]
+    [AS OF "time" | AS OF k12] [BUDGET n TOKENS] [LIMIT n]
+    NEAR ranks by likeness of embeddings, best 10 unless LIMIT or BUDGET is given
+    condition fields: id subject attribute value kind confidence source agent state note
+  REVISE k1 [TO value] [clauses] [BECAUSE "why"]   claims resting on k1 become stale
+  VALIDATE k3                                      k3 still follows from its premises as they are now
+  EMBED k1 AS [0.1, ...]                           give a claim an embedding, from your own model
+  CONFIRM k1 [BECAUSE "why"]                       it proved right; raises trust in its source
+  INVALIDATE k1 [AS WRONG] [BECAUSE "why"]         withdraw; AS WRONG lowers trust in its source
+  DECIDE "what" BECAUSE k1, k2 [NOTE "n"]          record a decision and its basis
+  WHY k3 [AS OF ...]     what it rests on          IMPACT k1 | customers(42)   what rests on it
+  HISTORY k1             every version             RECONCILE subject.attribute [PREFER k2 [BECAUSE "why"]]
+
+BRANCHES
+  BRANCH name [FROM parent]     create and switch  USE BRANCH name
+  INSPECT MERGE name            preview            MERGE name [PREFER BRANCH | PREFER TARGET]
+  DISCARD BRANCH name
+
+AGENTS AND TASKS (tasks have ids such as t7)
+  REGISTER AGENT name [SANDBOXED]                  USE AGENT name
+  ASSIGN TASK "title" TO agent                     RESUME t7
+  CHECKPOINT t7 STATE "any text"                   COMPLETE t7 [RESULT "text"]
+
+RECORDS
+  CREATE COLLECTION c WITH SCHEMA { id: INT PRIMARY KEY, name: TEXT NOT NULL, ... }
+    types: TEXT INT FLOAT BOOL TIMESTAMP UUID      DROP COLLECTION c
+    refer to another collection's primary key with
+      customer: INT REFERENCES customers [ON REMOVE REFUSE | CASCADE | SET NULL]
+    and reach its fields in FIND, WHERE and ORDER BY as customer.name
+  CREATE [UNIQUE] INDEX i ON c (field, ...)        DROP INDEX i ON c
+  INSERT INTO c { id: 1, name: "x" }, { ... }
+  FIND RECORDS | field [AS name], ... IN c [WHERE condition] [ORDER BY field [DESC]] [LIMIT n] [OFFSET m]
+  FIND customer.name, COUNT(*), SUM(total) AS sales IN orders [WHERE condition]
+    [GROUP BY customer.name, ...] [HAVING sales > 100] [ORDER BY sales DESC] ...
+    totals: COUNT(*) COUNT(field) COUNT(DISTINCT field) SUM AVG MIN MAX; they ignore missing values
+  UPDATE c SET field = value, ... WHERE condition | ALL
+  REMOVE FROM c WHERE condition | ALL
+  EXPLAIN FIND | RECALL | TRACE | PATH | UPDATE | REMOVE ...   how it would run, and useful indexes
+  EXPLAIN ANALYZE FIND | RECALL | TRACE | PATH ... run it and show counts and times
+
+GRAPH
+  CONNECT src TO dst AS relation [WEIGHT w] [WITH { k: "v", ... }]
+  DISCONNECT src FROM dst AS relation
+  TRACE FROM entity [VIA rel, ...] [OUTGOING | INCOMING | BOTH] [DEPTH n] [MIN WEIGHT w] [LIMIT n]
+  PATH FROM src TO dst [VIA rel, ...]              shortest path (bidirectional BFS)
+
+CONDITIONS   = != < <= > >=   CONTAINS | STARTS WITH | ENDS WITH "text"
+             IN (v1, v2)   NOT IN (v1, v2)   BETWEEN a AND b   IS [NOT] NULL   AND OR NOT ( )
+
+PARAMETERS
+  $1 or $name stands for quoted text, a number, TRUE, FALSE, NULL or an embedding, with its
+  value given beside the statement. The value is never read as AQL.
+
+OTHER
+  BEGIN; ... COMMIT; or ROLLBACK;                  all or nothing; any error rolls back
+  INSPECT AGENTS | BRANCHES | TASKS | CONFLICTS | DECISIONS | SOURCES | COLLECTIONS | GRAPH | ENTITIES | ROUTER | DATABASE
+  HELP`

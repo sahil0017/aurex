@@ -1,0 +1,275 @@
+# Design decisions
+
+Each entry gives the choice, the reason and the cost. Decisions marked *revisit*
+are expected to change in a later phase.
+
+## 1. Redo-only log; uncommitted pages stay in memory
+
+The alternative, ARIES-style undo and redo, allows transactions larger than memory
+and concurrent writers, but is much harder to get right. With redo only, rollback
+is free and recovery is one forward pass, small enough to test at every crash point.
+
+**Cost:** a transaction's changed pages must fit in memory.
+
+## 2. One writer at a time *(revisit in Phase 4)*
+
+This gives serializable isolation without lock management or deadlocks.
+
+**Cost:** writes do not scale across cores, and each commit pays for its own disk
+sync. The original product plan (the "PRD" on this page) requires MVCC with concurrent writers. That will add version
+information to records, and so change the record format.
+
+## 3. Cached pages are immutable
+
+A commit replaces pages instead of editing them, so readers need no latches or
+pins, and Go's garbage collector frees a page when its last reader finishes. It
+also prepares for snapshot reads that do not delay commits.
+
+**Cost:** each changed page is copied once per transaction, which creates garbage.
+
+## 4. Records live in the B+ tree
+
+There is no separate heap file. A lookup by key is one tree descent, and scans by
+key are sequential.
+
+**Cost:** secondary indexes will have to refer to records by key, adding a second
+descent.
+
+## 5. Full page image after each checkpoint
+
+This protects against torn pages without a double-write area, and makes replay
+independent of the data file.
+
+**Cost:** more log volume just after a checkpoint.
+
+## 6. Stop on I/O failure
+
+See "Guarantees" in [ARCHITECTURE.md](ARCHITECTURE.md). Availability is given up to
+avoid reporting a commit as durable when it may not be.
+
+## 7. Pure Go, no C yet
+
+The PRD allows C for selected low-level components. No measurement yet shows a need,
+and cgo would complicate builds, debugging and race detection.
+
+## 8. Agentic features before SQL
+
+The PRD builds a full query engine first. The agentic core was brought forward
+because it is what sets AUREX apart, and it needed only storage.
+
+**Cost:** existing SQL applications cannot use AUREX yet.
+
+## 9. Claims are structured, not free text
+
+A subject, attribute and value let the database find contradictions and changed
+premises by rule, with the same answer every time and no model involved.
+
+**Cost:** writers must choose consistent names, and `acme.ceo` will not match
+`acme.chief_executive`.
+
+## 10. Reliability is computed on reading
+
+Storing a "stale" flag would mean updating every dependent on each change, on
+every branch, and could go wrong. Computing it is always right, including in the
+past.
+
+**Cost:** reads follow the chain of premises.
+
+## 11. Merges stop by default
+
+Combining conflicting knowledge silently is worse than asking. The caller must
+choose a side.
+
+## 12. Tasks use epochs, not timed leases
+
+A lease has to guess how long to wait before declaring a worker dead. Here a new
+`RESUME` always wins at once, and the old worker's next write is refused.
+
+**Cost:** two live workers for the same agent can take a task from each other.
+
+## 13. Claims and records are stored in a compact binary form
+
+Both were JSON at first. Parsing it took half the time of a search, and most of what
+was parsed was then thrown away.
+
+- A **record** is a bit for each field, then the values in the order of the schema.
+  Conditions are tested on the stored bytes, in the page itself, so a search without
+  an index builds a row only for the records it returns.
+- A **claim version** is its fields in a fixed order, leaving out what is usual, such
+  as being on `main` or having the writing agent as its source.
+- Records and claims stored as JSON, or in an earlier binary form, are still read, and take the new form when next
+  written. So an old database opens as it is, and gets faster as it is used.
+- A claim remembers the content of a record by a hash of its JSON. That is still how
+  the hash is made. Otherwise every claim that rests on a record would have become
+  stale.
+
+Small things that are read once per task or agent, and schemas, are still JSON.
+
+**Cost:** stored values can no longer be read by eye, and an earlier version of AUREX
+cannot open a database that this one has written to.
+
+## 14. Concurrent statements share a commit
+
+Most of the cost of a write is the disk sync, so statements that arrive while one
+is running are committed together (`group.go`). None is acknowledged before it is
+durable, and one that fails is taken out and does not affect the others.
+
+`engine.DB.Batch` does something similar but is not used here: its leader keeps
+working until no calls are waiting, so under steady load it may not return. In a
+3-second test with 16 callers, one call took 2.3 seconds.
+
+**Cost:** a statement may run more than once before it is saved. Statements inside
+`BEGIN` are not grouped, because the session holds the writer until `COMMIT`.
+
+## 15. The word index covers all versions and branches
+
+It lists every claim that has ever contained a word, and readers then check the
+version they can see. One index therefore serves every branch and past time.
+Databases made before it existed are indexed when opened.
+
+**Cost:** every distinct word in a claim adds to the index, and nothing is ever
+removed from it. Section 23 explains how it is kept small.
+
+## 16. Processes share a database through a local socket
+
+A socket file is protected by file permissions, so sharing a database needs no
+passwords, certificates or open port. The process that serves is the only one that
+touches the data files, which keeps the storage engine simple.
+
+**Cost:** it works on one computer only. Access over a network needs authenticated
+agents and encryption first.
+
+## 17. Joins follow references
+
+`customer.name` says what is wanted without repeating how the collections relate,
+which is easier for people and language models to get right than join conditions.
+
+**Cost:** queries that need every customer, including those without orders, or that
+join on something other than a reference are not possible yet.
+
+## 18. Indexes cannot change results
+
+Records are always visited in primary key order, and conditions are always checked
+on the record itself. Tests compare databases with and without indexes.
+
+**Cost:** an index does not yet save sorting for `ORDER BY`.
+
+## 19. Claims pin the content of records
+
+A claim stores a digest of each record it rests on, so changing the record makes the
+claim stale without any trigger, and a change that is undone restores it.
+
+**Cost:** any change to the record counts, even to a field that did not matter.
+
+## 20. Claim headers instead of a column page format
+
+Each version of a claim has a binary header of about 50 bytes, stored apart from its
+text in `sys/headers`: validity, kind, source, confidence as given, whether it has
+evidence, and its size in tokens. `RECALL` rules claims out and ranks them by header,
+then reads the best first and stops once no unread claim could change the answer.
+
+This takes the useful idea of Epistemic PAX (`core/page/epax`, a separate experiment
+that nothing uses) without a new page type, so crash recovery, snapshots and branches
+work unchanged. Two things differ on purpose:
+
+- State and final confidence are not stored, as they depend on the time, the branch,
+  the premises and the source's record. The header gives an upper limit instead.
+- Headers are never changed in place. `CONFIRM` adds a version, which is what makes
+  `AS OF` and branches possible.
+
+Tests compare answers with reading every claim, on random branches and past times.
+
+**Cost:** one more small write per version. Every header is still checked when no
+subject or word narrows the search.
+
+## 21. One store, many routes
+
+An earlier router gave each engine its own copy of the data: small writes went to
+the B+ tree and large batches to an LSM tree, with embeddings, the graph and claim
+summaries in memory only. An update that went to the other engine was lost after a
+restart, and a scan mixed old and new values.
+
+Now all writes go to the transactional store, and the router only chooses how to
+read. What it holds in memory can be thrown away at any time.
+
+- **Traces** use the graph in memory if it is current. If not, an outgoing trace
+  follows stored relations, and loads the graph only after reading 1,000 of them.
+  That bounds the cost of a wrong choice without needing statistics.
+- **Embeddings** are compared one by one. For 20,000 clustered embeddings of 384
+  numbers that took 6 ms. An experimental HNSW index answered in 0.2 ms,
+  but took 25 s to build and found only 45% of the true ten nearest.
+- **LSM, hash and Epistemic PAX** are not used. Each would need a second home for the
+  data, and no measured query needs them.
+
+Tests compare every route with a plain read of the store: inside transactions, after
+rollbacks, from old snapshots and after restarts.
+
+**Cost:** any change to a relation makes the graph in memory out of date, so the next
+`PATH`, or incoming `TRACE`, reloads it. Embeddings take 4 bytes per number in
+memory, up to 256 MB; beyond that they are read from disk for each search.
+
+## 22. Index entries wait and are written in order
+
+A claim adds to about a dozen places in indexes, in no useful order. Finding the page for
+each one cost more than writing it. So index entries are collected in memory, and are
+sorted and written page by page when the transaction commits or first reads that
+index. This takes the useful part of an LSM tree, its write buffer, without its cost:
+there is still one place to read.
+
+Tests mix delayed writes with all others, and cut the power at every disk operation.
+
+**Cost:** memory for the entries, up to 65,536 of them for each index.
+
+## 23. Lists of claims are packed into blocks
+
+The word index had an entry for each word of each claim. In a test with 10,000 claims
+that was 80,000 of 130,000 entries, and 78% of the bytes in their keys repeated the
+key before. Now each word has a list of claim numbers, as text search engines do
+(`core/engine/numbers.go`). A list is stored in blocks of about 256 bytes, holding the
+distance from each number to the next, mostly one byte each. A transaction gathers what
+it adds and changes each list once: a word in 1,000 new claims costs a few writes, not
+1,000. The claims of each branch are listed in the same way.
+
+Blocks of a list never overlap, and every number belongs to exactly one, so adding a
+number twice changes nothing. Entries written singly by an earlier version stay where
+they are, and are read along with the blocks.
+
+Pages also fill better. Keys often arrive in order in the middle of a tree, such as
+claims k2000 to k2999, and splitting a page in half there left every page half empty.
+A page now remembers where the latest entry went, and splits next to it if entries
+are arriving in order.
+
+Together with shorter keys, this took 10,000 claims from 9.0 MB to 3.2 MB.
+
+**Cost:** adding one claim rewrites the last block of each of its words, up to about
+256 bytes, instead of adding an entry of about 20.
+
+## 24. The planner compares an index with reading everything
+
+Reaching a record through an index costs about five times as much as passing over it in
+a full read, so an index that leads to a fifth of a collection saves nothing. Up to 1,000
+entries are counted. After that, their number is estimated by reading the pages at both
+ends of the range and a few between, and taking the rest to be as full. This needs no
+stored statistics, and was within a quarter of the truth or better in tests.
+
+A `LIMIT` without `ORDER BY` counts in favour of a full read, which can stop early.
+
+**Cost:** the factor of five was measured with small records in memory. It will be wrong
+for large records, or a collection much larger than the cache. The `LIMIT` rule supposes
+that matching records are spread evenly.
+
+## 25. Parameters replace tokens, not text
+
+Values are put in after the statement is split into tokens, each as a single token that
+is not a keyword. There is therefore nothing to escape, and one rule covers every place
+where a literal is allowed.
+
+**Cost:** the statement is still parsed each time, since values are part of what is
+parsed. Parsing took 0.4 µs for a typical claim.
+
+## 26. Repository layout
+
+This follows the PRD, with these differences: transactions and recovery are part of
+`core/engine`, as they share its private state; `core/vfs` is added for crash
+testing; `cognitive` and `agent` are single packages; and directories are created
+only when they contain code.

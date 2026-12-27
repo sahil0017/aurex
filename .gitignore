@@ -1,0 +1,6 @@
+.DS_Store
+/aurex-cli
+/mydb/
+/ui/macos/build/
+__pycache__/
+node_modules/

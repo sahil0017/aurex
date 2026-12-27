@@ -1,0 +1,96 @@
+# Storage format, version 1
+
+Integers are little-endian. Checksums are CRC-32C. The format may change without a
+migration path until a first release.
+
+```
+mydb/
+  data.aurex                    pages, at offset page id × page size
+  wal/0000000000000001.wal      log segments, named by sequence number
+  LOCK                          held while the database is open
+```
+
+A `.tmp` file is a leftover from an interrupted creation and is ignored.
+
+## Page
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 4 | Checksum of the page from byte 4 |
+| 4 | 1 | Type |
+| 5 | 1 | Reserved |
+| 6 | 2 | Slot count |
+| 8 | 8 | Page id, which detects pages written to the wrong place |
+| 16 | 8 | LSN at which the transaction that last changed the page began |
+| 24 | 2 | Offset of the lowest cell |
+| 26 | 2 | Bytes lost to removed cells |
+| 28 | 4 | Slot of the latest insertion, plus one; a hint for splitting that may be out of date |
+| 32 | 8 | Link; meaning depends on type |
+| 40 | | Body |
+
+| Type | Name | Link | Body |
+|---|---|---|---|
+| 1 | Meta | | Database header (page 0 only) |
+| 2 | Leaf | Next leaf, or 0 | Slots and record cells |
+| 3 | Internal | Leftmost child | Slots and child cells |
+| 4 | Overflow | Next page, or 0 | Part of a large value |
+| 5 | Free | Next free page, or 0 | |
+
+Slots are `u16 offset, u16 length`, in key order from byte 40. Cells fill the page
+from the end.
+
+### Cells
+
+| Cell | Layout |
+|---|---|
+| Record | `u8 0, u16 key length, key, value` |
+| Record with a large value | `u8 1, u16 key length, key, u32 value length, u64 first overflow page` |
+| Child | `u64 child page, key`: the child holds keys ≥ this key |
+
+A value moves to overflow pages when its cell would exceed a quarter of the page
+body less one slot.
+
+### Meta page body
+
+| Offset in page | Size | Field |
+|---|---|---|
+| 40 | 8 | `AUREXDB\0` |
+| 48 | 4 | Format version |
+| 52 | 4 | Page size |
+| 56 | 8 | Pages allocated |
+| 64 | 8 | First free page, or 0 |
+| 72 | 8 | Root of the catalog |
+
+The catalog is a tree from collection name to `u8 1, u64 root page`. A tree's root
+page never changes.
+
+## Log segment
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 8 | `AUREXWAL` |
+| 8 | 4 | Version |
+| 12 | 4 | Page size |
+| 16 | 8 | LSN of the first record |
+| 24 | 8 | Last transaction committed before this segment |
+| 32 | 8 | Sequence number |
+| 40 | 4 | Checksum of bytes 0–39 |
+| 44 | | Records |
+
+An LSN is a byte position in the log as a whole, not counting segment headers.
+Each segment starts where the previous one's last commit ended.
+
+| Record offset | Size | Field |
+|---|---|---|
+| 0 | 4 | Checksum of the rest of the record |
+| 4 | 4 | Payload length |
+| 8 | 8 | LSN |
+| 16 | 8 | Transaction id, consecutive from 1 |
+| 24 | 1 | Kind |
+| 25 | | Payload |
+
+| Kind | Payload |
+|---|---|
+| 1 Image | The whole page |
+| 2 Delta | `u64 page id`, then runs of `u16 offset, u16 length, bytes` |
+| 3 Commit | Empty |

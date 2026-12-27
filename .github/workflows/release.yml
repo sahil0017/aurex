@@ -1,0 +1,52 @@
+# Pushing a tag such as v0.1.0 tests it, then publishes the image for Intel and ARM.
+name: Release
+on:
+  push:
+    tags: ["v*.*.*"]
+permissions:
+  contents: read
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+  image:
+    needs: test
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: docker build --provenance=false -t "$IMAGE:${GITHUB_REF_NAME#v}-${{ matrix.arch }}" .
+      - name: Try it
+        run: |
+          docker run -d --name db -v db:/data "$IMAGE:${GITHUB_REF_NAME#v}-${{ matrix.arch }}"
+          sleep 2
+          docker exec db aurex-cli -db /data -c 'CREATE COLLECTION t WITH SCHEMA {id: INT PRIMARY KEY}; INSERT INTO t {id: 42}'
+          docker restart db
+          sleep 2
+          docker exec db aurex-cli -db /data -c 'FIND RECORDS IN t' | grep 42
+      - name: Publish
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:${GITHUB_REF_NAME#v}-${{ matrix.arch }}"
+  combine:
+    needs: image
+    permissions:
+      packages: write
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          TOKEN: ${{ github.token }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          v=${GITHUB_REF_NAME#v}
+          docker buildx imagetools create -t "$IMAGE:$v" -t "$IMAGE:latest" "$IMAGE:$v-amd64" "$IMAGE:$v-arm64"

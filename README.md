@@ -1,0 +1,117 @@
+# AUREX
+
+AUREX is an embedded database for AI agents and the applications around them. It
+stores knowledge along with the reasons for believing it, and notices when those
+reasons no longer hold.
+
+```sql
+REMEMBER acme.revenue_growth = 0.20 AS FACT SOURCE "annual report" EVIDENCE "p. 12";
+REMEMBER acme.market = "expanding" DERIVED FROM k1;
+DECIDE "Enter the Acme market" BECAUSE k2;
+
+REVISE k1 TO 0.05 BECAUSE "restated accounts";
+-- note: now stale: k2, k3        the conclusion and the decision no longer stand
+```
+
+What it does today:
+
+- **Reasoned knowledge:** claims with evidence, sources, confidence and validity.
+  Conclusions go stale when their basis changes. `WHY`, `IMPACT` and `AS OF`
+  explain, predict and look back.
+- **Branches for agents:** work in isolation, then merge with checks for
+  contradictions and for reasoning whose basis has moved.
+- **Resumable tasks:** checkpoints saved atomically with what was learned.
+- **Typed records:** collections with schemas, references, indexes, totals, grouping and
+  `EXPLAIN`.
+  Knowledge can rest on a record, and becomes stale when the record changes.
+- **AI access:** an MCP server, with sandboxed agents.
+- **A macOS app:** see what is believed and why, settle conflicts, and edit records.
+- **Durable storage:** crash-safe transactions, tested by cutting power at every
+  disk operation.
+
+It is an early version for a single machine. There is no SQL,
+network server, authentication, encryption or clustering yet; see the
+[roadmap](docs/roadmap.md). The file format may still change.
+
+## Try it
+
+With Docker:
+
+```sh
+docker run -d --name mydb -v mydb:/data ghcr.io/sahil0017/aurex
+docker exec -it mydb aurex-cli -db /data    # shell; type HELP; for the language
+```
+
+From source:
+
+Requires Go 1.27 or later, on macOS, Linux or BSD.
+
+```sh
+go build -o aurex-cli ./cmd/aurex-cli
+./aurex-cli -db ./mydb                      # shell; type HELP; for the language
+./aurex-cli -db ./mydb -c 'RECALL *'        # run and exit
+./aurex-cli -db ./mydb serve                # share it between several agents and shells
+```
+
+On macOS there is also an [app](docs/macos-app.md):
+
+```sh
+ui/macos/build.sh && open ui/macos/build/AUREX.app
+```
+
+To use it from Python, Node, Go or Docker, see
+[Using AUREX in your projects](docs/connecting.md).
+
+To connect an AI agent, see
+[Connecting an AI agent](docs/agentic.md#connecting-an-ai-agent).
+
+From Go, after `go get github.com/sahil0017/aurex@latest`:
+
+```go
+db, err := aurex.Open("mydb", aurex.Options{})
+if err != nil {
+	return err
+}
+defer db.Close()
+
+s, err := db.Session("user", false)
+if err != nil {
+	return err
+}
+defer s.Close()
+results, err := s.Exec(`REMEMBER acme.ceo = "J. Doe" SOURCE "website"; RECALL acme`)
+```
+
+Give values that come from outside as parameters. They are never read as AQL:
+
+```go
+results, err = s.Exec(`FIND RECORDS IN customers WHERE name = $1`, name)
+```
+
+## Test
+
+```sh
+go test ./...                # everything, including the crash tests
+go test -race -short ./...   # race detector, with fewer crash cases
+go test . -run '^$' -bench . # speed
+go run ./bench               # compared with SQLite, about a minute
+```
+
+## Documentation
+
+- [Knowledge, branches and tasks](docs/agentic.md): the ideas, with an example
+- [AQL reference](docs/aql.md)
+- [The macOS app](docs/macos-app.md)
+- [Architecture](docs/ARCHITECTURE.md): how it works and what it guarantees
+- [Storage format](docs/storage-format.md): the bytes on disk
+- [Design decisions](docs/decisions.md): what was chosen, and what it costs
+- [Roadmap](docs/roadmap.md): what is built and what is not
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md), and [SECURITY.md](SECURITY.md) for reporting
+security problems.
+
+## License
+
+[Apache 2.0](LICENSE)

@@ -1,0 +1,407 @@
+// Part of ./build.sh snapshot DATABASE FOLDER only: goes through the app and saves a
+// picture of every page and form, which needs no permission to record the screen.
+import SwiftUI
+
+@MainActor enum Snapshot {
+    static var awake: NSObjectProtocol?
+
+    static func start(_ store: Store) {
+        let env = ProcessInfo.processInfo.environment
+        guard let db = env["AUREX_DB"], let out = env["AUREX_OUT"] else { return }
+        // Nothing left from the last run may open again.
+        if let id = Bundle.main.bundleIdentifier { UserDefaults.standard.removePersistentDomain(forName: id) }
+        // In the background, macOS would stretch every pause.
+        awake = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical], reason: "checks")
+        Task {
+            do { try await run(store, URL(fileURLWithPath: db), URL(fileURLWithPath: out)) } catch { print("FAILED:", error.localizedDescription) }
+            NSApp.terminate(nil)
+        }
+    }
+
+    static func pause(_ ms: UInt64 = 400) async { try? await Task.sleep(nanoseconds: ms * 1_000_000) }
+
+    static func run(_ store: Store, _ db: URL, _ out: URL) async throws {
+        setvbuf(stdout, nil, _IOLBF, 0)
+        try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+        let window = NSApp.windows.first { $0.contentView != nil && $0.frame.width > 400 }!
+        window.setContentSize(NSSize(width: 1180, height: 760))
+        func shoot(_ name: String, _ w: NSWindow) throws {
+            let v = w.contentView!.superview ?? w.contentView!
+            v.layoutSubtreeIfNeeded()
+            let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds)!
+            v.cacheDisplay(in: v.bounds, to: rep)
+            try rep.representation(using: .png, properties: [:])!.write(to: out.appendingPathComponent(name + ".png"))
+        }
+        func form<V: View>(_ name: String, _ v: V) async throws {
+            let w = NSWindow(contentViewController: NSHostingController(rootView: v.environmentObject(store)))
+            w.orderFront(nil)
+            await pause()
+            try shoot(name, w)
+            w.close()
+        }
+        await pause()
+        try shoot("00-welcome", window)
+        await store.open(db)
+        guard store.phase == .open else { throw Failure(message: store.problem ?? "not open") }
+        let sales = store.newQuery("-- Sales by region\nFIND customer.region.name AS region, COUNT(*) AS orders, SUM(total) AS sales\n  IN orders GROUP BY customer.region.name ORDER BY sales DESC;\nRECALL acme WHERE confidence > 0.5 LIMIT 3;\n")
+        let pages: [(String, Page)] = [("01-overview", .overview), ("02-claims", .claims), ("03-decisions", .decisions), ("04-review", .review),
+                                       ("05-relations", .relations), ("06-tasks", .tasks), ("07-branches", .branches),
+                                       ("08-records", .collection("customers")), ("10-health", .health), ("11-aql", .query(1))]
+        for (name, page) in pages {
+            store.page = page
+            if page == .query(1) { await sales.run(sales.text) }
+            await pause()
+            try shoot(name, window)
+        }
+        let customers = store.collections.first { $0.name == "customers" }!
+        let row = try await store.read("FIND RECORDS IN customers WHERE id = 4").records[0]
+        let claims = try await store.read("RECALL * INCLUDE ALL").records.map(Claim.init)
+        try await form("20-claim", NewClaim())
+        try await form("21-decision", NewDecision())
+        try await form("22-detail", ClaimDetail(id: "k2").frame(width: 400, height: 640))
+        try await form("23-revise", Revise(claim: claims.first { $0.id == "k1" }!))
+        try await form("24-record", RecordForm(collection: customers, row: row))
+        try await form("25-collection", NewCollection())
+        try await form("26-merge", MergeBranch(branch: store.branches.first { $0.name == "pessimistic" }!))
+        try await form("27-structure", Structure(collection: customers).frame(width: 700, height: 460))
+        try await form("28-connect", Connect(from: "acme"))
+        await sales.run("FIND id IN customers WHERE name = \"Acme\"", explain: "EXPLAIN ANALYZE ")
+        store.page = .query(1)
+        await pause()
+        try shoot("12-explain", window)
+        sales.panel = .messages
+        await pause(300)
+        try shoot("13-messages", window)
+        try await form("29-sidebar", Sidebar().listStyle(.inset).frame(width: 220, height: 560))
+        try await form("34-map", ReasonMap(id: "k2").frame(width: 980, height: 520))
+        NSApp.appearance = NSAppearance(named: NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .aqua ? .darkAqua : .aqua)
+        for (name, page) in [("30-claims-other", Page.claims), ("31-relations-other", .relations), ("32-aql-other", .query(1))] {
+            store.page = page
+            await pause()
+            try shoot(name, window)
+        }
+        try await interface(store, sales, window, shoot)
+        try await more(store, window, shoot)
+        try await form("41-import", ImportSheet(collection: store.collections.first { $0.name == "customers" }!,
+                                                text: "Name;id;tier;since\nVandelay;20;2;2025-01-01\n\"Stark; Sons\";21;many;\nWayne;22;1;\n", from: "customers.csv"))
+        try await form("42-changes", Changes(statements: ["UPDATE customers SET name = \"Globex Ltd\", tier = 2 WHERE id = 2", "UPDATE customers SET since = NULL WHERE id = 5"], discard: {}, save: {}))
+        try await actions(store, sales)
+        try await again(store, db)
+        store.page = .overview
+        await pause()
+        try shoot("40-toast", window)
+        print("done")
+    }
+
+    static func check(_ ok: Bool, _ what: String) { print(ok ? "ok    " : "FAILED", what) }
+
+    /// Types into the app as a person would.
+    static func interface(_ store: Store, _ sales: QueryTab, _ window: NSWindow, _ shoot: (String, NSWindow) throws -> Void) async throws {
+        func key(_ s: String, _ code: UInt16 = 0) {
+            for down in [NSEvent.EventType.keyDown, .keyUp] {
+                window.sendEvent(NSEvent.keyEvent(with: down, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+                                                  context: nil, characters: s, charactersIgnoringModifiers: s, isARepeat: false, keyCode: code)!)
+            }
+        }
+        window.makeKeyAndOrderFront(nil)
+        store.page = .overview
+        store.searching = true
+        await pause()
+        for c in "churn" { key(String(c)) }
+        await pause()
+        try shoot("35-palette", window)
+        key("\r", 36)
+        await pause()
+        check(!store.searching && store.page == .claims && store.claim == "k2", "the palette finds a claim and opens it (\(store.claim ?? "none"))")
+        try shoot("36-found", window)
+        store.show(claim: try await store.read("RECALL * WHERE id = \"k1\"").records.map(Claim.init)[0])
+        check(store.claim == "k1" && store.trail == ["k2"], "a claim opened from another remembers the way back")
+        store.back()
+        check(store.claim == "k2" && store.trail.isEmpty, "and goes back")
+        store.searching = true
+        await pause()
+        key("\u{F701}", 125); key("\r", 36)
+        await pause()
+        check(store.page == .review, "the arrow keys choose")
+        store.searching = true
+        await pause()
+        key("\u{1B}", 53)
+        await pause(300)
+        check(!store.searching, "Escape closes the palette")
+
+        store.asOf = Date(timeIntervalSinceNow: -86400 * 365)
+        store.page = .claims
+        await pause()
+        try shoot("37-past", window)
+        store.page = .review
+        check(store.asOf == nil, "leaving the claims returns to the present")
+
+        // The tree, tabs and grid.
+        func find<V: NSView>(_ type: V.Type, in v: NSView?) -> [V] {
+            guard let v, !v.isHiddenOrHasHiddenAncestor else { return [] }
+            return ((v as? V).map { [$0] } ?? []) + v.subviews.flatMap { find(type, in: $0) }
+        }
+        store.page = .overview
+        await pause(300)
+        let tree = find(NSOutlineView.self, in: window.contentView?.superview).first
+        var reached = Set<Page>()
+        for i in 0..<(tree?.numberOfRows ?? 0) {
+            tree?.selectRowIndexes([i], byExtendingSelection: false)
+            await pause(80)
+            if let p = store.page { reached.insert(p) }
+        }
+        check(reached.isSuperset(of: [.review, .claims, .collection("customers"), .collection("orders"), .health]), "the tree opens what is chosen (\(reached.map(store.title).sorted()) of \(tree?.numberOfRows ?? 0) rows)")
+        store.page = .claims
+        store.page = .collection("orders")
+        check(store.tabs.contains(.collection("orders")) && !store.tabs.contains(.claims), "looking around reuses one tab")
+        store.keep(tab: .collection("orders"))
+        store.page = .collection("customers")
+        check(store.tabs.contains(.collection("orders")), "a kept tab stays")
+        await pause()
+        let grid = find(CopyingTable.self, in: window.contentView).first { ($0.delegate as? Grid.Coordinator)?.grid?.columns.contains("tier") == true }
+        let editor = grid?.delegate as? Grid.Coordinator
+        check(editor?.edit(1, 1) == true && editor?.edit(1, 0) == false, "a cell can be edited, but not a primary key")
+        editor?.edit(1, 1)
+        for c in "Globex Ltd" { key(String(c)) }
+        // Straight on to another cell, without finishing this one.
+        editor?.edit(3, 1)
+        await pause(300)
+        key("U"); key("\t", 48)
+        await pause(300)
+        key("7")
+        // Another program adds a record above the one being edited.
+        _ = try await store.read("INSERT INTO customers { id: 0, name: \"Zeroth\" }")
+        await store.refresh()
+        await pause(300)
+        key("\r", 36)
+        await pause(300)
+        let drafted = editor?.grid.map { g in g.rows.map { "\($0[0].display) \($0[1].display) \($0[2].display)" } } ?? []
+        check(drafted.contains("2 Globex Ltd 2") && drafted.contains("4 U 7") && drafted.contains("3 Initech 3"), "each edit stays with its record: \(drafted)")
+        _ = try await store.read("REMOVE FROM customers WHERE id = 0")
+        await store.refresh()
+        await pause(300)
+        editor?.edit(2, 2)
+        for c in "abc" { key(String(c)) }
+        key("\r", 36)
+        await pause(300)
+        check(store.problem?.contains("whole number") == true, "a value of the wrong type is refused: \(store.problem ?? "nothing")")
+        store.problem = nil
+        await pause(300)
+        editor?.grid?.onEdit?(4, 5, nil)
+        await pause(300)
+        try shoot("14-editing", window)
+        let name = { try await store.read("FIND name, since IN customers WHERE id IN (2, 5) ORDER BY id").rows }
+        check(try await name()[0][0] == .text("Globex") && store.drafts == [.collection("customers")], "nothing is saved yet")
+        store.page = .query(1)
+        await pause(200)
+        store.page = .collection("customers")
+        await pause(200)
+        check(store.drafts == [.collection("customers")], "edits survive a change of tab")
+        let save = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                                    characters: "s", charactersIgnoringModifiers: "s", isARepeat: false, keyCode: 1)!
+        _ = window.performKeyEquivalent(with: save)
+        await pause()
+        let saved = try await name(), tier = try await store.read("FIND tier IN customers WHERE id = 4").rows[0][0]
+        check(saved[0][0] == .text("Globex Ltd") && saved[1][1] == .null && tier == .int(7) && store.drafts.isEmpty, "⌘S saves every edit: \(saved)")
+
+        let q = store.newQuery()
+        await pause()
+        for c in "FIND RECORDS IN cust" { key(String(c)) }
+        await pause(300)
+        try shoot("38-suggest", window)
+        key("\t", 48)
+        await pause(300)
+        check(q.text == "FIND RECORDS IN customers ", "Tab completes a name: \(q.text)")
+        let f5 = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .function, timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                                  characters: "\u{F708}", charactersIgnoringModifiers: "\u{F708}", isARepeat: false, keyCode: 96)!
+        _ = window.performKeyEquivalent(with: f5)
+        await pause()
+        check(q.tables.first?.rows.count == 5 && sales.tables.count == 2, "F5 runs the editor in view only")
+        q.text = "\n RECALL *;\nFIND id IN orders WHERE ~ 1"
+        await q.run(q.text)
+        await pause()
+        check(q.mark.map { (q.text as NSString).substring(from: $0) } == "~ 1", "the error is marked where it is")
+        try shoot("39-error", window)
+        await q.run("BEGIN; INSERT INTO regions {id: 9, name: \"New\"}")
+        await sales.run("FIND id IN regions")
+        check(sales.tables[0].rows.count == 3, "one editor does not see another's transaction")
+        store.close(tab: .query(q.number))
+        await pause(300)
+        check(try await store.read("FIND id IN regions").rows.count == 3, "closing an editor rolls its transaction back")
+        check(await store.change("INSERT INTO regions {id: 8, name: \"South\"}"), "and lets others write")
+        store.page = .collection("customers")
+
+        // Another program writes, and the app shows it without being asked.
+        let was = store.stale.count, dir = store.directory!
+        let p = Process()
+        p.executableURL = Store.cli
+        p.arguments = ["-db", dir.path, "-c", "UPDATE customers SET active = FALSE WHERE id = 1; REMEMBER acme.mood = \"tense\" AS INFERENCE DERIVED FROM k1; REVISE k1 TO 0.04"]
+        p.standardOutput = FileHandle.nullDevice
+        try p.run()
+        await pause(2500)
+        check(store.stale.count == was + 1, "a change by another program appears by itself (\(was) then \(store.stale.count))")
+        let quiet = store.revision
+        await pause(2500)
+        check(store.revision == quiet, "nothing reloads while nothing changes")
+    }
+
+    /// Following references, filtering, looking at values, stopping, saving and importing.
+    static func more(_ store: Store, _ window: NSWindow, _ shoot: (String, NSWindow) throws -> Void) async throws {
+        func find<V: NSView>(_ type: V.Type, in v: NSView?) -> [V] {
+            guard let v, !v.isHiddenOrHasHiddenAncestor else { return [] }
+            return ((v as? V).map { [$0] } ?? []) + v.subviews.flatMap { find(type, in: $0) }
+        }
+        func table(_ column: String) -> CopyingTable? {
+            find(CopyingTable.self, in: window.contentView).first { ($0.delegate as? Grid.Coordinator)?.grid?.columns.contains(column) == true }
+        }
+        func grid(_ column: String) -> Grid.Coordinator? { table(column)?.delegate as? Grid.Coordinator }
+        func press(_ code: UInt16, _ s: String) {
+            window.sendEvent(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                                              characters: s, charactersIgnoringModifiers: s, isARepeat: false, keyCode: code)!)
+        }
+
+        store.page = .collection("orders")
+        await pause()
+        let arrows = find(NSButton.self, in: table("total")).filter { $0.superview is GridCell }
+        check(arrows.count == grid("total")?.grid?.rows.count, "every reference has an arrow (\(arrows.count))")
+        try shoot("15-references", window)
+        if arrows.count > 2 { arrows[2].performClick(nil) }
+        await pause()
+        check(store.page == .collection("customers") && grid("tier")?.grid?.rows.map { $0[0] } == [.int(2)], "an arrow opens the record it refers to: \(store.looks["customers"]?.clause ?? "")")
+        let back = grid("tier")?.grid?.actions?(0, 0).first { $0.title.hasPrefix("Records That Refer") }?.children
+        check(back?.map(\.title) == ["orders by customer"], "a record offers what refers to it: \(back?.map(\.title) ?? [])")
+        back?.first?.run()
+        await pause()
+        check(store.page == .collection("orders") && grid("total")?.grid?.rows.map { $0[0] } == [.int(3), .int(6)], "and shows it")
+        store.followBack(); store.followBack()
+        await pause()
+        check(store.page == .collection("orders") && grid("total")?.grid?.rows.count == 6 && store.cameFrom.isEmpty, "going back undoes both steps")
+
+        store.page = .collection("customers")
+        store.looks["customers"] = nil
+        await pause()
+        func filter(_ row: Int, _ column: Int, _ title: String) { grid("tier")?.grid?.actions?(row, column).first?.children.first { $0.title == title }?.run() }
+        filter(1, 4, "Is true")
+        await pause(300)
+        filter(0, 1, "Is Not Globex Ltd")
+        await pause()
+        let left = grid("tier")?.grid?.rows.map { $0[1].display } ?? []
+        check(left == ["U", "Hooli"] && store.looks["customers"]?.filters.count == 2, "filters add up: \(left)")
+        store.viewingValue = false
+        window.makeFirstResponder(table("tier"))
+        table("tier")?.selectRowIndexes([0], byExtendingSelection: false)
+        press(124, "\u{F703}"); press(49, " ")
+        await pause()
+        check(store.viewingValue && grid("tier")?.grid?.focus?.wrappedValue == Cell(row: 0, column: 1), "the arrow keys choose a cell, and Space shows its value")
+        press(125, "\u{F701}")
+        await pause(300)
+        check(grid("tier")?.grid?.focus?.wrappedValue == Cell(row: 1, column: 1), "the choice moves down with the row")
+        try shoot("16-filters-value", window)
+        store.viewingValue = false
+        if let x = table("tier")?.tableColumns.last { x.width = 213 }
+        check(store.widths["customers"]?["since"] == 213, "a column's width is remembered")
+
+        let q = store.newQuery("RECALL *;")
+        // Slow because of the reading. Many quick statements would time how fast their results are listed.
+        await store.change("CREATE COLLECTION big WITH SCHEMA { id: INT PRIMARY KEY, name: TEXT }", quiet: true)
+        let big = store.collections.first { $0.name == "big" }!
+        _ = await store.add((0..<20_000).map { [.int($0), .text("Name \($0)")] }, to: "big", fields: big.fields) { _ in true }
+        let long = Task { await q.run(String(repeating: "FIND COUNT(*) IN big WHERE name CONTAINS \"zz\";", count: 5000)) }
+        await pause(700)
+        check(q.running, "a long query is running")
+        try shoot("17-running", window)
+        let asked = Date()
+        q.stop()
+        await long.value
+        let took = Date().timeIntervalSince(asked)
+        check(q.error?.contains("stopped") == true && took < 2 && store.phase == .open, "Stop stops it in \(String(format: "%.1f", took)) s: \(q.error ?? "it finished")")
+        let wait = Task { try await store.read(String(repeating: "FIND COUNT(*) IN big WHERE name CONTAINS \"zz\";", count: 5000)) }
+        await pause(1500)
+        check(store.slow, "a page that waits long says so")
+        store.stop()
+        let ended = await wait.result
+        if case .failure(let e) = ended { check(e.localizedDescription.contains("stopped") && !store.slow, "and can be stopped: \(e.localizedDescription), slow \(store.slow)") } else { check(false, "it finished before it was stopped") }
+
+        await store.change("DROP COLLECTION big", quiet: true)
+        store.save(q, as: "Everything known")
+        q.text += " -- more"
+        check(q.unsaved && store.title(.query(q.number)) == "Everything known", "a saved query names its tab, and notices changes")
+        store.close(tab: .query(q.number))
+        store.open(saved: store.saved[0])
+        guard case .query(let n) = store.page, let opened = store.queries[n] else { check(false, "it opens again"); return }
+        check(opened.text == "RECALL *;" && !opened.unsaved, "it opens again as it was saved")
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("aurex-\(UUID().uuidString).aql")
+        defer { try? FileManager.default.removeItem(at: file) }
+        opened.text = "INSPECT AGENTS;"
+        store.write(opened, file)
+        check(try String(contentsOf: file, encoding: .utf8) == "INSPECT AGENTS;" && opened.title == file.lastPathComponent && !opened.unsaved, "a query is saved to a file")
+        store.close(tab: .query(n))
+
+        let c = store.collections.first { $0.name == "regions" }!
+        let was = try await store.read("FIND id IN regions").rows.count
+        let some = (100..<20_100).map { [Value.int(Int64($0)), .text("Place \($0)")] }
+        let clash = await store.add(some + [some[0]], to: "regions", fields: c.fields) { _ in true }
+        check(try await store.read("FIND COUNT(*) IN regions").rows[0][0] == .int(Int64(was)) && clash != nil, "an import with a clash adds nothing: \(clash ?? "")")
+        let halted = await store.add(some, to: "regions", fields: c.fields) { $0 < 2000 }
+        check(try await store.read("FIND COUNT(*) IN regions").rows[0][0] == .int(Int64(was)), "nor does one that is cancelled: \(halted ?? "")")
+        let start = Date()
+        let failed = await store.add(some, to: "regions", fields: c.fields) { _ in true }
+        let spent = Date().timeIntervalSince(start), now = try await store.read("FIND COUNT(*) IN regions").rows[0][0]
+        check(failed == nil && now == .int(Int64(was + 20_000)), String(format: "20,000 rows are added in %.1f s", spent))
+        await store.change("REMOVE FROM regions WHERE id >= 100", quiet: true)
+        store.looks["customers"] = nil
+    }
+
+    /// Closing the database and opening it again.
+    static func again(_ store: Store, _ db: URL) async throws {
+        let q = store.newQuery("FIND id\n  IN customers -- not run")
+        store.follow(to: "customers", [.equal("tier", .int(2))])
+        store.keep(tab: .collection("customers"))
+        let (tabs, looks, widths) = (store.tabs, store.looks, store.widths)
+        store.close()
+        check(store.phase == .closed && store.tabs == [.overview] && store.saved.isEmpty, "closing leaves nothing behind")
+        await store.open(db)
+        check(store.tabs == tabs && store.page == .collection("customers"), "the same tabs open again: \(store.tabs.map(store.title))")
+        check(store.queries[q.number]?.text == q.text, "with the text that was in them")
+        check(store.looks == looks && store.widths == widths && store.saved.count == 1, "and the same filters, widths and saved queries")
+        check(store.newQuery().number > q.number, "new tabs get new numbers")
+    }
+
+    /// Changes made through the app, and how the two sessions affect each other.
+    static func actions(_ store: Store, _ sales: QueryTab) async throws {
+        func count(_ aql: String) async throws -> Int { try await store.read(aql).rows.count }
+
+        check(await store.change("RECONCILE acme.headcount PREFER k3"), "a conflict is settled")
+        check(store.disputed.isEmpty, "no conflicts are left")
+        let later = store.stale.first { $0.waitsFor != nil }
+        check(later != nil, "a decision waits for what it rests on")
+        for _ in 0..<5 { if let c = store.stale.first(where: { $0.waitsFor == nil }) { await store.change("VALIDATE \(c.id)") } }
+        check(store.stale.isEmpty, "stale claims are settled in the order offered")
+        await store.use(branch: "pessimistic")
+        await sales.run("REMEMBER from_query.x = 1")
+        check(store.branch == "pessimistic" && sales.error == nil, "the query page follows a change of branch")
+        await sales.run("USE BRANCH main; USE AGENT analyst")
+        check(store.branch == "main" && store.agent == "analyst", "the pages follow the query page")
+        check(try await count("RECALL from_query") == 0, "the claim stayed on its branch")
+
+        await sales.run("BEGIN; REMEMBER in_transaction.x = 1")
+        check(sales.inTransaction, "a transaction is open")
+        check(try await count("RECALL in_transaction") == 0, "the pages do not see it")
+        check(!(await store.change("REMEMBER y.z = 1")) && store.problem != nil, "the pages do not write meanwhile")
+        store.problem = nil
+        await sales.run("COMMIT")
+        check(!sales.inTransaction, "it is committed")
+        check(try await count("RECALL in_transaction") == 1, "and then seen")
+
+        check(!(await store.change("REMOVE FROM regions WHERE id = 1")) && store.problem?.isEmpty == false, "a refusal is reported: \(store.problem ?? "")")
+        store.problem = nil
+        check(await store.change("MERGE pessimistic PREFER BRANCH"), "a branch is merged")
+        await store.followPages()
+        check(store.openBranches.map(\.name) == ["main"], "and closed")
+        store.page = .collection("orders")
+        check(await store.change("DROP COLLECTION orders"), "a collection is dropped")
+        check(!store.tabs.contains(.collection("orders")) && store.page != .collection("orders"), "its tab closes")
+        check(await store.change("UPDATE customers SET tier = 3 WHERE id = 1"), "a record is changed")
+        check(store.phase == .open, "the database is still open")
+    }
+}

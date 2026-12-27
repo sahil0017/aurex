@@ -1,0 +1,356 @@
+// Package engine ties pages, log, cache and trees into an embedded, durable,
+// transactional store of named collections of key-value records.
+package engine
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"path/filepath"
+	"sort"
+	"sync"
+	"sync/atomic"
+
+	"github.com/sahil0017/aurex/core/buffer"
+	"github.com/sahil0017/aurex/core/index/btree"
+	"github.com/sahil0017/aurex/core/page"
+	"github.com/sahil0017/aurex/core/storage"
+	"github.com/sahil0017/aurex/core/vfs"
+	"github.com/sahil0017/aurex/core/wal"
+)
+
+var (
+	ErrClosed           = errors.New("database is closed")
+	ErrFailed           = errors.New("database stopped after an I/O failure; reopen it to recover")
+	ErrTxDone           = errors.New("transaction has already ended")
+	ErrReadOnly         = errors.New("transaction is read-only")
+	ErrNotFound         = errors.New("record not found")
+	ErrExists           = errors.New("record already exists")
+	ErrNoCollection     = errors.New("collection not found")
+	ErrCollectionExists = errors.New("collection already exists")
+	ErrCorrupt          = page.ErrCorrupt
+	ErrKeySize          = btree.ErrKeySize
+	ErrValueSize        = btree.ErrValueSize
+)
+
+const (
+	dataName   = "data.aurex"
+	walName    = "wal"
+	lockName   = "LOCK"
+	metaMagic  = "AUREXDB\x00"
+	metaFormat = 1
+
+	// Meta page fields.
+	metaVersion  = page.HeaderSize + 8
+	metaPageSize = page.HeaderSize + 12
+	metaPages    = page.HeaderSize + 16 // pages allocated so far, including this one
+	metaFree     = page.HeaderSize + 24 // head of the free list
+	metaCatalog  = page.HeaderSize + 32 // root of the catalog tree
+	metaEnd      = page.HeaderSize + 40
+)
+
+var le = binary.LittleEndian
+
+type Options struct {
+	// PageSize is fixed when the database is created: a power of two from 4096
+	// to 32768. Zero means 8192, or whatever an existing database uses.
+	PageSize int
+	// CachePages is the number of pages kept in memory. Zero means 4096.
+	CachePages int
+	// CheckpointBytes is the log size that triggers a checkpoint. Zero means 64 MiB.
+	CheckpointBytes int64
+	// FS is the filesystem. Nil means the operating system's.
+	FS vfs.FS
+}
+
+// DB is safe for concurrent use. One write transaction runs at a time. Any
+// number of read transactions run alongside it, but a commit waits for active
+// readers to finish before publishing its changes.
+type DB struct {
+	fs   vfs.FS
+	dir  string
+	opts Options
+	lock io.Closer
+	file *storage.File
+	pool *buffer.Pool
+	log  *wal.Log
+
+	writer   sync.Mutex // held by the write transaction, and by checkpoints
+	snaps    *snapshotTracker
+	batcher  *batcher
+	catCache atomic.Pointer[catalogSnapshot]
+	failed   atomic.Pointer[error]
+}
+
+type catalogSnapshot struct {
+	txID  uint64
+	roots map[string]page.ID
+	// shared belongs to callers. It lasts until a collection is created or dropped.
+	shared *sync.Map
+}
+
+// Open opens the database in dir, creating it if needed and recovering from any
+// crash.
+func Open(dir string, opts Options) (*DB, error) {
+	if opts.FS == nil {
+		opts.FS = vfs.OS{}
+	}
+	if opts.CachePages <= 0 {
+		opts.CachePages = 4096
+	}
+	if opts.CheckpointBytes <= 0 {
+		opts.CheckpointBytes = 64 << 20
+	}
+	if opts.PageSize != 0 && !page.ValidSize(opts.PageSize) {
+		return nil, fmt.Errorf("page size %d is not a power of two from %d to %d", opts.PageSize, page.MinSize, page.MaxSize)
+	}
+	db := &DB{fs: opts.FS, dir: dir, opts: opts}
+	if err := db.fs.MkdirAll(filepath.Join(dir, walName)); err != nil {
+		return nil, err
+	}
+	var err error
+	if db.lock, err = db.fs.Lock(filepath.Join(dir, lockName)); err != nil {
+		return nil, err
+	}
+	if err := db.open(); err != nil {
+		if db.file != nil {
+			db.file.Close()
+		}
+		db.lock.Close()
+		return nil, fmt.Errorf("open %s: %w", dir, err)
+	}
+	return db, nil
+}
+
+func (db *DB) open() error {
+	names, err := db.fs.List(db.dir)
+	if err != nil {
+		return err
+	}
+	exists := false
+	for _, n := range names {
+		exists = exists || n == dataName
+	}
+	if !exists {
+		if err := db.create(); err != nil {
+			return err
+		}
+	}
+	f, err := db.fs.Open(filepath.Join(db.dir, dataName))
+	if err != nil {
+		return err
+	}
+	size, err := readPageSize(f)
+	if err != nil {
+		f.Close()
+		return err
+	}
+	db.file = storage.New(f, size)
+	if db.opts.PageSize != 0 && db.opts.PageSize != size {
+		return fmt.Errorf("database uses page size %d, not %d", size, db.opts.PageSize)
+	}
+	if err := db.recover(); err != nil {
+		return err
+	}
+	db.pool = buffer.New(db.file, db.opts.CachePages)
+	db.snaps = newSnapshotTracker(db.log.Position().LastTx)
+	db.batcher = newBatcher(db)
+	if _, err := db.pool.Get(0); err != nil {
+		db.log.Close()
+		return err
+	}
+	// Best-effort warm of the atomic catalog cache; if the catalog page is
+	// corrupt, leave catCache nil so tx.Check() / Collection() reports it.
+	_ = db.refreshCatalogCache(db.log.Position().LastTx)
+	return nil
+}
+
+// create writes an empty database. The data file appears last and atomically.
+func (db *DB) create() error {
+	walDir := filepath.Join(db.dir, walName)
+	size := db.opts.PageSize
+	if size == 0 {
+		size = 8192
+	}
+	// A log without data means the data file was lost, unless creation was
+	// interrupted, in which case the log is still empty.
+	if pages, end, found, err := wal.Replay(db.fs, walDir, size); err != nil {
+		return fmt.Errorf("data file is missing and the log is unusable: %w", err)
+	} else if found && (len(pages) > 0 || end != wal.Position{Seq: 1}) {
+		return fmt.Errorf("%w: data file is missing but the log is not empty", ErrCorrupt)
+	}
+	log, err := wal.Create(db.fs, walDir, size, wal.Position{Seq: 1})
+	if err != nil {
+		return err
+	}
+	if err := log.Close(); err != nil {
+		return err
+	}
+
+	catalog := page.New(size, 1, page.Leaf)
+	catalog.Seal()
+	meta := page.New(size, 0, page.Meta)
+	copy(meta.Body(), metaMagic)
+	le.PutUint32(meta[metaVersion:], metaFormat)
+	le.PutUint32(meta[metaPageSize:], uint32(size))
+	le.PutUint64(meta[metaPages:], 2)
+	le.PutUint64(meta[metaCatalog:], 1)
+	meta.Seal()
+
+	path := filepath.Join(db.dir, dataName)
+	f, err := db.fs.Create(path + ".tmp")
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	s := storage.New(f, size)
+	for _, p := range []page.Page{meta, catalog} {
+		if err := s.Write(p); err != nil {
+			return err
+		}
+	}
+	if err := s.Sync(); err != nil {
+		return err
+	}
+	if err := db.fs.Rename(path+".tmp", path); err != nil {
+		return err
+	}
+	return db.fs.SyncDir(db.dir)
+}
+
+// readPageSize reads the fixed fields of the meta page. They never change and
+// lie within the first sector, so they are readable even if the page is torn.
+func readPageSize(f vfs.File) (int, error) {
+	b := make([]byte, metaEnd)
+	if _, err := f.ReadAt(b, 0); err != nil {
+		return 0, fmt.Errorf("%w: cannot read the data file header: %v", ErrCorrupt, err)
+	}
+	if string(b[page.HeaderSize:][:8]) != metaMagic {
+		return 0, fmt.Errorf("%w: not an AUREX data file", ErrCorrupt)
+	}
+	if v := le.Uint32(b[metaVersion:]); v != metaFormat {
+		return 0, fmt.Errorf("unsupported data format version %d", v)
+	}
+	size := int(le.Uint32(b[metaPageSize:]))
+	if !page.ValidSize(size) {
+		return 0, fmt.Errorf("%w: page size %d", ErrCorrupt, size)
+	}
+	return size, nil
+}
+
+// recover brings the data file up to date with the log, then starts a new log.
+// It can be interrupted and repeated at any point.
+func (db *DB) recover() error {
+	walDir := filepath.Join(db.dir, walName)
+	pages, pos, found, err := wal.Replay(db.fs, walDir, db.file.PageSize())
+	if err != nil {
+		return err
+	}
+	if !found {
+		return fmt.Errorf("%w: the log is missing", ErrCorrupt)
+	}
+	ids := make([]page.ID, 0, len(pages))
+	for id := range pages {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	for _, id := range ids {
+		if err := db.file.Write(pages[id]); err != nil {
+			return err
+		}
+	}
+	if len(ids) > 0 {
+		if err := db.file.Sync(); err != nil {
+			return err
+		}
+	}
+	pos.Seq++
+	db.log, err = wal.Create(db.fs, walDir, db.file.PageSize(), pos)
+	return err
+}
+
+// fail stops the database. After a failed write or sync the kernel may have
+// dropped dirty data, so nothing in memory can be trusted to match the disk.
+func (db *DB) fail(err error) error {
+	err = fmt.Errorf("%w: %w", ErrFailed, err)
+	db.failed.CompareAndSwap(nil, &err)
+	return *db.failed.Load()
+}
+
+func (db *DB) usable() error {
+	if db.snaps.closed.Load() {
+		return ErrClosed
+	}
+	if e := db.failed.Load(); e != nil {
+		return *e
+	}
+	return nil
+}
+
+// Checkpoint copies all committed changes to the data file and empties the log.
+func (db *DB) Checkpoint() error {
+	db.writer.Lock()
+	defer db.writer.Unlock()
+	if err := db.usable(); err != nil {
+		return err
+	}
+	return db.checkpoint()
+}
+
+// checkpoint requires writer to be held.
+func (db *DB) checkpoint() error {
+	if db.log.Size() == 0 {
+		return nil
+	}
+	if err := db.pool.Flush(); err != nil {
+		return db.fail(err)
+	}
+	log, err := db.log.Rotate()
+	if err != nil {
+		return db.fail(err)
+	}
+	db.log = log
+	return nil
+}
+
+// Close waits for running transactions, checkpoints and closes the database.
+func (db *DB) Close() error {
+	db.writer.Lock()
+	defer db.writer.Unlock()
+	if !db.snaps.closeAndWait() {
+		return ErrClosed
+	}
+	var err error
+	if db.failed.Load() == nil {
+		err = db.checkpoint()
+	}
+	return errors.Join(err, db.log.Close(), db.file.Close(), db.lock.Close())
+}
+
+type Stats struct {
+	PageSize int
+	Pages    uint64 // size of the data file in pages, once checkpointed
+	LogBytes int64
+	LastTx   uint64
+	Cache    buffer.Stats
+}
+
+func (db *DB) Stats() (Stats, error) {
+	db.writer.Lock()
+	defer db.writer.Unlock()
+	if err := db.usable(); err != nil {
+		return Stats{}, err
+	}
+	meta, err := db.pool.Get(0)
+	if err != nil {
+		return Stats{}, err
+	}
+	return Stats{
+		PageSize: db.file.PageSize(),
+		Pages:    le.Uint64(meta[metaPages:]),
+		LogBytes: db.log.Size(),
+		LastTx:   db.log.Position().LastTx,
+		Cache:    db.pool.Stats(),
+	}, nil
+}

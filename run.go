@@ -1,0 +1,662 @@
+package aurex
+
+import (
+	"errors"
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/sahil0017/aurex/agent"
+	"github.com/sahil0017/aurex/cognitive"
+	"github.com/sahil0017/aurex/core/engine"
+	"github.com/sahil0017/aurex/core/router"
+	"github.com/sahil0017/aurex/query/aql"
+	"github.com/sahil0017/aurex/record"
+)
+
+func readOnly(st aql.Statement) bool {
+	switch st := st.(type) {
+	case aql.Recall, aql.Why, aql.Impact, aql.History, aql.Inspect, aql.Find, aql.Use, aql.Trace, aql.Path, aql.Explain:
+		return true
+	case aql.Reconcile:
+		return st.Prefer == ""
+	}
+	return false
+}
+
+// mayWrite applies the sandbox rule: change only branches you created.
+func (s *Session) mayWrite(tx *engine.Tx, branch string) error {
+	if !s.st.agent.Sandboxed {
+		return nil
+	}
+	b, err := cognitive.GetBranch(tx, branch)
+	if err != nil {
+		return err
+	}
+	if b.Agent != s.st.agent.Name {
+		return fmt.Errorf("agent %s is sandboxed and can change only branches it created, not %s; use BRANCH to make one",
+			aql.Name(s.st.agent.Name), aql.Name(branch))
+	}
+	return nil
+}
+
+func (s *Session) notSandboxed(what string) error {
+	if s.st.agent.Sandboxed {
+		return fmt.Errorf("agent %s is sandboxed and cannot %s", aql.Name(s.st.agent.Name), what)
+	}
+	return nil
+}
+
+func (s *Session) run(tx *engine.Tx, st aql.Statement, now time.Time) (*Result, error) {
+	switch st := st.(type) {
+	case aql.Remember, aql.Decide, aql.Revise, aql.Confirm, aql.Validate, aql.Invalidate, aql.Embed:
+		return s.write(tx, st, now)
+	case aql.Reconcile:
+		return s.reconcile(tx, st, now)
+	case aql.Explain:
+		return s.explain(tx, st, now)
+	case aql.Recall, aql.Why, aql.Impact, aql.History:
+		return s.read(tx, st, now)
+	case aql.Inspect:
+		return s.inspect(tx, st, now)
+	case aql.Branch, aql.Merge, aql.Discard, aql.Use:
+		return s.branching(tx, st, now)
+	case aql.Register, aql.Assign, aql.Resume, aql.Checkpoint, aql.Complete:
+		return s.agents(tx, st, now)
+	case aql.Connect, aql.Disconnect, aql.Trace, aql.Path:
+		return s.graph(tx, st)
+	default:
+		return s.records(tx, st, now)
+	}
+}
+
+func (s *Session) write(tx *engine.Tx, st aql.Statement, now time.Time) (*Result, error) {
+	if err := s.mayWrite(tx, s.st.branch); err != nil {
+		return nil, err
+	}
+	w, err := cognitive.NewWriter(tx, s.st.branch, s.st.agent.Name, now)
+	if err != nil {
+		return nil, err
+	}
+	var a *cognitive.Assessment
+	verb, id := "", ""
+	switch st := st.(type) {
+	case aql.Remember:
+		verb = "remembered"
+		a, err = w.Remember(st)
+	case aql.Decide:
+		verb = "recorded"
+		a, err = w.Decide(st)
+	case aql.Revise:
+		verb = "revised"
+		a, err = w.Revise(st)
+	case aql.Confirm:
+		verb = "confirmed"
+		a, err = w.Confirm(st.ID, st.Reason)
+	case aql.Embed:
+		verb = "embedded"
+		a, err = w.Embed(st.ID, st.Embedding, s.st.agent.Sandboxed)
+	case aql.Validate:
+		verb = "validated"
+		a, err = w.Validate(st.ID)
+	case aql.Invalidate:
+		verb, id = "invalidated", st.ID
+		err = w.Invalidate(st.ID, st.Reason, st.Wrong)
+	}
+	if err != nil {
+		return nil, err
+	}
+	var r *Result
+	if a != nil {
+		id = a.ID
+		r = &Result{Message: verb + " " + id + ": " + a.String() + " (" + a.Kind + ", confidence " + strconv.FormatFloat(a.Confidence, 'f', 2, 64) + ")"}
+		if a.State != cognitive.Active {
+			r.note("%s is %s: %s", id, a.State, a.Because)
+		}
+	} else {
+		r = say("%s %s", verb, id)
+	}
+	if rev, ok := st.(aql.Revise); ok && rev.Embedding == nil {
+		used, err := router.HasVectors(tx)
+		if err != nil {
+			return nil, err
+		}
+		changed, err := w.TextChanged(id)
+		if err != nil {
+			return nil, err
+		}
+		if used && changed {
+			r.note("the text changed, so NEAR cannot find %s until EMBED %s AS [...]", id, id)
+		}
+	}
+	switch st.(type) {
+	case aql.Revise, aql.Invalidate:
+		steps, err := w.Impact(id)
+		if err != nil {
+			return nil, err
+		}
+		var stale []string
+		for _, x := range steps[1:] {
+			if x.State == cognitive.Stale {
+				stale = append(stale, x.ID)
+			}
+		}
+		if len(stale) > 0 {
+			r.note("now stale: %s", strings.Join(stale, ", "))
+		}
+	}
+	return r, nil
+}
+
+func (s *Session) reconcile(tx *engine.Tx, st aql.Reconcile, now time.Time) (*Result, error) {
+	v, err := cognitive.NewView(tx, s.st.branch, now)
+	if err != nil {
+		return nil, err
+	}
+	var found []*cognitive.Assessment
+	err = v.Each(st.Subject, st.Attribute, func(a *cognitive.Assessment) error {
+		if a.State == cognitive.Disputed {
+			found = append(found, a)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	target := aql.Name(st.Subject) + "." + aql.Name(st.Attribute)
+	if len(found) == 0 {
+		return nil, fmt.Errorf("nothing about %s is disputed", target)
+	}
+	sort.SliceStable(found, func(i, j int) bool { return found[i].Confidence > found[j].Confidence })
+	if st.Prefer == "" {
+		r := claimTable(found)
+		if found[0].Confidence > found[1].Confidence {
+			r.note("suggestion: RECONCILE %s PREFER %s (highest confidence); nothing was changed", target, found[0].ID)
+		} else {
+			r.note("the leading claims are equally confident, so there is no suggestion")
+		}
+		return r, nil
+	}
+	if err := s.mayWrite(tx, s.st.branch); err != nil {
+		return nil, err
+	}
+	var keep *cognitive.Assessment
+	for _, a := range found {
+		if a.ID == st.Prefer {
+			keep = a
+		}
+	}
+	if keep == nil {
+		return nil, fmt.Errorf("%s is not one of the disputed claims about %s", st.Prefer, target)
+	}
+	w, err := cognitive.NewWriter(tx, s.st.branch, s.st.agent.Name, now)
+	if err != nil {
+		return nil, err
+	}
+	reason := "reconciled in favour of " + keep.ID
+	if st.Reason != "" {
+		reason += ": " + st.Reason
+	}
+	for _, id := range keep.Conflicts {
+		if err := w.Invalidate(id, reason, false); err != nil {
+			return nil, err
+		}
+	}
+	return say("kept %s and invalidated %s", keep.ID, strings.Join(keep.Conflicts, ", ")), nil
+}
+
+func claimTable(as []*cognitive.Assessment) *Result {
+	r := &Result{Columns: []string{"id", "claim", "kind", "confidence", "state", "source", "evidence", "note"}}
+	for _, a := range as {
+		r.row(a.ID, a.String(), a.Kind, round(a.Confidence), stateText(a), a.Source, strings.Join(a.Evidence, "; "), a.Note)
+	}
+	r.Message = plural(len(as), "claim")
+	return r
+}
+
+func stateText(a *cognitive.Assessment) string {
+	if a.Because == "" {
+		return a.State
+	}
+	return a.State + ": " + a.Because
+}
+
+func round(f float64) float64 { return float64(int(f*1000+0.5)) / 1000 }
+
+func plural(n int, what string) string {
+	if n == 1 {
+		return "1 " + what
+	}
+	if stem, ok := strings.CutSuffix(what, "ty"); ok {
+		return fmt.Sprintf("%d %sties", n, stem)
+	}
+	return fmt.Sprintf("%d %ss", n, what)
+}
+
+func (s *Session) read(tx *engine.Tx, st aql.Statement, now time.Time) (*Result, error) {
+	v, err := cognitive.NewView(tx, s.st.branch, now)
+	if err != nil {
+		return nil, err
+	}
+	v.Router = s.db.router
+	trace := func(steps []cognitive.Step) *Result {
+		r := &Result{Columns: []string{"id", "claim", "kind", "confidence", "state", "source", "evidence"}}
+		for _, x := range steps {
+			r.row(strings.Repeat("  ", x.Depth)+x.ID, x.String(), x.Kind, round(x.Confidence), stateText(x.Assessment), x.Source, strings.Join(x.Evidence, "; "))
+		}
+		return r
+	}
+	switch st := st.(type) {
+	case aql.Recall:
+		start := time.Now()
+		got, err := v.Recall(st)
+		if err != nil {
+			return nil, err
+		}
+		s.db.router.Used(cognitive.Route(st), got.Read, time.Since(start))
+		r := claimTable(got.Claims)
+		if st.Budget > 0 {
+			r.Message += fmt.Sprintf(", about %d of %d tokens", got.Tokens, st.Budget)
+		}
+		if got.OverBudget > 0 {
+			r.note("%s left out to stay within the budget", plural(got.OverBudget, "claim"))
+		}
+		if got.Bare > 0 {
+			r.note("%s could not be compared, having no embedding", plural(got.Bare, "claim"))
+		}
+		var states []string
+		for k := range got.Hidden {
+			states = append(states, k)
+		}
+		sort.Strings(states)
+		for _, k := range states {
+			r.note("%s hidden as %s; INCLUDE ALL shows everything", plural(got.Hidden[k], "claim"), k)
+		}
+		return r, nil
+	case aql.Why:
+		if v, err = v.AsOf(st.AsOf); err != nil {
+			return nil, err
+		}
+		steps, err := v.Why(st.ID)
+		if err != nil {
+			return nil, err
+		}
+		r := &Result{Columns: trace(nil).Columns}
+		for _, x := range steps {
+			r.Rows = append(r.Rows, trace([]cognitive.Step{x}).Rows...)
+			for _, p := range x.Records {
+				state, content, err := v.RecordState(p)
+				if err != nil {
+					return nil, err
+				}
+				if state == "" {
+					state = "unchanged"
+				}
+				r.row(strings.Repeat("  ", x.Depth+1)+p.String(), content, "record", nil, state, "", "")
+			}
+		}
+		if st.AsOf != nil && len(r.Rows) > len(steps) {
+			r.note("records keep no history, so they are shown as they are now")
+		}
+		return r, nil
+	case aql.Impact:
+		var steps []cognitive.Step
+		on, below := st.ID, 1 // the claim itself is the first step
+		if st.Record != nil {
+			ref, _, _, _, err := record.Get(tx, *st.Record)
+			if err != nil {
+				return nil, err
+			}
+			on, below = ref.String(), 0
+			steps, err = v.ImpactOfRecords([]aql.RecordRef{ref})
+			if err != nil {
+				return nil, err
+			}
+		} else if steps, err = v.Impact(st.ID); err != nil {
+			return nil, err
+		}
+		r := trace(steps)
+		decisions := 0
+		for _, x := range steps[below:] {
+			if x.Kind == cognitive.Decision {
+				decisions++
+			}
+		}
+		r.Message = fmt.Sprintf("%s on %s, including %s", rests(len(steps)-below), on, plural(decisions, "decision"))
+		return r, nil
+	case aql.History:
+		h, err := v.History(st.ID)
+		if err != nil {
+			return nil, err
+		}
+		if len(h) == 0 {
+			_, err := v.Current(st.ID)
+			return nil, err
+		}
+		r := &Result{Columns: []string{"at", "branch", "agent", "change", "claim", "confidence", "reason"}}
+		for _, x := range h {
+			r.row(x.At.Format(time.RFC3339), x.Branch, x.Agent, x.Op, x.String(), round(x.Conf), x.Reason)
+		}
+		return r, nil
+	}
+	return nil, fmt.Errorf("unhandled statement %T", st)
+}
+
+func rests(n int) string {
+	if n == 1 {
+		return "1 claim rests"
+	}
+	return fmt.Sprintf("%d claims rest", n)
+}
+
+func (s *Session) inspect(tx *engine.Tx, st aql.Inspect, now time.Time) (*Result, error) {
+	v, err := cognitive.NewView(tx, s.st.branch, now)
+	if err != nil {
+		return nil, err
+	}
+	r := &Result{}
+	switch st.What {
+	case "AGENTS":
+		as, err := agent.List(tx)
+		if err != nil {
+			return nil, err
+		}
+		r.Columns = []string{"agent", "sandboxed", "trust"}
+		for _, a := range as {
+			t, _, _, err := v.Trust(cognitive.AgentSource(a.Name))
+			if err != nil {
+				return nil, err
+			}
+			r.row(a.Name, a.Sandboxed, round(t))
+		}
+	case "BRANCHES":
+		bs, err := cognitive.Branches(tx)
+		if err != nil {
+			return nil, err
+		}
+		r.Columns = []string{"branch", "parent", "state", "created by", "created"}
+		for _, b := range bs {
+			r.row(b.Name, b.Parent, b.State, b.Agent, b.At.Format(time.RFC3339))
+		}
+	case "TASKS":
+		ts, err := agent.Tasks(tx)
+		if err != nil {
+			return nil, err
+		}
+		r.Columns = []string{"task", "title", "agent", "state", "times resumed", "checkpoint", "result"}
+		for _, t := range ts {
+			r.row(t.ID, t.Title, t.Agent, t.State, t.Epoch, t.Checkpoint, t.Result)
+		}
+	case "ROUTER":
+		r.Columns = []string{"route", "times used", "read in full", "average ms"}
+		for _, x := range s.db.router.Routes() {
+			r.row(x.Name, x.Uses, x.Items, round(float64(x.Time.Microseconds())/1000/float64(x.Uses)))
+		}
+		relations, embeddings, bytes := s.db.router.Memory()
+		r.Message = fmt.Sprintf("in memory: %s, %s (%.1f MB)", plural(relations, "relation"), plural(embeddings, "embedding"), float64(bytes)/(1<<20))
+		r.note("counted since the database was opened; FIND chooses its own route, which EXPLAIN shows")
+	case "CONFLICTS", "DECISIONS":
+		var as []*cognitive.Assessment
+		err := v.Each("", "", func(a *cognitive.Assessment) error {
+			if st.What == "CONFLICTS" && a.State == cognitive.Disputed || st.What == "DECISIONS" && a.Kind == cognitive.Decision {
+				as = append(as, a)
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		return claimTable(as), nil
+	case "SOURCES":
+		ss, err := v.Sources()
+		if err != nil {
+			return nil, err
+		}
+		r.Columns = []string{"source", "claims", "confirmed", "wrong", "trust"}
+		for _, x := range ss {
+			r.row(x.Name, x.Claims, x.Right, x.Wrong, round(x.Trust))
+		}
+	case "COLLECTIONS":
+		cs, err := record.List(tx)
+		if err != nil {
+			return nil, err
+		}
+		r.Columns = []string{"collection", "fields", "indexes"}
+		for _, c := range cs {
+			var fs []string
+			for _, f := range c.Fields {
+				t := aql.Name(f.Name) + ": " + f.Type
+				if f.PrimaryKey {
+					t += " PRIMARY KEY"
+				}
+				if f.NotNull {
+					t += " NOT NULL"
+				}
+				if f.References != "" {
+					t += " REFERENCES " + aql.Name(f.References)
+					if f.OnRemove != "" {
+						t += " ON REMOVE " + f.OnRemove
+					}
+				}
+				fs = append(fs, t)
+			}
+			var xs []string
+			for _, x := range c.Indexes {
+				if x.Reference {
+					continue // implied by the field
+				}
+				var on []string
+				for _, f := range x.Fields {
+					on = append(on, aql.Name(f))
+				}
+				t := aql.Name(x.Name) + " (" + strings.Join(on, ", ") + ")"
+				if x.Unique {
+					t = "UNIQUE " + t
+				}
+				xs = append(xs, t)
+			}
+			r.row(c.Name, strings.Join(fs, ", "), strings.Join(xs, ", "))
+		}
+	case "GRAPH":
+		return s.inspectGraph(tx)
+	case "ENTITIES":
+		return s.inspectEntities(tx)
+	case "DATABASE":
+		c, err := tx.Check()
+		if err != nil {
+			return nil, err
+		}
+		if err := record.Check(tx); err != nil {
+			return nil, err
+		}
+		return say("storage is intact: %d pages, %d free", c.Pages, c.FreePages), nil
+	case "MERGE":
+		as, cs, err := cognitive.PreviewMerge(tx, st.Name, now)
+		if err != nil {
+			return nil, err
+		}
+		r = claimTable(as)
+		r.Message += " would be merged"
+		for _, c := range cs {
+			r.note("%s conflict: %s", c.Kind, c.Text)
+		}
+	}
+	return r, nil
+}
+
+func (s *Session) branching(tx *engine.Tx, st aql.Statement, now time.Time) (*Result, error) {
+	switch st := st.(type) {
+	case aql.Branch:
+		from := st.From
+		if from == "" {
+			from = s.st.branch
+		}
+		if err := cognitive.CreateBranch(tx, st.Name, from, s.st.agent.Name, now); err != nil {
+			return nil, err
+		}
+		s.st.branch = st.Name
+		return say("created branch %s from %s and switched to it", aql.Name(st.Name), aql.Name(from)), nil
+	case aql.Use:
+		if st.What == "AGENT" {
+			if s.locked && st.Name != s.st.agent.Name {
+				return nil, fmt.Errorf("this session is locked to agent %s", aql.Name(s.st.agent.Name))
+			}
+			a, err := agent.Get(tx, st.Name)
+			if err != nil {
+				return nil, err
+			}
+			s.st.agent = a
+			return say("acting as %s", aql.Name(a.Name)), nil
+		}
+		b, err := cognitive.GetBranch(tx, st.Name)
+		if err != nil {
+			return nil, err
+		}
+		s.st.branch = b.Name
+		r := say("on branch %s", aql.Name(b.Name))
+		if b.State != cognitive.Open {
+			r.note("this branch is %s, so it can only be read", b.State)
+		}
+		return r, nil
+	case aql.Discard:
+		if err := s.mayWrite(tx, st.Name); err != nil {
+			return nil, err
+		}
+		parent, err := cognitive.DiscardBranch(tx, st.Name)
+		if err != nil {
+			return nil, err
+		}
+		if s.st.branch == st.Name {
+			s.st.branch = parent
+		}
+		return say("discarded branch %s; now on %s", aql.Name(st.Name), aql.Name(s.st.branch)), nil
+	case aql.Merge:
+		b, err := cognitive.GetBranch(tx, st.Name)
+		if err != nil {
+			return nil, err
+		}
+		for _, n := range []string{b.Name, b.Parent} {
+			if n == "" {
+				continue
+			}
+			if err := s.mayWrite(tx, n); err != nil {
+				return nil, err
+			}
+		}
+		m, err := cognitive.MergeBranch(tx, st.Name, st.Prefer, s.st.agent.Name, now)
+		if err != nil {
+			return nil, err
+		}
+		if s.st.branch == st.Name {
+			s.st.branch = m.Into
+		}
+		r := say("merged %s from %s into %s; now on %s", plural(len(m.Merged), "claim"), aql.Name(st.Name), aql.Name(m.Into), aql.Name(s.st.branch))
+		if len(m.Skipped) > 0 {
+			r.note("dropped from the branch: %s", strings.Join(m.Skipped, ", "))
+		}
+		if len(m.Superseded) > 0 {
+			r.note("invalidated on %s: %s", aql.Name(m.Into), strings.Join(m.Superseded, ", "))
+		}
+		return r, nil
+	}
+	return nil, fmt.Errorf("unhandled statement %T", st)
+}
+
+func (s *Session) agents(tx *engine.Tx, st aql.Statement, now time.Time) (*Result, error) {
+	me := s.st.agent.Name
+	switch st := st.(type) {
+	case aql.Register:
+		if err := s.notSandboxed("register agents"); err != nil {
+			return nil, err
+		}
+		if err := agent.Register(tx, st.Name, st.Sandboxed, now); err != nil {
+			return nil, err
+		}
+		return say("registered agent %s", aql.Name(st.Name)), nil
+	case aql.Assign:
+		if err := s.notSandboxed("assign tasks"); err != nil {
+			return nil, err
+		}
+		t, err := agent.Assign(tx, st.Title, st.Agent, now)
+		if err != nil {
+			return nil, err
+		}
+		return say("assigned %s to %s", t.ID, aql.Name(t.Agent)), nil
+	case aql.Resume:
+		t, err := agent.Resume(tx, st.Task, me, now)
+		if err != nil {
+			return nil, err
+		}
+		s.st.epochs[t.ID] = t.Epoch
+		r := &Result{Message: fmt.Sprintf("resumed %s (attempt %d): %s", t.ID, t.Epoch, t.Title), Columns: []string{"checkpoint"}}
+		if t.Checkpoint == "" {
+			r.note("there is no checkpoint yet, so start from the beginning")
+		} else {
+			r.row(t.Checkpoint)
+		}
+		return r, nil
+	case aql.Checkpoint:
+		if err := agent.Report(tx, st.Task, me, s.st.epochs[st.Task], st.State, false, now); err != nil {
+			return nil, err
+		}
+		return say("saved checkpoint for %s", st.Task), nil
+	case aql.Complete:
+		if err := agent.Report(tx, st.Task, me, s.st.epochs[st.Task], st.Result, true, now); err != nil {
+			return nil, err
+		}
+		return say("completed %s", st.Task), nil
+	}
+	return nil, fmt.Errorf("unhandled statement %T", st)
+}
+
+func (s *Session) records(tx *engine.Tx, st aql.Statement, now time.Time) (*Result, error) {
+	if q, ok := st.(aql.Find); ok {
+		fields, rows, err := record.Find(tx, q)
+		if err != nil {
+			return nil, err
+		}
+		return &Result{Columns: fields, Rows: rows, Message: plural(len(rows), "record")}, nil
+	}
+	if err := s.notSandboxed("change records"); err != nil {
+		return nil, err
+	}
+	if s.st.branch != cognitive.Main {
+		return nil, errors.New("records are not branched yet, so they can be changed only from main; USE BRANCH main first")
+	}
+	switch st := st.(type) {
+	case aql.CreateCollection:
+		return say("created collection %s", aql.Name(st.Name)), record.Create(tx, st)
+	case aql.DropCollection:
+		return say("dropped collection %s", aql.Name(st.Name)), record.Drop(tx, st.Name)
+	case aql.CreateIndex:
+		return say("created index %s on %s", aql.Name(st.Name), aql.Name(st.Collection)), record.CreateIndex(tx, st)
+	case aql.DropIndex:
+		return say("dropped index %s on %s", aql.Name(st.Name), aql.Name(st.Collection)), record.DropIndex(tx, st)
+	case aql.Insert:
+		n, err := record.Insert(tx, st)
+		return &Result{Message: "inserted " + plural(n, "record")}, err
+	case aql.Update:
+		refs, err := record.Update(tx, st)
+		if err != nil {
+			return nil, err
+		}
+		r := say("updated %s", plural(len(refs), "record"))
+		return r, s.noteStale(tx, r, refs, now)
+	case aql.Remove:
+		x, err := record.Remove(tx, st)
+		if err != nil {
+			return nil, err
+		}
+		r := say("removed %s", plural(x.Matched, "record"))
+		if x.Cascaded > 0 {
+			r.note("also removed %s that referred to them", plural(x.Cascaded, "record"))
+		}
+		if x.Cleared > 0 {
+			r.note("cleared the reference in %s", plural(x.Cleared, "record"))
+		}
+		return r, s.noteStale(tx, r, x.Changed, now)
+	}
+	return nil, fmt.Errorf("unhandled statement %T", st)
+}
