@@ -1,66 +1,404 @@
 # AUREX
 
-A database for AI agents. It stores what agents believe together with the evidence and
-reasoning behind it, and notices when that reasoning no longer holds.
+**A database for AI agents.** Most databases store what was written. AUREX also tracks
+*why it was believed, and whether it still can be*.
 
-- **Knowledge with evidence:** claims have a source, a confidence and premises. When a
-  premise changes, everything that rests on it is marked stale.
-- **Branches:** agents work in isolation, then merge with checks for contradictions.
-- **Resumable tasks:** checkpoints are saved together with what was learned.
-- **Typed records:** collections with schemas, references, indexes and totals.
-- **MCP server** built in, for connecting AI agents.
+An agent saves a conclusion along with the evidence and reasoning behind it. If a figure
+it relied on changes later, AUREX marks the conclusion, and every decision built on it, as
+stale. No agent has to remember to check.
 
-**This is an early preview.** The file format may still change. There are no logins,
-encryption or network access yet: clients connect through a socket file in the volume.
+> **Early preview.** The file format may still change, so keep backups. There are no logins,
+> encryption or network access yet, and it runs on one machine.
 
-## Start
+## What it does
+
+| | |
+|---|---|
+| **Knowledge with evidence** | Claims have a kind, source, confidence, evidence and period of validity |
+| **Automatic staleness** | When a claim or record changes, everything that rests on it is marked |
+| **Explanations** | `WHY` shows what a claim rests on, and `IMPACT` what rests on it |
+| **Looking back** | `AS OF` shows what was known at a time, or when a decision was made |
+| **Contradictions** | Two different values for the same thing are marked as disputed |
+| **Trust** | Sources lose trust when their claims prove wrong |
+| **Branches** | Try ideas in isolation, then merge with checks for conflicts |
+| **Tasks** | Checkpoints saved in one step with what was learned, so work can resume |
+| **Typed records** | Collections with schemas, references, indexes, totals and `EXPLAIN` |
+| **Search** | By words, by meaning (with your own embeddings), or both |
+| **Relations** | Follow connections between things, and find paths |
+| **Durable** | Crash-safe transactions, tested by simulating a power cut at every disk operation |
+
+One small program written in Go, with no other dependencies. You query it in **AQL**, its
+own language.
+
+**A good fit for** agent memory, research assistants, and local tools that must explain their
+conclusions. **Use something else for** access over a network, several servers, SQL tools, or
+data that must be encrypted.
+
+## Quick start
 
 ```sh
 docker run -d --name mydb --restart unless-stopped -v mydb:/data sahil0012/aurex
 docker exec -it mydb aurex-cli -db /data
 ```
 
-Then, in the shell:
+The second command opens a shell. End statements with `;`, type `HELP;` for the language and
+`exit` to leave. To run one statement without the shell:
 
-```
-REMEMBER acme.revenue = 12 SOURCE "annual report";
-REMEMBER acme.outlook = "good" DERIVED FROM k1;
-REVISE k1 TO 7 BECAUSE "restated";
-RECALL acme INCLUDE STALE;
+```sh
+docker exec mydb aurex-cli -db /data -c 'INSPECT DATABASE'
 ```
 
-The outlook is now marked stale, because what it was based on changed. Type `HELP;` for
-the language.
+## Tutorial
+
+Run these in order in the shell, on a new database. Claims get ids such as `k1`. Numbers can
+be skipped, so if yours differ, use the ones that AUREX prints.
+
+### 1. Save knowledge
+
+A claim is a subject, an attribute and a value. A `FACT` needs evidence. A claim can be
+derived from others, and a decision rests on claims.
+
+```sql
+REMEMBER acme.revenue_growth = 0.20 AS FACT SOURCE "annual report" EVIDENCE "p. 12";
+REMEMBER acme.market = "expanding" DERIVED FROM k1 CONFIDENCE 0.8;
+DECIDE "Enter the Acme market" BECAUSE k2;
+RECALL acme;
+```
+
+```text
+remembered k1: acme.revenue_growth = 0.2 (fact, confidence 0.95)
+remembered k2: acme.market = "expanding" (inference, confidence 0.76)
+recorded k3: DECISION "Enter the Acme market" (decision, confidence 0.76)
+ID  CLAIM                      KIND       CONFIDENCE  STATE   SOURCE         EVIDENCE
+k1  acme.revenue_growth = 0.2  fact       0.95        active  annual report  p. 12
+k2  acme.market = "expanding"  inference  0.76        active  agent:user
+2 claims
+```
+
+The confidence of `k2` is 0.8 × 0.95: a conclusion is never surer than what it rests on.
+
+### 2. Change a fact, and see what falls
+
+```sql
+REVISE k1 TO 0.05 BECAUSE "restated accounts";
+WHY k3;
+```
+
+```text
+revised k1: acme.revenue_growth = 0.05 (fact, confidence 0.95)
+note: now stale: k2, k3
+ID      CLAIM                             KIND       CONFIDENCE  STATE                  SOURCE         EVIDENCE
+k3      DECISION "Enter the Acme market"  decision   0.76        stale: k2 is stale     agent:user
+  k2    acme.market = "expanding"         inference  0.76        stale: k1 was revised  agent:user
+    k1  acme.revenue_growth = 0.05        fact       0.95        active                 annual report  p. 12
+```
+
+What was believed when the decision was made?
+
+```sql
+RECALL acme.revenue_growth AS OF k3;
+```
+
+```text
+ID  CLAIM                      KIND  CONFIDENCE  STATE   SOURCE         EVIDENCE
+k1  acme.revenue_growth = 0.2  fact  0.95        active  annual report  p. 12
+1 claim
+```
+
+`HISTORY k1;` lists every version. Once you have checked a stale claim, `VALIDATE k2;` accepts
+it again.
+
+### 3. Settle a contradiction
+
+```sql
+REMEMBER acme.ceo = "J. Doe" SOURCE "website" CONFIDENCE 0.6;
+REMEMBER acme.ceo = "R. Roe" SOURCE "press release" CONFIDENCE 0.9;
+INSPECT CONFLICTS;
+```
+
+```text
+remembered k5: acme.ceo = "J. Doe" (observation, confidence 0.60)
+remembered k6: acme.ceo = "R. Roe" (observation, confidence 0.90)
+note: k6 is disputed: contradicted by k5
+ID  CLAIM                KIND         CONFIDENCE  STATE                         SOURCE
+k5  acme.ceo = "J. Doe"  observation  0.6         disputed: contradicted by k6  website
+k6  acme.ceo = "R. Roe"  observation  0.9         disputed: contradicted by k5  press release
+2 claims
+```
+
+```sql
+RECONCILE acme.ceo PREFER k6 BECAUSE "newer";
+```
+
+Use `HAS` instead of `=` when many values can be true at once:
+`REMEMBER acme.product HAS "anvils";`
+
+### 4. Search
+
+By words, and by conditions:
+
+```sql
+RECALL * MATCHING "press ceo" LIMIT 5;
+RECALL * WHERE confidence >= 0.5 AND source = "press release";
+```
+
+By meaning. AUREX compares embeddings but does not make them, so use a model of your choice.
+These have three numbers to keep the example short; real ones have hundreds:
+
+```sql
+REMEMBER acme.mood = "customers are leaving" EMBEDDING [0.9, 0.1, 0.0];
+REMEMBER bolt.mood = "customers are happy" EMBEDDING [0.1, 0.9, 0.0];
+RECALL * NEAR [0.8, 0.2, 0.0] LIMIT 1;
+```
+
+```text
+remembered k8: acme.mood = "customers are leaving" (observation, confidence 0.80)
+remembered k9: bolt.mood = "customers are happy" (observation, confidence 0.80)
+ID  CLAIM                                KIND         CONFIDENCE  STATE   SOURCE
+k8  acme.mood = "customers are leaving"  observation  0.8         active  agent:user
+1 claim
+note: 5 claims could not be compared, having no embedding
+```
+
+### 5. Records
+
+For ordinary data, create collections with a schema:
+
+```sql
+CREATE COLLECTION customers WITH SCHEMA {
+  id: INT PRIMARY KEY, name: TEXT NOT NULL, region: TEXT, tier: INT };
+CREATE COLLECTION orders WITH SCHEMA {
+  id: INT PRIMARY KEY, customer: INT REFERENCES customers ON REMOVE CASCADE,
+  total: INT, paid: BOOL };
+
+INSERT INTO customers
+  { id: 1, name: "Acme", region: "EU", tier: 1 },
+  { id: 2, name: "Bolt", region: "US", tier: 2 },
+  { id: 3, name: "Core", region: "EU", tier: 2 };
+INSERT INTO orders
+  { id: 100, customer: 1, total: 250, paid: TRUE },
+  { id: 101, customer: 1, total: 400, paid: TRUE },
+  { id: 102, customer: 2, total: 90, paid: FALSE },
+  { id: 103, customer: 3, total: 700, paid: TRUE };
+
+UPDATE orders SET paid = TRUE WHERE id = 102;
+```
+
+Follow a reference with a dot, instead of writing a join:
+
+```sql
+FIND id, customer.name, total IN orders
+  WHERE customer.region = "EU" ORDER BY total DESC;
+```
+
+```text
+ID   CUSTOMER.NAME  TOTAL
+103  Core           700
+101  Acme           400
+100  Acme           250
+3 records
+```
+
+Totals and groups:
+
+```sql
+FIND customer.name, COUNT(*) AS orders, SUM(total) AS sales IN orders
+  GROUP BY customer.name HAVING sales > 100 ORDER BY sales DESC;
+```
+
+```text
+CUSTOMER.NAME  ORDERS  SALES
+Core           1       700
+Acme           2       650
+2 records
+```
+
+### 6. Indexes and EXPLAIN
+
+```sql
+CREATE INDEX by_region ON customers (region);
+EXPLAIN FIND RECORDS IN customers WHERE region = "EU";
+```
+
+```text
+created index by_region on customers
+STEP                                                      ESTIMATED
+1. look up customers by index by_region: region = "EU"    2
+2. read those records, keeping those where region = "EU"
+```
+
+`EXPLAIN ANALYZE` also runs the query and times each step. If an index would help, it suggests
+one.
+
+### 7. Knowledge that rests on records
+
+```sql
+REMEMBER acme.health = "good" DERIVED FROM customers(1);
+UPDATE customers SET tier = 3 WHERE id = 1;
+```
+
+```text
+remembered k10: acme.health = "good" (inference, confidence 0.60)
+updated 1 record
+note: now stale: k10
+```
+
+### 8. Branches
+
+Try an idea without touching what others see:
+
+```sql
+BRANCH what_if;
+REMEMBER bolt.plan = "expand to the EU" AS HYPOTHESIS;
+INSPECT MERGE what_if;
+MERGE what_if;
+```
+
+A merge stops, changing nothing, if the two sides contradict each other, or if the branch
+reasoned from something that has since changed. `DISCARD BRANCH name;` drops a branch.
+
+### 9. Tasks that survive a crash
+
+```sql
+ASSIGN TASK "Read the Acme filings" TO user;
+```
+
+```text
+assigned t14 to user
+```
+
+Use the id it prints:
+
+```sql
+RESUME t14;
+BEGIN;
+REMEMBER acme.staff = 1200 SOURCE "filing, page 9";
+CHECKPOINT t14 STATE "finished page 9";
+COMMIT;
+```
+
+The finding and the progress are saved together or not at all. After a crash, `RESUME` returns
+the last checkpoint and shuts out the earlier worker. Finish with
+`COMPLETE t14 RESULT "done";`.
+
+### 10. Relations
+
+```sql
+CONNECT acme TO bolt AS supplies;
+CONNECT bolt TO core AS supplies;
+TRACE FROM acme VIA supplies DEPTH 2;
+PATH FROM acme TO core;
+```
+
+The [AQL reference](https://github.com/sahil0017/aurex/blob/main/docs/aql.md) has everything
+else.
+
+## Benchmark
+
+AUREX against SQLite 3.54.1, holding the same data and answering the same questions, with every
+commit synced to disk. Median times on an Apple M1 with 8 GB of memory, run directly on macOS and
+not in Docker. **Bold** is better by more than 10%.
+
+| Operation | AUREX | SQLite |
+|---|---|---|
+| Find an order by primary key | **0.003 ms** | 0.005 ms |
+| Find 10 orders by an indexed field | **0.011 ms** | 0.017 ms |
+| Find 10 orders by the customer's name (join) | 0.013 ms | **0.011 ms** |
+| Search 20,000 orders without an index | **0.75 ms** | 0.93 ms |
+| Total of 20,000 orders | 1.08 ms | 0.99 ms |
+| Count and total for each of 2,000 customers | **2.8 ms** | 7.3 ms |
+| Follow relations 3 deep | **0.022 ms** | 0.043 ms |
+| Text search, 1 match | **0.008 ms** | 0.060 ms |
+| Text search, best 10 of 100 matches | **0.15 ms** | 0.19 ms |
+| Insert or update one order | 4.0 ms | 4.0 ms |
+| 50 writers at once | **4,791/s** | 195/s |
+| Load 20,000 orders | 116,000/s | 122,000/s |
+| Load 10,000 claims (SQLite: rows in a text index) | 87,000/s | **119,000/s** |
+| Size on disk, in use | 16.9 MB | **8.8 MB** |
+| Size on disk, closed | 7.6 MB | **2.4 MB** |
+
+**In short:** AUREX is quicker at most lookups, at grouping and text search, and much quicker with
+many writers. SQLite loads claims faster and takes about a third of the space.
+
+Read these with care:
+
+- SQLite's times include about 0.002 ms of Python per call. Without it, the two are level on the
+  primary key, and SQLite is further ahead on the join.
+- SQLite's 50 writers are Python threads that wait and retry, while AUREX shares one disk sync
+  between waiting writers.
+- A claim is versioned and judged as well as stored, so it costs more than a text row.
+- This is one laptop and a small set of data that fits in memory. SQLite is also far more mature.
+
+To run it yourself, with Go and Python 3 installed, get the source and run `go run ./bench`.
 
 ## Connect your app
 
-Mount the same volume in your app's container, and use the
-[Python or Node client](https://github.com/sahil0017/aurex/blob/main/docs/connecting.md):
+Mount the same volume in your app's container, and copy in the one-file
+[Python](https://github.com/sahil0017/aurex/blob/main/clients/python/aurex.py) or
+[Node](https://github.com/sahil0017/aurex/blob/main/clients/node/aurex.mjs) client:
 
 ```sh
 docker run -v mydb:/data myapp
 ```
 
-The app must run as root or user id 1000. Use a named volume, as above: a folder on a Mac
-does not work, and programs outside Docker on a Mac cannot connect.
+```python
+import aurex
+
+with aurex.connect("/data") as db:
+    db.execute("REMEMBER $1.ceo = $2 SOURCE $3", "acme", "R. Roe", "press release")
+    big = db.rows("FIND id, total IN orders WHERE total > $1", 300)   # list of dicts
+```
+
+Pass values as `$1` parameters, and never join them into the text. For Go and other languages,
+see [Using AUREX in your projects](https://github.com/sahil0017/aurex/blob/main/docs/connecting.md).
+
+- Your app must run as root or user id 1000.
+- Use a named volume, as above. A folder on a Mac does not work.
+- Programs outside Docker on a Mac cannot connect to a database inside it.
 
 ## Connect an AI agent
+
+AUREX has an MCP server built in. Register an agent, then give your MCP client the second
+command:
 
 ```sh
 docker exec mydb aurex-cli -db /data -c 'REGISTER AGENT researcher SANDBOXED'
 docker exec -i mydb aurex-cli -db /data -agent researcher mcp
 ```
 
-The second command is the one to give your MCP client.
+For Claude Code:
 
-## Tags
+```sh
+claude mcp add aurex -- docker exec -i mydb aurex-cli -db /data -agent researcher mcp
+```
 
-`latest`, and one for each version, such as `0.1.0`. Both are for `amd64` and `arm64`. The
-same images are at `ghcr.io/sahil0017/aurex`.
+A sandboxed agent can read everything, but can change only branches that it created. You review
+and merge its work.
 
-## More
+## Backups
 
-[Source and documentation](https://github.com/sahil0017/aurex) ·
-[AQL reference](https://github.com/sahil0017/aurex/blob/main/docs/aql.md) ·
-[Report a problem](https://github.com/sahil0017/aurex/issues) ·
-Apache 2.0 license
+```sh
+docker stop mydb
+docker run --rm -v mydb:/data:ro alpine:3 tar czf - -C /data . > mydb.tgz
+docker start mydb
+```
+
+`docker volume rm mydb` deletes the data.
+
+## Limits
+
+- One machine, with one process holding the database. Others connect through it.
+- No SQL, general joins, logins, encryption or network port.
+- Agent names are not checked: sandboxing prevents mistakes, and is not security.
+- Searching by meaning needs embeddings from your own model.
+- One write transaction runs at a time, though waiting writers share disk syncs.
+
+## Tags and links
+
+`latest`, and one tag for each version, such as `0.1.0`, for `amd64` and `arm64`. The same images
+are at `ghcr.io/sahil0017/aurex`.
+
+[Source](https://github.com/sahil0017/aurex) ·
+[Ideas behind it](https://github.com/sahil0017/aurex/blob/main/docs/agentic.md) ·
+[Roadmap](https://github.com/sahil0017/aurex/blob/main/docs/roadmap.md) ·
+[Report a problem](https://github.com/sahil0017/aurex/issues) · Apache 2.0 license

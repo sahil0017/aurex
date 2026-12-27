@@ -102,6 +102,7 @@ go run ./bench               # compared with SQLite, about a minute
 ## Documentation
 
 - [Knowledge, branches and tasks](docs/agentic.md): the ideas, with an example
+- [Tutorial](docs/dockerhub.md#tutorial): AQL in ten steps
 - [AQL reference](docs/aql.md)
 - [The macOS app](docs/macos-app.md)
 - [Architecture](docs/ARCHITECTURE.md): how it works and what it guarantees
