@@ -38,9 +38,11 @@ network server, authentication, encryption or clustering yet; see the
 With Docker:
 
 ```sh
-docker run -d --name mydb -v mydb:/data ghcr.io/sahil0017/aurex
+docker run -d --name mydb -v mydb:/data sahil0012/aurex
 docker exec -it mydb aurex-cli -db /data    # shell; type HELP; for the language
 ```
+
+The same image is at `ghcr.io/sahil0017/aurex`.
 
 From source:
 

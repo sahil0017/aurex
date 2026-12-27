@@ -29,3 +29,22 @@ jobs:
           version=${VERSION#v}
           docker buildx imagetools create -t "$TO:$version" "$FROM:$version"
           docker buildx imagetools create -t "$TO:latest" "$FROM:latest"
+  # Shows docs/dockerhub.md on the Docker Hub page.
+  page:
+    needs: copy
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - env:
+          TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          jwt=$(jq -n '{identifier: "sahil0012", secret: env.TOKEN}' |
+            curl -fsS --json @- https://hub.docker.com/v2/auth/token | jq -r .access_token)
+          echo "::add-mask::$jwt"
+          jq -n --rawfile page docs/dockerhub.md \
+            '{description: "A database for AI agents: claims with evidence, branches and resumable tasks", full_description: $page}' |
+            curl -sS --fail-with-body -X PATCH --json @- -H "Authorization: Bearer $jwt" \
+              -o reply.json https://hub.docker.com/v2/repositories/sahil0012/aurex/ ||
+            { echo "::error::Docker Hub refused the page. The token may need Read, Write & Delete access"; cat reply.json; exit 1; }
