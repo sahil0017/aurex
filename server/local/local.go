@@ -90,10 +90,13 @@ type Server struct {
 	network   net.Listener  // or nil
 	strangers chan struct{} // holds a token for each client logging in
 
-	mu     sync.Mutex
-	closed bool
-	conns  map[net.Conn]bool
-	wg     sync.WaitGroup
+	mu       sync.Mutex
+	closed   bool
+	finished chan struct{} // closed at the end of Close
+	conns    map[net.Conn]bool
+	wg       sync.WaitGroup
+	unused   *time.Timer // or nil; runs while there are no clients
+	idle     time.Duration
 }
 
 // Listen creates the socket. The caller must have the database open: its lock
@@ -119,7 +122,7 @@ func Listen(db *aurex.DB, dir string) (*Server, error) {
 	if err != nil {
 		return nil, errors.Join(err, l.Close(), os.Remove(tmp))
 	}
-	return &Server{IdleTransaction: 30 * time.Second, db: db, l: l, path: path, conns: map[net.Conn]bool{}}, nil
+	return &Server{IdleTransaction: 30 * time.Second, db: db, l: l, path: path, finished: make(chan struct{}), conns: map[net.Conn]bool{}}, nil
 }
 
 // Serve accepts clients until Close.
@@ -153,6 +156,9 @@ func (s *Server) accept(l net.Listener, serve func(net.Conn)) error {
 			return err
 		}
 		s.conns[c] = true
+		if s.unused != nil {
+			s.unused.Stop()
+		}
 		s.wg.Add(1)
 		s.mu.Unlock()
 		go func() {
@@ -160,20 +166,45 @@ func (s *Server) accept(l net.Listener, serve func(net.Conn)) error {
 			serve(c)
 			s.mu.Lock()
 			delete(s.conns, c)
+			if s.unused != nil && len(s.conns) == 0 {
+				s.unused.Reset(s.idle)
+			}
 			s.mu.Unlock()
 		}()
 	}
 }
 
+// CloseUnused closes the server once it has had no clients for a time. Call it before Serve,
+// which then returns.
+func (s *Server) CloseUnused(after time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.idle = after
+	s.unused = time.AfterFunc(after, func() { s.close(true) })
+}
+
 // Close disconnects everyone, rolling back their open transactions, and returns
 // when running statements have finished. It does not close the database.
-func (s *Server) Close() error {
+func (s *Server) Close() error { return s.close(false) }
+
+func (s *Server) close(ifUnused bool) error {
 	s.mu.Lock()
 	if s.closed {
+		s.mu.Unlock()
+		// The caller may close the database next. Another server could then put its socket
+		// where this one is about to remove its own.
+		<-s.finished
+		return nil
+	}
+	if ifUnused && len(s.conns) > 0 { // one came as the time ran out
 		s.mu.Unlock()
 		return nil
 	}
 	s.closed = true
+	defer close(s.finished)
+	if s.unused != nil {
+		s.unused.Stop()
+	}
 	for c := range s.conns {
 		c.Close()
 	}
@@ -298,6 +329,8 @@ type Client struct {
 	err  error // set once the connection is unusable
 }
 
+var errLost = errors.New("lost the connection to the server, so these statements may or may not have been saved")
+
 // ErrNoServer means that no server is running for the database.
 var ErrNoServer = errors.New("no server is running")
 
@@ -319,6 +352,9 @@ func DialTenant(dir, tenant, agent string, locked bool) (*Client, error) {
 		return nil, ErrNoServer
 	}
 	k, err := newClient(c, hello{Agent: agent, Locked: locked, Tenant: tenant})
+	if errors.Is(err, errLost) { // it was stopping, and has run nothing
+		return nil, ErrNoServer
+	}
 	if err == nil && k.Tenant() != tenant { // an earlier version, which knows no tenants
 		k.Close()
 		return nil, errors.New("the server is an earlier version, without tenants; restart it with this one")
@@ -353,7 +389,7 @@ func (k *Client) send(v any) ([]*aurex.Result, error) {
 		}
 		k.err = errors.New("the connection to the server was lost earlier; start again")
 		k.last.InTransaction = false
-		return nil, fmt.Errorf("lost the connection to the server, so these statements may or may not have been saved: %w", err)
+		return nil, fmt.Errorf("%w: %w", errLost, err)
 	}
 	k.last = r
 	if r.Error != "" {
@@ -369,6 +405,32 @@ func (k *Client) Exec(text string, args ...any) ([]*aurex.Result, error) {
 		return nil, err
 	}
 	return k.send(request{AQL: text, Args: values})
+}
+
+// Pipe sends the requests in one stream and writes the replies to another, a line of JSON for
+// each, until the requests end and are all answered. Use the client for nothing else.
+func (k *Client) Pipe(requests io.Reader, replies io.Writer) error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	from := bufio.NewReader(io.MultiReader(k.r.Buffered(), k.c))
+	if _, err := from.ReadByte(); err != nil { // the end of the line that answered the login
+		return err
+	}
+	ended := make(chan struct{})
+	go func() {
+		// If the server is gone, so are the replies.
+		if _, err := io.Copy(k.c, requests); err == nil {
+			close(ended)
+			k.c.(interface{ CloseWrite() error }).CloseWrite()
+		}
+	}()
+	_, err := io.Copy(replies, from)
+	select {
+	case <-ended:
+		return err
+	default:
+		return errors.Join(errLost, err)
+	}
 }
 
 func (k *Client) Agent() string       { k.mu.Lock(); defer k.mu.Unlock(); return k.last.Agent }

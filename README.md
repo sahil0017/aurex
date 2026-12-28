@@ -72,8 +72,8 @@ On macOS there is also an [app](docs/macos-app.md):
 ui/macos/build.sh && open ui/macos/build/AUREX.app
 ```
 
-To use it from Python, Node, Go or Docker, see
-[Using AUREX in your projects](docs/connecting.md).
+To use it from Python, Node, Go, Docker or [any other language](docs/connecting.md#any-other-language),
+see [Using AUREX in your projects](docs/connecting.md).
 
 To connect an AI agent, see
 [Connecting an AI agent](docs/agentic.md#connecting-an-ai-agent).

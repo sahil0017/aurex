@@ -4,7 +4,7 @@ This describes the code as it is. See the [roadmap](roadmap.md) for what is plan
 
 | Package | Responsibility |
 |---|---|
-| `cmd/aurex-cli` | AQL shell; starts the MCP server and the local server |
+| `cmd/aurex-cli` | AQL shell; starts the MCP server and the local server, and connects programs in any language with `pipe` |
 | `server/local` | Shares one open database with other processes over a socket |
 | `server/web` | The page for a browser on the same computer, and the HTTP requests behind it |
 | `clients` | Python and Node clients for the local server |
@@ -144,7 +144,7 @@ returned `ErrFailed` may turn out to have been saved or not.
 | Value | 64 MiB |
 | Transaction | 16,384 changed pages in memory, configurable; the rest wait on disk, which needs room for them |
 | Recovery | Reads the log twice; keeps in memory only where each page is |
-| Processes | One opens the database, enforced by a lock file; others connect through `aurex-cli serve` |
+| Processes | One opens the database, enforced by a lock file; others connect through a server, which `aurex-cli serve` runs, and `start` and `pipe` run in the background |
 
 Other known limitations:
 

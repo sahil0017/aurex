@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"strings"
 	"syscall"
 	"text/tabwriter"
+	"time"
 
 	"github.com/sahil0017/aurex"
 	"github.com/sahil0017/aurex/agent"
@@ -27,11 +29,13 @@ import (
 	"github.com/sahil0017/aurex/server/web"
 )
 
-const usage = `usage: aurex-cli -db DIR [options] [-c AQL | mcp | serve | backup FOLDER | compact]
+const usage = `usage: aurex-cli -db DIR [options] [-c AQL | mcp | pipe | start | serve | backup FOLDER | compact]
 
   aurex-cli -db DIR                    interactive AQL shell, or run AQL from a pipe
   aurex-cli -db DIR -c "RECALL *"      run AQL and exit
   aurex-cli -db DIR -agent NAME mcp    serve an AI agent over MCP on stdin/stdout
+  aurex-cli -db DIR pipe               serve a program in any language on stdin/stdout
+  aurex-cli -db DIR start              share the database in the background while it is used
   aurex-cli -db DIR serve              share the database until stopped with Ctrl-C
   aurex-cli -db DIR backup FOLDER      copy the database, even while it is used
   aurex-cli -db DIR compact            make the file as small as it can be, while not in use
@@ -39,6 +43,11 @@ const usage = `usage: aurex-cli -db DIR [options] [-c AQL | mcp | serve | backup
 
 Only one process can open a database. While "serve" is running, the other forms
 connect to it instead, so any number can be used at once.
+
+"pipe" reads a request on each line, such as {"AQL":"RECALL $1","Args":{"1":"acme"}}, and
+writes a line of JSON in reply to each. It uses the server that is running, or else does what
+"start" does. That server stops when nothing has used it for a minute, or for the time given
+with -idle, such as -idle 10m. "serve" has no such limit unless it is given.
 
 With "serve", -listen ADDRESS also serves other computers and containers, for example
 -listen :7878. They log in with a token, made with CREATE TOKEN FOR agent, and connect
@@ -72,6 +81,7 @@ func main() {
 	keyFile := flag.String("key-file", os.Getenv("AUREX_KEY_FILE"), "file holding the encryption key")
 	newKeyFile := flag.String("new-key-file", "", "with backup, file holding the key for the copy")
 	attached := flag.Bool("attached", false, "with serve, stop when standard input closes")
+	idle := flag.Duration("idle", 0, "with serve, start or pipe, stop the server when unused for this long")
 	flag.Usage = func() { fmt.Fprint(os.Stderr, usage) }
 	flag.Parse()
 	mode, target := flag.Arg(0), flag.Arg(1)
@@ -87,16 +97,23 @@ func main() {
 	}
 	remote := local.IsAddress(*dir)
 	if *dir == "" || *cache < 1 || flag.NArg() > 2 || (target != "") != (mode == "backup") || mode != "" && *code != "" ||
-		mode != "" && mode != "mcp" && mode != "serve" && mode != "backup" && mode != "compact" ||
-		mode == "mcp" && *name == "" && !remote || remote && (mode == "serve" || mode == "backup" || mode == "compact" || *name != "") ||
-		mode != "serve" && (*listen != "" || *page != "") || mode != "backup" && *newKeyFile != "" || (mode == "serve" || mode == "compact") && *name != "" ||
-		mode != "serve" && *attached || *tenant != "" && (remote || mode != "" && mode != "mcp") {
+		mode != "" && mode != "mcp" && mode != "pipe" && mode != "start" && mode != "serve" && mode != "backup" && mode != "compact" ||
+		mode == "mcp" && *name == "" && !remote || remote && (mode == "serve" || mode == "start" || mode == "backup" || mode == "compact" || *name != "") ||
+		mode != "serve" && (*listen != "" || *page != "") || mode != "backup" && *newKeyFile != "" || (mode == "serve" || mode == "start" || mode == "compact") && *name != "" ||
+		mode != "serve" && *attached || *tenant != "" && (remote || mode != "" && mode != "mcp" && mode != "pipe") ||
+		*idle < 0 || *idle > 0 && (remote || *listen != "" || *page != "" || mode != "serve" && mode != "start" && mode != "pipe") {
 		flag.Usage()
 		os.Exit(2)
 	}
-	o := options{*dir, *tenant, *name, *code, mode, target, *listen, *page, *keyFile, *newKeyFile, *cache, *attached}
+	o := options{*dir, *tenant, *name, *code, mode, target, *listen, *page, *keyFile, *newKeyFile, *cache, *attached, *idle}
 	if err := o.run(); err != nil {
+		if mode == "pipe" { // where the program is looking
+			json.NewEncoder(os.Stdout).Encode(map[string]any{"Results": nil, "Error": err.Error()})
+		}
 		fmt.Fprintln(os.Stderr, "error:", err)
+		if errors.As(err, new(inUse)) {
+			os.Exit(exitInUse)
+		}
 		os.Exit(1)
 	}
 }
@@ -116,6 +133,7 @@ type options struct {
 	listen, web, keyFile, newKeyFile      string
 	cache                                 int
 	attached                              bool
+	idle                                  time.Duration
 }
 
 func keygen(path string) error {
@@ -155,6 +173,9 @@ func (o options) run() error {
 			return err
 		}
 		defer k.Close()
+		if mode == "pipe" {
+			return k.Pipe(os.Stdin, os.Stdout)
+		}
 		return use(k, code, mode)
 	}
 	if mode == "backup" {
@@ -179,6 +200,17 @@ func (o options) run() error {
 	if !locked {
 		name = agent.Default
 	}
+	if mode == "start" || mode == "pipe" {
+		k, err := o.connect(name, locked)
+		if err != nil {
+			return err
+		}
+		defer k.Close()
+		if mode == "start" {
+			return nil
+		}
+		return k.Pipe(os.Stdin, os.Stdout)
+	}
 	if mode != "serve" && o.newKeyFile == "" {
 		k, err := local.DialTenant(dir, o.tenant, name, locked)
 		if err == nil {
@@ -199,15 +231,15 @@ func (o options) run() error {
 			if o.newKeyFile != "" {
 				return errors.New("stop the server first, to make a copy with another key")
 			}
-			return errors.New("a server is already running for this database")
+			return inUse{errors.New("a server is already running for this database")}
 		}
-		return fmt.Errorf("%w\nto share it, stop that process and run: aurex-cli -db DIR serve", err)
+		return inUse{fmt.Errorf("%w\nto share it, stop that process and run: aurex-cli -db DIR serve", err)}
 	}
 	if err != nil {
 		return err
 	}
 	if mode == "serve" {
-		return errors.Join(serve(db, dir, o.listen, o.web, o.attached), db.Close())
+		return errors.Join(serve(db, dir, o.listen, o.web, o.attached, o.idle), db.Close())
 	}
 	if o.newKeyFile != "" {
 		key, err := readKey(o.newKeyFile)
@@ -247,7 +279,7 @@ func compact(dir string, opts aurex.Options) error {
 	return err
 }
 
-func serve(db *aurex.DB, dir, listen, page string, attached bool) error {
+func serve(db *aurex.DB, dir, listen, page string, attached bool, idle time.Duration) error {
 	srv, err := local.Listen(db, dir)
 	if err != nil {
 		return err
@@ -279,6 +311,9 @@ func serve(db *aurex.DB, dir, listen, page string, attached bool) error {
 			io.Copy(io.Discard, os.Stdin)
 			stop <- os.Interrupt
 		}()
+	}
+	if idle > 0 {
+		srv.CloseUnused(idle)
 	}
 	go func() { served <- srv.Serve() }()
 	fmt.Fprintln(os.Stderr, "serving", dir, "- press Ctrl-C to stop")

@@ -1,10 +1,12 @@
-"""Client for a running AUREX server. Copy this file into your project.
+"""Client for AUREX. Copy this file into your project.
 
     with aurex.connect("/path/to/mydb") as db:
         db.rows("FIND RECORDS IN users WHERE name = $1", "Ann")   # list of dicts
 
-Needs `aurex-cli -db /path/to/mydb serve` to be running, and no other packages. For a
-server elsewhere, use the address that CREATE TOKEN gives in place of the path:
+Needs the aurex-cli command, and no other packages. If no server is running for the database,
+this starts one, which stops when nothing has used it for a minute. AUREX_CLI can say where the
+command is. For a server elsewhere, which needs no command here, use the address that CREATE
+TOKEN gives in place of the path:
 
     aurex.connect(os.environ["AUREX_URL"])   # aurex://TOKEN@host:7878?cert=FINGERPRINT
 """
@@ -13,6 +15,7 @@ import json
 import os
 import socket
 import ssl
+import subprocess
 import threading
 import urllib.parse
 
@@ -49,23 +52,51 @@ def _dial(address):
     return sock, url.username
 
 
+def _start(path):
+    """Starts a server for the database in the background, unless there is one."""
+    command = os.environ.get("AUREX_CLI") or "aurex-cli"
+    try:
+        done = subprocess.run([command, "-db", path, "start"], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    except FileNotFoundError:
+        raise ConnectionError(
+            f"no server is running for {path}, and there is no command {command} to start one. Install it with: "
+            "go install github.com/sahil0017/aurex/cmd/aurex-cli@latest") from None
+    if done.returncode == 2:
+        raise ConnectionError(f"{command} is an earlier version, which cannot start a server by itself; update it")
+    if done.returncode:
+        raise ConnectionError(done.stderr.strip())
+
+
 class Connection:
     """One session. Threads take turns; use one connection each for transactions."""
 
     def __init__(self, path, agent="user", locked=False):
         self._lock = threading.Lock()
-        self._in = None
         path = os.fspath(path)
         if path.startswith("aurex://"):  # the token decides the agent
-            self._sock, token = _dial(path)
-            hello = {"Token": token}
-        else:
-            self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            hello = {"Agent": agent, "Locked": locked}
+            sock, token = _dial(path)
+            self._begin(sock, {"Token": token})
+            return
+        for attempt in range(5):
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                sock.connect(os.path.join(path, "aurex.sock"))
+                self._begin(sock, {"Agent": agent, "Locked": locked})
+                return
+            except (FileNotFoundError, ConnectionError):  # none, or one that was just stopping
+                sock.close()
+                if attempt == 4:
+                    raise
+            except BaseException:
+                sock.close()
+                raise
+            _start(path)
+
+    def _begin(self, sock, hello):
+        self._sock, self._in = sock, None
         try:
-            if "Token" not in hello:
-                self._sock.connect(os.path.join(path, "aurex.sock"))
-            self._in = self._sock.makefile("rb")
+            self._in = sock.makefile("rb")
             self._send(hello)
         except BaseException:
             self.close()

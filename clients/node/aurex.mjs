@@ -1,15 +1,18 @@
-// Client for a running AUREX server. Copy this file into your project.
+// Client for AUREX. Copy this file into your project.
 //
 //   const db = await connect("/path/to/mydb");
 //   await db.rows("FIND RECORDS IN users WHERE name = $1", "Ann");  // array of objects
 //   db.close();
 //
-// Needs `aurex-cli -db /path/to/mydb serve` to be running, and no other packages. For a
-// server elsewhere, use the address that CREATE TOKEN gives in place of the path:
+// Needs the aurex-cli command, and no other packages. If no server is running for the database,
+// this starts one, which stops when nothing has used it for a minute. AUREX_CLI can say where the
+// command is. For a server elsewhere, which needs no command here, use the address that CREATE
+// TOKEN gives in place of the path:
 //
 //   await connect(process.env.AUREX_URL)   // aurex://TOKEN@host:7878?cert=FINGERPRINT
 //
 // Whole numbers beyond Number.MAX_SAFE_INTEGER lose precision in JavaScript.
+import { spawn } from "node:child_process";
 import net from "node:net";
 import path from "node:path";
 import tls from "node:tls";
@@ -34,8 +37,10 @@ class Connection {
     socket.setEncoding("utf8");
     socket.on("data", (text) => this.#read(text));
     socket.on("error", (err) => this.#fail(err));
-    socket.on("close", () =>
-      this.#fail(new Error("the connection to AUREX is closed; unanswered statements may or may not have been saved")));
+    socket.on("close", () => {
+      const err = new Error("the connection to AUREX is closed; unanswered statements may or may not have been saved");
+      this.#fail(Object.assign(err, { stopped: true }));
+    });
   }
 
   #read(text) {
@@ -105,15 +110,28 @@ async function dial(address) {
   return { socket, hello: { Token: decodeURIComponent(url.username) } };
 }
 
-async function open(dir, hello) {
-  const socket = net.connect(path.join(dir, "aurex.sock"));
-  await new Promise((resolve, reject) => socket.once("connect", resolve).once("error", reject));
-  return { socket, hello };
+/** Starts a server for the database in the background, unless there is one. */
+async function start(dir) {
+  const command = process.env.AUREX_CLI || "aurex-cli";
+  const child = spawn(command, ["-db", dir, "start"], { stdio: ["ignore", "ignore", "pipe"] });
+  let said = "";
+  child.stderr.setEncoding("utf8").on("data", (text) => (said += text));
+  const code = await new Promise((resolve, reject) => child.once("close", resolve).once("error", reject)).catch((err) => {
+    if (err.code !== "ENOENT") throw err;
+    throw new Error(`no server is running for ${dir}, and there is no command ${command} to start one. ` +
+      "Install it with: go install github.com/sahil0017/aurex/cmd/aurex-cli@latest");
+  });
+  if (code === 2) throw new Error(`${command} is an earlier version, which cannot start a server by itself; update it`);
+  if (code !== 0) throw new Error(said.trim() || `${command} failed`);
 }
 
-/** Connects to a database folder, or to an aurex:// address, whose token decides the agent. */
-export async function connect(where, { agent = "user", locked = false } = {}) {
-  const { socket, hello } = where.startsWith("aurex://") ? await dial(where) : await open(where, { Agent: agent, Locked: locked });
+async function open(dir) {
+  const socket = net.connect(path.join(dir, "aurex.sock"));
+  await new Promise((resolve, reject) => socket.once("connect", resolve).once("error", reject));
+  return socket;
+}
+
+async function begin(socket, hello) {
   const db = new Connection(socket);
   try {
     await db.send(hello);
@@ -122,4 +140,22 @@ export async function connect(where, { agent = "user", locked = false } = {}) {
     throw err;
   }
   return db;
+}
+
+/** Connects to a database folder, or to an aurex:// address, whose token decides the agent. */
+export async function connect(where, { agent = "user", locked = false } = {}) {
+  if (where.startsWith("aurex://")) {
+    const { socket, hello } = await dial(where);
+    return begin(socket, hello);
+  }
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await begin(await open(where), { Agent: agent, Locked: locked });
+    } catch (err) {
+      // There is no server, or one that was just stopping.
+      const none = err.stopped || ["ENOENT", "ECONNREFUSED", "ECONNRESET", "EPIPE"].includes(err.code);
+      if (!none || attempt === 5) throw err;
+    }
+    await start(where);
+  }
 }

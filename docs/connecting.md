@@ -7,7 +7,8 @@ network. Give each project its own database.
 
 | Your project | Use |
 |---|---|
-| Runs on this computer | [A local server](#on-this-computer) |
+| Runs on this computer | [A client, which starts a server when needed](#on-this-computer) |
+| Is in a language without a client | [`pipe`](#any-other-language), from any language |
 | Runs in Docker, or connects to a database in Docker | [A container](#in-docker) |
 | Runs on another computer | [The network](#over-a-network) |
 | Is a single Go program | [The database inside the program](#inside-a-go-program), with no server |
@@ -22,12 +23,18 @@ must be on your `PATH`:
 go install github.com/sahil0017/aurex/cmd/aurex-cli@latest
 ```
 
-Then, in a project:
+Then connect from [Python or Node](#clients), or from [any other language](#any-other-language).
+There is no server to look after. The first program to connect starts one in the background,
+which creates the database if needed, and the others share it. It stops when nothing has used
+it for a minute.
 
 ```sh
-aurex-cli -db ./mydb serve      # leave it running; creates the database if needed
-aurex-cli -db ./mydb            # a shell, in another terminal
+aurex-cli -db ./mydb            # a shell
+aurex-cli -db ./mydb serve      # a server that stays until you stop it
 ```
+
+A database can be opened by one process, so `compact`, or a Go program with the database inside
+it, has to wait until the server has stopped.
 
 Add the database folder to the project's `.gitignore`. Keep its path short: the full
 path of the socket can have at most about 100 characters.
@@ -57,7 +64,9 @@ await db.rows("FIND RECORDS IN users WHERE name = $1", "Ann");   // [{ id: 1, na
 db.close();
 ```
 
-**Go**: run `go get github.com/sahil0017/aurex@latest`, then
+Both look for `aurex-cli` on your `PATH`, or where `AUREX_CLI` says it is.
+
+**Go**: start a server with `aurex-cli -db ./mydb start` or `serve`, run `go get github.com/sahil0017/aurex@latest`, then
 
 ```go
 db, err := local.Dial("./mydb", "user", false) // import "github.com/sahil0017/aurex/server/local"
@@ -67,16 +76,64 @@ results, err := db.Exec(`FIND RECORDS IN users WHERE name = $1`, "Ann")
 Pass values as `$1` parameters, never by joining text. A connection is one session, so
 use a separate one for each transaction that runs at the same time.
 
-**Any other language** needs only a Unix socket and JSON. Send one line per request and
-read one line per reply:
+## Any other language
+
+If it can start a program and read and write JSON, it can use AUREX. Start this, and keep it
+running while you use the database:
+
+```sh
+aurex-cli -db ./mydb pipe
+```
+
+Write one line per request to its input, and read one line per reply from its output:
 
 ```
-{"Agent":"user","Locked":false}
 {"AQL":"FIND RECORDS IN users WHERE name = $1","Args":{"1":"Ann"}}
 ```
 
+For example, in Ruby:
+
+```ruby
+require "json"
+require "open3"
+
+to, from = Open3.popen2("aurex-cli", "-db", "./mydb", "pipe")
+to.puts JSON.generate(AQL: "REMEMBER acme.ceo = $1; RECALL acme", Args: { "1" => "Ann" })
+to.flush
+reply = JSON.parse(from.gets)
+raise reply["Error"] unless reply["Error"].empty?
+p reply["Results"].last["rows"]
+to.close
+```
+
+In Java:
+
+```java
+var aurex = new ProcessBuilder("aurex-cli", "-db", "./mydb", "pipe")
+    .redirectError(ProcessBuilder.Redirect.INHERIT).start();
+try (var to = aurex.outputWriter(); var from = aurex.inputReader()) {
+    to.write("{\"AQL\":\"RECALL $1\",\"Args\":{\"1\":\"acme\"}}\n"); // use a JSON library for real values
+    to.flush();
+    System.out.println(from.readLine());
+}
+```
+
+- **Flush after each request.** Most languages otherwise hold the line back, and both sides wait.
+- **Each `pipe` is one session.** Closing its input ends it and rolls back an open transaction.
+- **It can act as an agent:** `-agent NAME` locks it to that one.
+- **It works [over a network](#over-a-network) too.** Give `-db` the address, or set `AUREX_URL`,
+  and it takes care of the encryption.
+
 A reply has `Results` (each with any of `message`, `columns`, `rows`, `notices`), `Error`,
-`Agent`, `Branch` and `InTransaction`.
+`Agent`, `Branch` and `InTransaction`. `Error` is empty if all went well.
+
+Without `aurex-cli` on the computer, connect to the Unix socket `aurex.sock` in the database folder
+of a running server. The lines are the same, after a first one that says who you are, which has a
+reply too:
+
+```
+{"Agent":"user","Locked":false}
+```
 
 ## Over a network
 
@@ -119,7 +176,7 @@ aurex-cli -c 'RECALL *'      # or a shell, or mcp for an AI agent
 - **Everything is encrypted**, and `cert` makes sure that it is your server that answers.
 - Keep the port off the open internet. See [Security](../SECURITY.md).
 
-In another language, connect with TLS 1.3, check that the SHA-256 of the server's
+In another language, use [`pipe`](#any-other-language). To do without it, connect with TLS 1.3, check that the SHA-256 of the server's
 certificate is `cert`, and send `{"Token":"..."}` as the first line. The rest is the same.
 
 ## In a browser

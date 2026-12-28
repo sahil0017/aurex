@@ -51,7 +51,7 @@ machines, and each depends on the one before.
 | Comparison with other databases | Only SQLite | Published figures against PostgreSQL and a vector database, with a script to repeat them |
 | Limits for agents and tenants | Statements, time and space | Memory is limited too, or a decision says why not |
 | Looking inside a running server | `INSPECT` and `EXPLAIN` | Metrics for other tools to collect, and a list of slow queries |
-| Other programs | AUREX's own clients, MCP and the web page | Decided: whether to add the PostgreSQL protocol, a REST API, or neither |
+| Other programs | AUREX's own clients, [`pipe`](connecting.md#any-other-language) for any language, MCP and the web page | Decided: whether to add the PostgreSQL protocol, a REST API, or neither |
 
 ### 2. Several machines (phase 5)
 

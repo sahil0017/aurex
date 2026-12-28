@@ -502,7 +502,25 @@ change meant for a branch or a transaction cannot end up in main.
 
 **Cost:** using it from another computer takes a tunnel. A login does not survive a restart.
 
-## 44. Repository layout
+## 44. Any language connects through a program, not a library
+
+SQLite is a library that nearly every language can load. AUREX is written in Go, and a Go library
+brings its whole runtime into the program that loads it. That breaks programs which fork, as
+Python's often do, and a fault in either would stop both. Only one process could have the database
+open, too.
+
+So `aurex-cli pipe` carries requests and replies, as lines of JSON, over standard input and output,
+which every language that can start a program has. If there is no server it starts one in the
+background, as the Python and Node clients do. The lock on the database decides who serves it when
+several start at once, and the rest connect to that one. A server started like this stops after a
+minute without clients. One that connects at that moment is turned away before it has run anything,
+and starts another.
+
+**Cost:** `aurex-cli` must be installed. Each session has a small process of its own, and each
+request crosses to the server and back. A Go program cannot open the database itself until the
+server has stopped.
+
+## 45. Repository layout
 
 This follows the PRD, with these differences: transactions and recovery are part of
 `core/engine`, as they share its private state; `core/vfs` is added for crash
