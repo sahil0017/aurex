@@ -39,10 +39,15 @@ type DB struct {
 	router *router.Router
 	now    func() time.Time
 
-	limits  atomic.Pointer[map[string]agent.Limits] // as last committed
+	loading sync.Mutex                             // held while putting into effect what was committed
+	rules   atomic.Pointer[map[string]agent.Agent] // of agents held back in some way, as last committed
 	limiter limiter
 	meaning *meaning
 	numbers *kv.Counter
+	advice  advice
+
+	tenants tenants
+	of      *tenancy // or nil if this is not a tenant
 }
 
 func Open(dir string, o Options) (*DB, error) {
@@ -54,37 +59,55 @@ func Open(dir string, o Options) (*DB, error) {
 		o.EmbeddingMemory = 256 << 20
 	}
 	db := &DB{eng: e, numbers: new(kv.Counter), router: router.New(o.EmbeddingMemory), now: o.Now}
-	db.writes = newGroup(e, db.numbers)
 	if db.now == nil {
 		db.now = time.Now
 	}
-	err = e.Update(func(tx *engine.Tx) error {
-		if err := kv.Init(tx); err != nil {
-			return err
-		}
-		if err := cognitive.Init(tx, db.now()); err != nil {
-			return err
-		}
-		if err := agent.Init(tx, db.now()); err != nil {
-			return err
-		}
-		return db.numbers.Start(tx)
-	})
+	err = e.Update(func(tx *engine.Tx) error { return initialise(tx, db.now()) })
 	if err == nil {
-		err = db.loadLimits()
+		err = db.start()
 	}
 	if err != nil {
 		return nil, errors.Join(err, e.Close())
 	}
-	db.meaning = newMeaning(db)
-	if err := db.meaning.load(); err != nil {
-		return nil, errors.Join(err, db.Close())
-	}
 	return db, nil
 }
 
-// Close waits for transactions, so close sessions first.
+// initialise makes what every database has, and every tenant, if it is missing.
+func initialise(tx *engine.Tx, now time.Time) error {
+	if err := kv.Init(tx); err != nil {
+		return err
+	}
+	if err := cognitive.Init(tx, now); err != nil {
+		return err
+	}
+	return agent.Init(tx, now)
+}
+
+// start gets a database that has been initialised ready for sessions.
+func (db *DB) start() error {
+	db.writes = newGroup(db.eng, db.numbers)
+	db.writes.last = db.countUsed
+	if err := db.eng.View(db.numbers.Start); err != nil {
+		return err
+	}
+	if err := db.loadLimits(); err != nil {
+		return err
+	}
+	db.meaning = newMeaning(db)
+	err := db.meaning.load()
+	if err != nil {
+		db.meaning.close()
+	}
+	return err
+}
+
+// Close waits for transactions, so close sessions first. A tenant closes with the database
+// it is in, so closing it by itself does nothing.
 func (db *DB) Close() error {
+	if db.of != nil {
+		return nil
+	}
+	db.closeTenants()
 	db.meaning.close()
 	return db.eng.Close()
 }
@@ -111,6 +134,8 @@ type Session struct {
 
 	token   string // if it logged in with one
 	relimit bool   // limits were changed and not yet put into effect
+
+	from *outside // if it came to a tenant with USE TENANT
 }
 
 // Session starts a session as a registered agent, on the main branch. If locked,
@@ -201,6 +226,14 @@ func (s *Session) ExecContext(ctx context.Context, text string, args ...any) ([]
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.db.dropped(); err != nil {
+		s.rollback()
+		if s.from != nil {
+			s.db, s.st, s.from = s.from.db, s.from.st, nil
+			err = fmt.Errorf("%w; this session is now outside any tenant, and ran nothing", err)
+		}
+		return nil, err
+	}
 	if s.token != "" { // it may have been revoked
 		if err := s.db.eng.View(func(tx *engine.Tx) error { _, err := agent.Login(tx, s.token); return err }); err != nil {
 			s.rollback()
@@ -208,7 +241,7 @@ func (s *Session) ExecContext(ctx context.Context, text string, args ...any) ([]
 		}
 	}
 	var out []*Result
-	for _, st := range stmts {
+	for i, st := range stmts {
 		var r *Result
 		err := stopped(ctx)
 		if err == nil {
@@ -216,6 +249,12 @@ func (s *Session) ExecContext(ctx context.Context, text string, args ...any) ([]
 		}
 		if err == nil {
 			r, err = s.exec(ctx, st)
+		}
+		if s.fuller(err) {
+			var full []aql.Statement
+			if full, err = aql.ParseFull(text, values); err == nil {
+				r, err = s.exec(ctx, full[i])
+			}
 		}
 		if err != nil {
 			if s.tx != nil {
@@ -265,7 +304,12 @@ func (s *Session) exec(ctx context.Context, st aql.Statement) (r *Result, err er
 		}
 		tx := s.tx
 		s.tx = nil
-		if err := tx.Commit(); err != nil {
+		err := s.db.countUsed(tx)
+		if err == nil {
+			err = tx.Commit()
+		}
+		if err != nil {
+			tx.Rollback()
 			s.st = s.saved
 			return nil, err
 		}
@@ -279,6 +323,8 @@ func (s *Session) exec(ctx context.Context, st aql.Statement) (r *Result, err er
 		return say("rolled back"), nil
 	case aql.Help:
 		return say("%s", aql.Summary), nil
+	case aql.UseTenant:
+		return s.useTenant(st)
 	}
 	if st, err = s.askModel(ctx, st); err != nil {
 		return nil, err
@@ -288,9 +334,9 @@ func (s *Session) exec(ctx context.Context, st aql.Statement) (r *Result, err er
 		ctx, cancel, explain := s.timed(ctx)
 		defer cancel()
 		// Others may share the transaction, and saving it must not be stopped.
-		tx.Stop = ctx.Done()
-		defer func() { tx.Stop = nil }()
-		if r, err = s.run(tx, st, now); err == nil {
+		tx.Stop, tx.Wasted = ctx.Done(), s.db.advice.note
+		defer func() { tx.Stop, tx.Wasted = nil, nil }()
+		if r, err = s.do(tx, st, now); err == nil {
 			err = stopped(ctx)
 		}
 		return explain(err)
@@ -345,7 +391,22 @@ func (s *Session) askModel(ctx context.Context, st aql.Statement) (_ aql.Stateme
 		}
 		return ask("NEAR with text", func(ctx context.Context) error { return s.db.meaning.find(ctx, q) })
 	}
+	within := func(q *aql.Query) error { // the claims that a query finds by meaning
+		return aql.EachSource(q, func(f *aql.Source) error {
+			r, ok := f.Finds.(aql.Recall)
+			if ok && r.NearText != "" {
+				err := near(&r)
+				f.Finds = r
+				return err
+			}
+			return nil
+		})
+	}
 	switch x := st.(type) {
+	case aql.Query:
+		return x, within(&x)
+	case aql.InsertQuery:
+		return x, within(x.Query)
 	case aql.Recall:
 		err = near(&x)
 		return x, err
@@ -353,6 +414,8 @@ func (s *Session) askModel(ctx context.Context, st aql.Statement) (_ aql.Stateme
 		if q, ok := x.Statement.(aql.Recall); ok {
 			err = near(&q)
 			x.Statement = q
+		} else if q, ok := x.Statement.(aql.Query); ok {
+			err = within(&q)
 		}
 		return x, err
 	case aql.EmbedWith:

@@ -50,13 +50,12 @@ func TestJoins(t *testing.T) {
 	for q, want := range map[string]string{
 		`FIND id IN orders JOIN customers ON customer = customers.id`:                                          "orders and customers both have a field id",
 		`FIND nope IN orders JOIN customers ON customer = customers.id`:                                        "none of the collections joined",
-		`FIND a.id IN orders JOIN orders ON 1 = 1`:                                                             "expected a field",
+		`FIND a.id IN orders JOIN orders ON 1 = 1`:                                                             "read twice",
 		`FIND orders.id IN orders JOIN orders ON orders.id = orders.id`:                                        "read twice",
 		`FIND o.id IN orders AS o JOIN customers AS c ON c.name = o.id`:                                        "cannot compare",
 		`FIND o.id IN orders AS o JOIN customers AS c ON c.region = r.code JOIN regions AS r ON r.boss = c.id`: "joined later",
 		`FIND id IN customers WHERE name = Acme`:                                                               "put it in quotes",
 		`FIND id IN customers WHERE name = nope.x`:                                                             "no field nope",
-		`FIND o.id IN orders AS o RIGHT JOIN customers AS c ON c.id = o.id`:                                    "expected ;",
 		`RECALL * WHERE subject = attribute`:                                                                   "expected a quoted string",
 		`FIND x.id IN orders AS o JOIN customers AS c ON c.id = o.id`:                                          "has the name or a field x",
 	} {
@@ -99,18 +98,16 @@ func TestSQL(t *testing.T) {
 	e.has(`ALTER TABLE u ADD COLUMN extra TEXT; ALTER TABLE u RENAME extra TO more; ALTER TABLE u DROP COLUMN more; DROP TABLE u; DROP TABLE IF EXISTS u`, "there is no collection u")
 	for q, want := range map[string]string{
 		`DELETE FROM orders`:                                                   "or ALL to affect every record",
-		`SELECT * FROM orders, customers`:                                      "JOIN ... ON",
-		`SELECT * FROM orders INTERSECT SELECT * FROM orders`:                  "not in the part of SQL",
-		`SELECT * FROM orders o RIGHT JOIN customers c ON o.id = c.id`:         "not in the part of SQL",
-		`SELECT DISTINCT COUNT(*) FROM orders`:                                 "DISTINCT cannot be used",
+		`SELECT * FROM orders, nothing`:                                        "does not exist",
+		`SELECT * FROM orders NATURAL JOIN customers`:                          "",
 		`SELECT * FROM orders GROUP BY id`:                                     "name the fields",
 		`SELECT x.* FROM orders`:                                               "nothing here is called x",
-		`SELECT UPPER(name) FROM customers`:                                    "expected a field, or one of",
+		`SELECT UPPERS(name) FROM customers`:                                   "no such function",
 		`SELECT id FROM orders ORDER BY 2`:                                     "position",
 		`INSERT INTO orders (id, id) VALUES (1, 2)`:                            "given twice",
 		`INSERT INTO orders (id, total) VALUES (1)`:                            "expected ,",
 		`CREATE TABLE z (id INT PRIMARY KEY, n VARCHAR(20))`:                   "leave them out",
-		`CREATE TABLE z (id INT PRIMARY KEY, n INT DEFAULT 1)`:                 "not in the part of SQL",
+		`CREATE TABLE z (id INT PRIMARY KEY, n INT DEFAULT 'x')`:               "DEFAULT of n",
 		`CREATE TABLE z (id INT PRIMARY KEY, n TEXT REFERENCES regions(name))`: "reference is to the primary key",
 	} {
 		e.fails(q, want)

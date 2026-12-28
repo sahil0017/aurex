@@ -418,7 +418,7 @@ func TestRecords(t *testing.T) {
 		`FIND RECORDS IN c WHERE id = "x"`:         "cannot hold",
 		`FIND nme IN c`:                            "no field nme",
 		`FIND RECORDS IN nope`:                     "does not exist",
-		`CREATE COLLECTION d WITH SCHEMA {a: INT}`: "exactly one PRIMARY KEY",
+		`CREATE COLLECTION d WITH SCHEMA {a: INT}`: "needs one primary key",
 	} {
 		e.fails(q, want)
 	}

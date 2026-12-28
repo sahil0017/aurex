@@ -52,7 +52,7 @@ func newFind(tx *engine.Tx, branch string, q aql.Find) (*find, error) {
 	}
 	if q.Distinct {
 		if grouped(q) {
-			return nil, errors.New("DISTINCT cannot be used with GROUP BY, HAVING or totals")
+			return nil, &ErrSimple{errors.New("DISTINCT cannot be used with GROUP BY, HAVING or totals")}
 		}
 		q.GroupBy = slices.Clone(q.Fields)
 	}

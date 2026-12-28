@@ -31,6 +31,9 @@ func newBatcher(db *DB) *batcher {
 // transaction is rolled back and each caller is retried individually so that
 // one failing call never aborts another. Therefore, fn must be idempotent.
 func (db *DB) Batch(fn func(*Tx) error) error {
+	if db.space != "" {
+		return db.Update(fn) // the others may be of another space
+	}
 	ch := make(chan error, 1)
 	b := db.batcher
 

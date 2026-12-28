@@ -7,6 +7,21 @@ Since version 2, the entries of record indexes hold no value. Since version 3, a
 value leaves out its ends and name, which are its key, and there is no list of where claims
 were first made, which their first versions show. Earlier versions are read, and marked as 3
 when they are opened, so that earlier programs, which would misread new entries, refuse them.
+Version 4 is the same, and is given to a database once it uses permissions, space limits,
+tenants, the task queue, views, triggers, `DEFAULT`, `CHECK` or a primary key of several fields, which earlier programs would ignore.
+
+A primary key of several fields is their values one after the other: an `INT` in the short form,
+and others as text followed by a zero byte. So byte order is the order of the fields. Triggers
+are kept with the definition of their collection.
+
+Tasks that are not finished are listed in `sys/queue`, whose key is the agent (nothing for
+anyone), NUL, 1000 less the priority, NUL, when it is due, NUL, and the task. What happened to
+them is in `sys/events`, by task and time. Views are in `sys/views`. The first and last are made
+when they are first needed.
+
+The collections of a tenant are named `space`, NUL, the tenant's id, NUL, and then as they
+would be outside it. The id is a number in base 36 that is never used again. The tenant itself
+is recorded outside, in `sys/meta`.
 
 ```
 mydb/

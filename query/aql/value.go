@@ -73,6 +73,52 @@ func (v Value) String() string {
 	}
 }
 
+// Key is the values of a primary key of several fields, as they would be written in a
+// reference to the record: 7, "x".
+type Key string
+
+func (k Key) String() string { return string(k) }
+
+// KeyOf makes one value of those of a primary key, which is the value itself if there is
+// only one.
+func KeyOf(vs ...Value) Value {
+	if len(vs) == 1 {
+		return vs[0]
+	}
+	out := make([]string, len(vs))
+	for i, v := range vs {
+		out[i] = v.String()
+	}
+	return Value{Key(strings.Join(out, ", "))}
+}
+
+// KeyValues undoes KeyOf.
+func KeyValues(v Value) (out []Value, err error) {
+	k, ok := v.V.(Key)
+	if !ok {
+		return []Value{v}, nil
+	}
+	toks, err := lex(string(k))
+	if err != nil {
+		return nil, err
+	}
+	p := &parser{text: string(k), toks: toks}
+	defer func() {
+		if r := recover(); r != nil {
+			f, ok := r.(failure)
+			if !ok {
+				panic(r)
+			}
+			out, err = nil, f.err
+		}
+	}()
+	for {
+		if out = append(out, p.literal()); !p.punct(",") {
+			return out, nil
+		}
+	}
+}
+
 func Quote(s string) string { return `"` + strings.ReplaceAll(s, `"`, `""`) + `"` }
 
 // Name renders an identifier, quoted only if it needs to be.

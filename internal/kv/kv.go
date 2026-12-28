@@ -35,6 +35,9 @@ const (
 	Agents     = "sys/agents"
 	Tasks      = "sys/tasks"
 	Actions    = "sys/actions" // task, name -> what a task did outside
+	Events     = "sys/events"  // task, time -> what happened to it
+	Queue      = "sys/queue"   // agent, priority, due, task, for each that is not over; see agent.Plan
+	Views      = "sys/views"   // name -> query, once there has been one
 	Tokens     = "sys/tokens"  // hash of a secret -> the agent it logs in as
 	Schemas    = "sys/schemas"
 	Edges      = "sys/edges"
@@ -42,7 +45,7 @@ const (
 	Unembedded = "sys/unembedded" // claim, branch, seq -> text that waits for an embedding
 )
 
-var system = []string{Meta, Claims, Headers, BySubject, Words, Dependents, ByBranch, Outcomes, Branches, Forks, Agents, Tasks, Actions, Tokens, Schemas, Edges, Vectors, Unembedded}
+var system = []string{Meta, Claims, Headers, BySubject, Words, Dependents, ByBranch, Outcomes, Branches, Forks, Agents, Tasks, Actions, Events, Tokens, Schemas, Edges, Vectors, Unembedded}
 
 // Init creates any missing system collections.
 func Init(tx *engine.Tx) error {
@@ -52,6 +55,18 @@ func Init(tx *engine.Tx) error {
 		}
 	}
 	return nil
+}
+
+// Ready reports whether every system collection is there.
+func Ready(tx *engine.Tx) (bool, error) {
+	for _, n := range system {
+		if _, err := tx.Collection(n); errors.Is(err, engine.ErrNoCollection) {
+			return false, nil
+		} else if err != nil {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 // Key joins parts, which must not contain NUL. The AQL lexer guarantees that.
@@ -222,6 +237,15 @@ func PutBytes(tx *engine.Tx, coll, key string, b []byte) error {
 		return err
 	}
 	return c.Put([]byte(key), b)
+}
+
+// Delete removes a key that is there.
+func Delete(tx *engine.Tx, coll, key string) error {
+	c, err := tx.Collection(coll)
+	if err != nil {
+		return err
+	}
+	return c.Delete([]byte(key))
 }
 
 // PutLater is PutBytes for entries that the transaction is unlikely to read back.

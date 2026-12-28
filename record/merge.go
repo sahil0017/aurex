@@ -220,6 +220,11 @@ func Merge(tx *engine.Tx, branch, parent string, preferBranch bool) (refs []aql.
 		if x.t.same(now, x.theirs) {
 			continue
 		}
+		if now != nil && x.t.rules != nil {
+			if err := x.t.rules.check(x.t.meta, now); err != nil {
+				return nil, 0, stop(err)
+			}
+		}
 		if err := x.t.store(x.theirs, now); err != nil {
 			return nil, 0, stop(err)
 		}

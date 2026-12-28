@@ -44,6 +44,9 @@ const (
 	// formats are still read, and become the present one when opened, so that an earlier
 	// AUREX, which would misread it, refuses the database.
 	metaFormat = 3
+	// Newest is the latest format. Databases get it only from Require, when they begin to
+	// use what an earlier AUREX would ignore: since 4, permissions, space limits and tenants.
+	Newest = 4
 
 	// Meta page fields.
 	metaVersion  = page.HeaderSize + 8
@@ -75,6 +78,12 @@ type Options struct {
 // number of read transactions run alongside it, but a commit waits for active
 // readers to finish before publishing its changes.
 type DB struct {
+	*store
+	space string // put before the name of every collection; see Space
+}
+
+// store is what all spaces of a database share.
+type store struct {
 	base vfs.FS // as given
 	fs   vfs.FS // and encrypted, if there is a key
 	dir  string
@@ -96,6 +105,7 @@ type catalogSnapshot struct {
 	roots map[string]page.ID
 	// shared belongs to callers. It lasts until a collection is created or dropped.
 	shared *sync.Map
+	spaces sync.Map // the same for each space other than the first: name -> *sync.Map
 }
 
 // Open opens the database in dir, creating it if needed and recovering from any
@@ -117,7 +127,7 @@ func Open(dir string, opts Options) (*DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	db := &DB{base: opts.FS, fs: files, dir: dir, opts: opts}
+	db := &DB{store: &store{base: opts.FS, fs: files, dir: dir, opts: opts}}
 	if err := db.fs.MkdirAll(filepath.Join(dir, walName)); err != nil {
 		return nil, err
 	}
@@ -187,13 +197,31 @@ func (db *DB) open() error {
 // upgrade marks a database written by an earlier version as having the present format.
 func (db *DB) upgrade() error {
 	meta, err := db.pool.Get(0)
-	if err != nil || le.Uint32(meta[metaVersion:]) == metaFormat {
+	if err != nil || le.Uint32(meta[metaVersion:]) >= metaFormat {
 		return err
 	}
-	err = db.Update(func(tx *Tx) error {
+	return db.Require(metaFormat)
+}
+
+// Format is the version of the data format.
+func (db *DB) Format() (int, error) {
+	meta, err := db.pool.Get(0)
+	if err != nil {
+		return 0, err
+	}
+	return int(le.Uint32(meta[metaVersion:])), nil
+}
+
+// Require makes the format at least the one given, so that versions of AUREX that do not
+// know it refuse the database.
+func (db *DB) Require(format int) error {
+	if now, err := db.Format(); err != nil || now >= format {
+		return err
+	}
+	err := db.Update(func(tx *Tx) error {
 		meta, err := pager{tx}.Mut(0)
 		if err == nil {
-			le.PutUint32(meta[metaVersion:], metaFormat)
+			le.PutUint32(meta[metaVersion:], uint32(format))
 		}
 		return err
 	})
@@ -269,7 +297,7 @@ func readPageSize(f vfs.File) (int, error) {
 	if string(b[page.HeaderSize:][:8]) != metaMagic {
 		return 0, fmt.Errorf("%w: not an AUREX data file", ErrCorrupt)
 	}
-	if v := le.Uint32(b[metaVersion:]); v < 1 || v > metaFormat {
+	if v := le.Uint32(b[metaVersion:]); v < 1 || v > Newest {
 		return 0, fmt.Errorf("unsupported data format version %d", v)
 	}
 	size := int(le.Uint32(b[metaPageSize:]))

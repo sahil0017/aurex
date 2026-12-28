@@ -18,7 +18,19 @@ import (
 // ErrLogin does not say what was wrong.
 var ErrLogin = errors.New("login refused: the token is wrong or has been revoked")
 
-const tokenPrefix = "aurex_"
+const (
+	tokenPrefix = "aurex_"
+	tokenTenant = "." // after a tenant's id
+)
+
+// TokenTenant returns the id of the tenant that a secret says it is for, or "".
+func TokenTenant(secret string) string {
+	id, _, ok := strings.Cut(strings.TrimPrefix(secret, tokenPrefix), tokenTenant)
+	if !ok {
+		return ""
+	}
+	return id
+}
 
 // token is stored under a hash of the secret, which cannot be worked out from it. The
 // secret is random and long, so a plain hash is enough.
@@ -32,14 +44,18 @@ func tokenKey(secret string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// CreateToken returns a new secret that logs in as an agent. It cannot be read again.
-func CreateToken(tx *engine.Tx, name string, now time.Time) (string, error) {
+// CreateToken returns a new secret that logs in as an agent. It cannot be read again. That
+// of a tenant's agent says which tenant, by its id, and is kept with the tenant.
+func CreateToken(tx *engine.Tx, tenant, name string, now time.Time) (string, error) {
 	if _, err := Get(tx, name); err != nil {
 		return "", err
 	}
 	b := make([]byte, 32)
 	rand.Read(b)
-	secret := tokenPrefix + base64.RawURLEncoding.EncodeToString(b)
+	if tenant != "" {
+		tenant += tokenTenant
+	}
+	secret := tokenPrefix + tenant + base64.RawURLEncoding.EncodeToString(b)
 	return secret, kv.Put(tx, kv.Tokens, tokenKey(secret), token{name, now.UTC()})
 }
 
@@ -94,8 +110,9 @@ func CountTokens(tx *engine.Tx) (map[string]int, error) {
 
 // Limits hold an agent back. 0 means no limit.
 type Limits struct {
-	Statements int `json:",omitempty"` // each minute, in all sessions together
-	Seconds    int `json:",omitempty"` // for one statement, and for a whole transaction
+	Statements int   `json:",omitempty"` // each minute, in all sessions together
+	Seconds    int   `json:",omitempty"` // for one statement, and for a whole transaction
+	Space      int64 `json:",omitempty"` // bytes it may add, from when it was first limited
 }
 
 func (l Limits) String() string {
@@ -106,6 +123,9 @@ func (l Limits) String() string {
 	if l.Seconds > 0 {
 		parts = append(parts, fmt.Sprintf("%d seconds", l.Seconds))
 	}
+	if l.Space > 0 {
+		parts = append(parts, size(l.Space))
+	}
 	return strings.Join(parts, ", ")
 }
 
@@ -114,6 +134,11 @@ func SetLimits(tx *engine.Tx, q aql.LimitAgent) (Limits, error) {
 	if err != nil {
 		return Limits{}, err
 	}
-	a.Limits = Limits{q.Statements, q.Seconds}
+	a.Limits = Limits{q.Statements, q.Seconds, q.Space}
+	if a.Space == 0 {
+		if err := forgetSpace(tx, a.Name); err != nil {
+			return Limits{}, err
+		}
+	}
 	return a.Limits, kv.Put(tx, kv.Agents, a.Name, a)
 }

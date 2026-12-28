@@ -50,7 +50,7 @@ func check(tx *engine.Tx, branch string) error {
 			if err != nil {
 				return err
 			}
-			if !bytes.Equal(k, t.key(t.ref(r).Key)) {
+			if !bytes.Equal(k, t.keyOf(r)) {
 				return fmt.Errorf("%s is stored under another key", t.ref(r))
 			}
 			for i := range t.Indexes {

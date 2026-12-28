@@ -26,6 +26,11 @@ type Schema struct {
 	Fields  []aql.Field
 	Indexes []Index `json:",omitempty"`
 	Format  int     `json:",omitempty"` // see keyFormat
+	// Key names the fields of the primary key in order, if there are several.
+	Key      []string  `json:",omitempty"`
+	Triggers []Trigger `json:",omitempty"`
+	// Checks are conditions that no record may fail.
+	Checks []string `json:",omitempty"`
 }
 
 // Index orders records by some fields. Its entries are the encoded fields and then the
@@ -70,12 +75,15 @@ func (s *Schema) field(name string) (*aql.Field, error) {
 type meta struct {
 	Schema
 	at      map[string]int // field positions
-	pk      int
+	pk      int            // the primary key, or -1 if that has several fields
+	pks     []int          // all the fields of the primary key, in order
 	kinds   []fieldKind
 	first   int      // where a stored record's values start
 	records string   // the collection holding the records
 	entries []string // and those holding each index
 	columns [][]int  // the positions of each index's fields
+	rules   *rules   // from DEFAULT and CHECK, if there are any
+	fires   []trigger
 }
 
 func newMeta(s Schema) *meta {
@@ -88,11 +96,17 @@ func newMeta(s Schema) *meta {
 			m.pk = i
 		}
 	}
+	m.pks = []int{m.pk}
+	if s.Key != nil {
+		m.pk, m.pks = -1, m.positions(&Index{Fields: s.Key})
+	}
+	m.rules = newRules(m)
 	for i := range s.Indexes {
 		x := &s.Indexes[i]
 		m.entries = append(m.entries, s.indexName(x))
 		m.columns = append(m.columns, m.positions(x))
 	}
+	m.fires = newTriggers(s.Triggers)
 	return m
 }
 
@@ -103,7 +117,8 @@ func (m *meta) positions(x *Index) (out []int) {
 	return out
 }
 
-func (m *meta) primary() *aql.Field { return &m.Fields[m.pk] }
+// primary is the first field of the primary key, which is usually the only one.
+func (m *meta) primary() *aql.Field { return &m.Fields[m.pks[0]] }
 
 var metas kv.Cache[meta]
 
@@ -159,7 +174,7 @@ func findMeta(tx *engine.Tx, name string) (*meta, error) {
 	}
 	m, err := metas.Get(tx, kv.Schemas, name, parseMeta)
 	if err == nil && m == nil {
-		err = fmt.Errorf("collection %s does not exist", aql.Name(name))
+		err = &ErrUnknown{strings.Clone(name)}
 	}
 	if err == nil && shared != nil {
 		shared.Store(strings.Clone(name), m)
@@ -196,6 +211,14 @@ func (t *table) follow(f *aql.Field) (*table, error) {
 	return open(t.tx, t.branch, f.References)
 }
 
+// mayFollow asks whether the query may read the collection a field refers to.
+func (t *table) mayFollow(f *aql.Field) error {
+	if t.tx.Allow == nil || f.References == "" || f.References == t.Name {
+		return nil
+	}
+	return t.tx.Allow(f.References)
+}
+
 // resolve finds the field at the end of a path such as customer.region.name.
 func (t *table) resolve(path string) (*aql.Field, error) {
 	if aql.IsCalc(path) {
@@ -208,6 +231,9 @@ func (t *table) resolve(path string) (*aql.Field, error) {
 	}
 	if f.References == "" {
 		return nil, fmt.Errorf("%s in %s does not refer to another collection, so %s cannot be followed", aql.Name(head), aql.Name(t.Name), aql.PathName(path))
+	}
+	if err := t.mayFollow(f); err != nil {
+		return nil, err
 	}
 	o, err := t.follow(f)
 	if err != nil {
@@ -224,7 +250,12 @@ func Create(tx *engine.Tx, q aql.CreateCollection) error {
 	} else if ok {
 		return fmt.Errorf("collection %s already exists", aql.Name(q.Name))
 	}
-	s := Schema{Name: q.Name, Fields: q.Fields, Format: keyFormat}
+	if ok, err := IsView(tx, q.Name); err != nil {
+		return err
+	} else if ok {
+		return fmt.Errorf("%s is a view", aql.Name(q.Name))
+	}
+	s := Schema{Name: q.Name, Fields: q.Fields, Format: keyFormat, Checks: q.Checks, Key: q.Key}
 	keys, seen := 0, map[string]bool{}
 	for _, f := range q.Fields {
 		if seen[f.Name] {
@@ -238,8 +269,8 @@ func Create(tx *engine.Tx, q aql.CreateCollection) error {
 			}
 		}
 	}
-	if keys != 1 {
-		return errors.New("a collection needs exactly one PRIMARY KEY field")
+	if keys != max(1, len(q.Key)) {
+		return errors.New("a collection needs one primary key; for one of several fields, write PRIMARY KEY (a, b) after them")
 	}
 	for _, f := range q.Fields {
 		if f.References == "" {
@@ -260,6 +291,9 @@ func Create(tx *engine.Tx, q aql.CreateCollection) error {
 			return fmt.Errorf("field %s: a reference is to the primary key of %s, which is %s, not %s", aql.Name(f.Name), aql.Name(f.References), aql.Name(target.primary().Name), aql.Name(to))
 		}
 		s.Indexes = append(s.Indexes, Index{Name: refIndex(f.Name), Fields: []string{f.Name}, Reference: true})
+	}
+	if err := newMeta(s).rules.valid(); err != nil {
+		return err
 	}
 	if _, err := tx.CreateCollection(prefix + q.Name); err != nil {
 		return err
@@ -311,7 +345,10 @@ func Drop(tx *engine.Tx, name string) error {
 			return err
 		}
 	}
-	return tx.DropCollection(prefix + name)
+	if err := tx.DropCollection(prefix + name); err != nil {
+		return err
+	}
+	return checkTriggers(tx)
 }
 
 func CreateIndex(tx *engine.Tx, q aql.CreateIndex) error {
@@ -488,10 +525,20 @@ func (m *meta) complete(r Row) error {
 		}
 		r[i] = v
 	}
+	if m.rules != nil {
+		return m.rules.check(m, r)
+	}
 	return nil
 }
 
 func (m *meta) ref(r Row) aql.RecordRef {
+	if m.pk < 0 {
+		vs := make([]aql.Value, len(m.pks))
+		for i, at := range m.pks {
+			vs[i] = r[at]
+		}
+		return aql.RecordRef{Collection: m.Name, Key: aql.KeyOf(vs...)}
+	}
 	return aql.RecordRef{Collection: m.Name, Key: r[m.pk]}
 }
 
@@ -508,7 +555,7 @@ func (t *table) store(old, new Row) error {
 	if is == nil {
 		is = old
 	}
-	k := t.key(is[t.pk])
+	k := t.keyOf(is)
 	switch {
 	case new == nil:
 		if err := t.c.Delete(k); err != nil {
@@ -523,7 +570,11 @@ func (t *table) store(old, new Row) error {
 			err = t.c.Update(k, b)
 		}
 		if errors.Is(err, engine.ErrExists) {
-			return fmt.Errorf("a record with %s = %s already exists", aql.Name(t.primary().Name), new[t.pk])
+			var is []string
+			for _, at := range t.pks {
+				is = append(is, aql.Name(t.Fields[at].Name)+" = "+new[at].String())
+			}
+			return fmt.Errorf("a record with %s already exists", strings.Join(is, " and "))
 		}
 		if err != nil {
 			return err
@@ -560,7 +611,7 @@ func (t *table) checkUnique(c *layer, x *Index, columns []int, r Row) error {
 			return nil
 		}
 	}
-	me := t.key(r[t.pk])
+	me := t.keyOf(r)
 	s := startingWith(t.entry(columns, r))
 	return c.Each(s.start, s.end, func(e, _ []byte) error {
 		k := t.primaryIn(columns, e)
@@ -643,6 +694,12 @@ func Insert(tx *engine.Tx, branch string, q aql.Insert) (int, error) {
 	rows := make([]Row, 0, len(q.Rows))
 	for _, in := range q.Rows {
 		r, err := t.arrange(in)
+		if err == nil && t.rules != nil {
+			err = t.rules.fill(t, in, r)
+		}
+		if err == nil && t.fires != nil {
+			err = t.fireBefore("INSERT", nil, r)
+		}
 		if err == nil {
 			err = t.complete(r)
 		}
@@ -654,12 +711,36 @@ func Insert(tx *engine.Tx, branch string, q aql.Insert) (int, error) {
 		}
 		rows = append(rows, r)
 	}
-	return len(rows), t.validate(rows)
+	if err := t.validate(rows); err != nil {
+		return 0, err
+	}
+	if t.fires != nil {
+		for _, r := range rows {
+			if err := t.fire(false, "INSERT", nil, r); err != nil {
+				return 0, err
+			}
+		}
+	}
+	return len(rows), nil
 }
 
 // prepare checks a condition against the schema, so that a misspelt field or a
 // value of the wrong type is an error rather than an empty result.
-func (s *table) prepare(e aql.Expr) error { return prepare(e, s.resolve) }
+func (s *table) prepare(e aql.Expr) error {
+	if e == nil {
+		return nil
+	}
+	err := e.Walk(func(c *aql.Comparison) (err error) {
+		if c.Field, err = s.localAll(c.Field); err == nil && c.Other != "" {
+			c.Other, err = s.localAll(c.Other)
+		}
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	return prepare(e, s.resolve)
+}
 
 func prepare(e aql.Expr, resolve func(path string) (*aql.Field, error)) error {
 	if e == nil {
@@ -732,6 +813,9 @@ func (l *lookup) path(name string) (*path, error) {
 		return p, nil
 	}
 	if p.via = l.next[i]; p.via == nil {
+		if err := l.t.mayFollow(&l.t.Fields[i]); err != nil {
+			return nil, err
+		}
 		o, err := l.t.follow(&l.t.Fields[i])
 		if err != nil {
 			return nil, err
@@ -825,6 +909,9 @@ func Update(tx *engine.Tx, branch string, q aql.Update) ([]aql.RecordRef, error)
 	look := newLookup(t)
 	for name, src := range q.From {
 		names = append(names, name)
+		if src, err = t.localAll(src); err != nil {
+			return nil, err
+		}
 		if _, err := t.resolve(src); err != nil {
 			return nil, fmt.Errorf("%w; if it is text, put it in quotes", err)
 		}
@@ -855,10 +942,7 @@ func Update(tx *engine.Tx, branch string, q aql.Update) ([]aql.RecordRef, error)
 	if err != nil {
 		return nil, err
 	}
-	var rows []Row
-	var refs []aql.RecordRef
-	for _, old := range olds {
-		r := slices.Clone(old)
+	return t.change(olds, func(_ int, old, r Row) error {
 		for name, v := range q.Set {
 			r[t.at[name]] = v
 		}
@@ -869,6 +953,25 @@ func Update(tx *engine.Tx, branch string, q aql.Update) ([]aql.RecordRef, error)
 				r[i], err = fit(&t.Fields[i], v)
 			}
 			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// change gives records new values, which set puts in place of the old ones. It returns
+// the records written.
+func (t *table) change(olds []Row, set func(i int, old, r Row) error) ([]aql.RecordRef, error) {
+	var rows []Row
+	var refs []aql.RecordRef
+	for i, old := range olds {
+		r := slices.Clone(old)
+		if err := set(i, old, r); err != nil {
+			return nil, err
+		}
+		if t.fires != nil {
+			if err := t.fireBefore("UPDATE", old, r); err != nil {
 				return nil, err
 			}
 		}
@@ -881,7 +984,17 @@ func Update(tx *engine.Tx, branch string, q aql.Update) ([]aql.RecordRef, error)
 		rows = append(rows, r)
 		refs = append(refs, t.ref(r))
 	}
-	return refs, t.validate(rows)
+	if err := t.validate(rows); err != nil {
+		return nil, err
+	}
+	if t.fires != nil {
+		for i, r := range rows {
+			if err := t.fire(false, "UPDATE", olds[i], r); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return refs, nil
 }
 
 type referrer struct {
@@ -938,6 +1051,10 @@ func Remove(tx *engine.Tx, branch string, q aql.Remove) (*Removed, error) {
 	if err != nil {
 		return nil, err
 	}
+	return t.remove(rows)
+}
+
+func (t *table) remove(rows []Row) (*Removed, error) {
 	res := &Removed{Matched: len(rows)}
 	type batch struct {
 		t    *table
@@ -949,15 +1066,27 @@ func Remove(tx *engine.Tx, branch string, q aql.Remove) (*Removed, error) {
 		t    *table
 	}
 	var refusals []refusal
+	type event struct {
+		t        *table
+		what     string
+		old, new Row
+	}
+	var events []event // for triggers that run after it all
 	// Removing a batch before looking for what refers to it ends cycles.
 	for todo := []batch{{t, rows}}; len(todo) > 0; todo = todo[1:] {
 		b := todo[0]
 		var gone []Row
 		for _, r := range b.rows {
-			if _, err := b.t.c.Look(b.t.key(b.t.ref(r).Key)); errors.Is(err, engine.ErrNotFound) {
+			if _, err := b.t.c.Look(b.t.keyOf(r)); errors.Is(err, engine.ErrNotFound) {
 				continue // reached by two routes
 			} else if err != nil {
 				return nil, err
+			}
+			if b.t.fires != nil {
+				if err := b.t.fire(true, "DELETE", r, nil); err != nil {
+					return nil, err
+				}
+				events = append(events, event{b.t, "DELETE", r, nil})
 			}
 			if err := b.t.store(r, nil); err != nil {
 				return nil, err
@@ -991,6 +1120,22 @@ func Remove(tx *engine.Tx, branch string, q aql.Remove) (*Removed, error) {
 				for _, old := range rs {
 					new := slices.Clone(old)
 					new[by.t.at[by.f.Name]] = aql.Value{}
+					if by.t.fires != nil {
+						if err := by.t.fireBefore("UPDATE", old, new); err != nil {
+							return nil, err
+						}
+						if new[by.t.at[by.f.Name]].V != nil {
+							return nil, fmt.Errorf("a trigger gave %s a value for %s, which was being cleared", by.t.ref(old), aql.Name(by.f.Name))
+						}
+						if err := by.t.complete(new); err != nil {
+							return nil, err
+						}
+						events = append(events, event{by.t, "UPDATE", old, new})
+					} else if by.t.rules != nil {
+						if err := by.t.rules.check(by.t.meta, new); err != nil {
+							return nil, err
+						}
+					}
 					if err := by.t.store(old, new); err != nil {
 						return nil, err
 					}
@@ -1013,6 +1158,11 @@ func Remove(tx *engine.Tx, branch string, q aql.Remove) (*Removed, error) {
 		}
 	}
 	res.Cascaded = len(res.Changed) - res.Cleared - res.Matched
+	for _, e := range events {
+		if err := e.t.fire(false, e.what, e.old, e.new); err != nil {
+			return nil, err
+		}
+	}
 	return res, nil
 }
 
@@ -1023,13 +1173,23 @@ func Get(tx *engine.Tx, branch string, ref aql.RecordRef) (full aql.RecordRef, c
 	if err != nil {
 		return ref, "", "", false, err
 	}
-	if ref.Key, err = coerce(t.primary(), ref.Key); err != nil {
+	vs, err := aql.KeyValues(ref.Key)
+	if err != nil {
 		return ref, "", "", false, err
 	}
-	if ref.Key.V == nil {
-		return ref, "", "", false, errors.New("a primary key cannot be NULL")
+	if len(vs) != len(t.pks) {
+		return ref, "", "", false, fmt.Errorf("the primary key of %s has %d fields, and %s gives %d", aql.Name(t.Name), len(t.pks), ref, len(vs))
 	}
-	b, err := t.c.Look(t.key(ref.Key))
+	for i, at := range t.pks {
+		if vs[i], err = coerce(&t.Fields[at], vs[i]); err != nil {
+			return ref, "", "", false, err
+		}
+		if vs[i].V == nil {
+			return ref, "", "", false, errors.New("a primary key cannot be NULL")
+		}
+	}
+	ref.Key = aql.KeyOf(vs...)
+	b, err := t.c.Look(t.keyFrom(vs))
 	if errors.Is(err, engine.ErrNotFound) {
 		return ref, "", "", false, nil
 	}

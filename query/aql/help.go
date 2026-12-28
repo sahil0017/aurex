@@ -37,9 +37,20 @@ AGENTS AND TASKS (tasks have ids such as t7)
   REGISTER AGENT name [SANDBOXED]                  USE AGENT name
   CREATE TOKEN FOR agent        lets it log in over the network; shown once
   REVOKE TOKENS FOR agent       logs it out everywhere
-  LIMIT AGENT name TO 600 STATEMENTS PER MINUTE, 5 SECONDS | LIMIT AGENT name NONE
-  ASSIGN TASK "title" TO agent                     RESUME t7
+  LIMIT AGENT name TO 600 STATEMENTS PER MINUTE, 5 SECONDS, 100 MB | LIMIT AGENT name NONE
+  REVOKE ALL FROM agent         it may then do only what is granted; GRANT ALL TO agent undoes that
+  GRANT | REVOKE READ, WRITE ON customers, KNOWLEDGE, RELATIONS TO | FROM agent
+  A tenant is a database within the database, with its own agents, knowledge and records:
+  CREATE TENANT acme            DROP TENANT acme   USE TENANT acme | NONE
+  LIMIT TENANT acme TO 6000 STATEMENTS PER MINUTE, 30 SECONDS, 2 GB | LIMIT TENANT acme NONE
+  ASSIGN TASK "title" TO agent | ANYONE [PRIORITY 0..1000] [AFTER t1, t2] [START AT "time"] [DUE "time"]
+    [LEASE 5 MINUTES] [RETRIES n] [EVERY 1 DAY]
+  NEXT TASK                     take the most urgent one that is ready, with its last checkpoint
+  RESUME t7                     take a certain one
   CHECKPOINT t7 STATE "any text"                   COMPLETE t7 [RESULT "text"]
+  FAIL TASK t7 [BECAUSE "why"]  try again later    RELEASE TASK t7   leave the rest to another
+  ALTER TASK t7 [TO agent | ANYONE] [PRIORITY ...] CANCEL TASK t7 [BECAUSE "why"]
+  RETRY TASK t7                 after it was given up                HISTORY t7   what happened to it
   Before doing something outside that must not happen twice, such as sending an email:
   START ACTION "email invoice 7" FOR t7 [AGAIN]    do it only if this returns perform = true
   FINISH ACTION "email invoice 7" FOR t7 [RESULT "text"]
@@ -68,11 +79,18 @@ RECORDS
   EXPLAIN FIND | RECALL | TRACE | PATH | UPDATE | REMOVE ...   how it would run, and useful indexes
   EXPLAIN ANALYZE FIND | RECALL | TRACE | PATH ... run it and show counts and times
 
-SQL works too, for records: SELECT [DISTINCT] ... FROM t [LEFT] JOIN u ON ... WHERE ... GROUP BY ...
-  HAVING ... ORDER BY ... LIMIT n; INSERT INTO t (a, b) VALUES (1, 'x'); UPDATE; DELETE FROM;
-  CREATE | ALTER | DROP TABLE; UNION [ALL]. No functions other than totals, no CASE, no EXISTS.
+SQL works too, for records: SELECT with JOIN (LEFT, RIGHT, FULL), GROUP BY, HAVING, ORDER BY, LIMIT,
+  UNION, INTERSECT, EXCEPT, WITH [RECURSIVE], subqueries, EXISTS, CASE, CAST, window functions, and
+  LOWER UPPER LENGTH TRIM SUBSTRING REPLACE CONCAT ABS ROUND CEIL FLOOR COALESCE NULLIF GREATEST LEAST
+  NOW DATE DATE_TRUNC EXTRACT STRING_AGG; INSERT INTO t (a, b) VALUES (1, 'x') | SELECT ...; UPDATE;
+  DELETE FROM; CREATE | ALTER | DROP TABLE, with DEFAULT and CHECK; CREATE | DROP VIEW;
+  PRIMARY KEY (a, b) after the fields for a key of several;
+  CREATE TRIGGER x BEFORE | AFTER INSERT | UPDATE [OF f] | DELETE ON t [WHEN (NEW.n > 1)] BEGIN ...; END,
+    where BEFORE can SET NEW.f = value or SELECT RAISE(ABORT, 'why'), and AFTER can write records
+  One query can also read knowledge, relations, tasks and events as tables, and RECALL or TRACE:
+    SELECT c.name, k.value FROM customers c JOIN knowledge k ON k.subject = c.name WHERE k.confidence > 0.5
+    SELECT k.id, c.id FROM (RECALL * NEAR "growth" LIMIT 9) k JOIN customers c ON c.name = k.subject
   FIND, UPDATE and SQL take + - * / % with spaces around them: SUM(price * n), SET n = n - 1
-  and a query for a value, run once by itself: x IN (SELECT ...), x > (SELECT AVG(x) FROM t)
 
 GRAPH
   CONNECT src TO dst AS relation [WEIGHT w] [WITH { k: "v", ... }]
@@ -92,5 +110,6 @@ OTHER
   BEGIN CONCURRENT; ... COMMIT;                    without making others wait; COMMIT may ask to run it again
   BACKUP TO "folder"                               a copy of the database, made while it is used
   PRUNE HISTORY BEFORE "2026-01-01"                give up replaced versions of claims from before
-  INSPECT AGENTS | BRANCHES | TASKS | ACTIONS [FOR t7] | CONFLICTS | DECISIONS | SOURCES | COLLECTIONS | GRAPH | ENTITIES | ROUTER | MODEL | DATABASE
+  INSPECT AGENTS | BRANCHES | TASKS | ACTIONS [FOR t7] | CONFLICTS | DECISIONS | SOURCES | COLLECTIONS | VIEWS | TRIGGERS | GRAPH | ENTITIES | ROUTER | MODEL | DATABASE | TENANTS
+  INSPECT ADVICE                                   indexes that would have helped what has run
   HELP`

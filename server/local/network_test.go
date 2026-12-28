@@ -152,3 +152,38 @@ func TestStrangersOnTheNetwork(t *testing.T) {
 		}
 	}
 }
+
+func TestTenants(t *testing.T) {
+	dir, at, _ := network(t)
+	owner := dial(t, dir, "user", false)
+	do(t, owner, `REMEMBER x.of = "root"; CREATE TENANT acme`)
+	k, err := DialTenant(dir, "acme", "user", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k.Close()
+	do(t, k, `REMEMBER x.of = "acme"; REGISTER AGENT bot`)
+	if out := do(t, k, `RECALL *`); k.Tenant() != "acme" || strings.Contains(out, "root") {
+		t.Error(k.Tenant(), out)
+	}
+	_, err = DialTenant(dir, "nobody", "user", false)
+	wantErr(t, err, "does not exist")
+	_, err = DialTenant(dir, "acme", "stranger", false)
+	wantErr(t, err, "not registered")
+
+	rs, err := k.Exec(`CREATE TOKEN FOR bot`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	far, err := DialNetwork(strings.Replace(rs[0].Rows[0][1].(string), "localhost:"+aurex.DefaultPort, at, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer far.Close()
+	if out := do(t, far, `RECALL *`); far.Tenant() != "acme" || far.Agent() != "bot" || strings.Contains(out, "root") {
+		t.Error(far.Tenant(), far.Agent(), out)
+	}
+	do(t, owner, `DROP TENANT acme`)
+	_, err = far.Exec(`RECALL *`)
+	wantErr(t, err, "was dropped")
+}

@@ -27,6 +27,40 @@ func (s *Schema) key(v aql.Value) []byte {
 	return binary.BigEndian.AppendUint64(append(make([]byte, 0, 10), 'i'), uint64(n)^1<<63)
 }
 
+// keyOf encodes the primary key of a record.
+func (m *meta) keyOf(r Row) []byte {
+	if m.pk >= 0 {
+		return m.key(r[m.pk])
+	}
+	b := make([]byte, 0, 32)
+	for _, at := range m.pks {
+		b = appendPart(b, r[at])
+	}
+	return b
+}
+
+// keyFrom encodes a primary key from the values of its fields, or the start of one if some
+// of the last are left out.
+func (m *meta) keyFrom(vs []aql.Value) []byte {
+	if m.pk >= 0 {
+		return m.key(vs[0])
+	}
+	b := make([]byte, 0, 32)
+	for _, v := range vs {
+		b = appendPart(b, v)
+	}
+	return b
+}
+
+// appendPart adds one field to a primary key of several. No value's encoding starts with
+// that of another, so byte order is the order of the fields.
+func appendPart(b []byte, v aql.Value) []byte {
+	if n, ok := v.V.(int64); ok {
+		return appendShort(b, n)
+	}
+	return append(append(b, v.V.(string)...), 0) // text never contains 0
+}
+
 // appendShort writes an integer in one to nine bytes, keeping order. The first byte is
 // at least 8, and says how many follow:
 //

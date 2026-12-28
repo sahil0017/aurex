@@ -18,7 +18,7 @@ import (
 
 func readOnly(st aql.Statement) bool {
 	switch st := st.(type) {
-	case aql.Recall, aql.Why, aql.Impact, aql.History, aql.Inspect, aql.Find, aql.Use, aql.Trace, aql.Path, aql.Explain, aql.Backup:
+	case aql.Recall, aql.Why, aql.Impact, aql.History, aql.Inspect, aql.Find, aql.Use, aql.Trace, aql.Path, aql.Explain, aql.Backup, aql.TaskHistory, aql.Query:
 		return true
 	case aql.Reconcile:
 		return st.Prefer == ""
@@ -63,10 +63,13 @@ func (s *Session) run(tx *engine.Tx, st aql.Statement, now time.Time) (*Result, 
 		return s.inspect(tx, st, now)
 	case aql.Branch, aql.Merge, aql.Discard, aql.Use:
 		return s.branching(tx, st, now)
-	case aql.Register, aql.Assign, aql.Resume, aql.Checkpoint, aql.Complete, aql.StartAction, aql.EndAction:
+	case aql.Register, aql.Assign, aql.Resume, aql.Checkpoint, aql.Complete, aql.StartAction, aql.EndAction,
+		aql.NextTask, aql.AlterTask, aql.FailTask, aql.ReleaseTask, aql.CancelTask, aql.RetryTask, aql.TaskHistory:
 		return s.agents(tx, st, now)
-	case aql.CreateToken, aql.RevokeTokens, aql.LimitAgent, aql.Backup, aql.PruneHistory:
+	case aql.CreateToken, aql.RevokeTokens, aql.LimitAgent, aql.Grant, aql.Backup, aql.PruneHistory:
 		return s.access(tx, st, now)
+	case aql.CreateTenant, aql.DropTenant, aql.LimitTenant:
+		return s.manageTenants(tx, st, now)
 	case aql.EmbedWith:
 		return s.embedWith(tx, st)
 	case aql.Connect, aql.Disconnect, aql.Trace, aql.Path:
@@ -299,6 +302,9 @@ func (s *Session) read(tx *engine.Tx, st aql.Statement, now time.Time) (*Result,
 				if err != nil {
 					return nil, err
 				}
+				if tx.Allow != nil && tx.Allow(p.Collection) != nil {
+					content = "not permitted"
+				}
 				if state == "" {
 					state = "unchanged"
 				}
@@ -380,13 +386,20 @@ func (s *Session) inspect(tx *engine.Tx, st aql.Inspect, now time.Time) (*Result
 		if err != nil {
 			return nil, err
 		}
-		r.Columns = []string{"agent", "sandboxed", "trust", "tokens", "limits"}
+		r.Columns = []string{"agent", "sandboxed", "trust", "tokens", "limits", "permissions"}
 		for _, a := range as {
+			if !s.shows(a.Name) {
+				continue
+			}
+			used, err := agent.Space(tx, a.Name)
+			if err != nil {
+				return nil, err
+			}
 			t, _, _, err := v.Trust(cognitive.AgentSource(a.Name))
 			if err != nil {
 				return nil, err
 			}
-			r.row(a.Name, a.Sandboxed, round(t), tokens[a.Name], a.Limits.String())
+			r.row(a.Name, a.Sandboxed, round(t), tokens[a.Name], a.Describe(used), a.Permissions())
 		}
 	case "BRANCHES":
 		bs, err := cognitive.Branches(tx)
@@ -402,13 +415,27 @@ func (s *Session) inspect(tx *engine.Tx, st aql.Inspect, now time.Time) (*Result
 		if err != nil {
 			return nil, err
 		}
-		r.Columns = []string{"task", "title", "agent", "state", "times resumed", "checkpoint", "result"}
+		r.Columns = []string{"task", "title", "agent", "state", "times resumed", "checkpoint", "result", "priority", "due", "waiting for"}
 		for _, t := range ts {
-			r.row(t.ID, t.Title, t.Agent, t.State, t.Epoch, t.Checkpoint, t.Result)
+			if t.Agent != "" && !s.shows(t.Agent) {
+				continue
+			}
+			waits, _, err := t.Waits(tx, now)
+			if err != nil {
+				return nil, err
+			}
+			who := t.Agent
+			if who == "" {
+				who = "ANYONE"
+			}
+			r.row(t.ID, t.Title, who, t.State, t.Epoch, t.Checkpoint, t.Result, t.Priority, when(t.Due), waits)
 		}
 	case "ACTIONS":
 		as, err := agent.Actions(tx, st.Name)
 		if err != nil {
+			return nil, err
+		}
+		if as, err = s.ownActions(tx, as); err != nil {
 			return nil, err
 		}
 		r.Columns = []string{"task", "action", "state", "attempts", "result", "at", "key"}
@@ -454,14 +481,20 @@ func (s *Session) inspect(tx *engine.Tx, st aql.Inspect, now time.Time) (*Result
 		}
 		r.Columns = []string{"collection", "fields", "indexes"}
 		for _, c := range cs {
+			if a := s.rules(); a.Restricted && a.Rights[agent.On(c.Name)] == (agent.Right{}) {
+				continue
+			}
 			var fs []string
 			for _, f := range c.Fields {
 				t := aql.Name(f.Name) + ": " + f.TypeName()
-				if f.PrimaryKey {
+				if f.PrimaryKey && c.Key == nil {
 					t += " PRIMARY KEY"
 				}
 				if f.NotNull {
 					t += " NOT NULL"
+				}
+				if f.Default != "" {
+					t += " DEFAULT " + f.Default
 				}
 				if f.References != "" {
 					t += " REFERENCES " + aql.Name(f.References)
@@ -470,6 +503,16 @@ func (s *Session) inspect(tx *engine.Tx, st aql.Inspect, now time.Time) (*Result
 					}
 				}
 				fs = append(fs, t)
+			}
+			if c.Key != nil {
+				var on []string
+				for _, k := range c.Key {
+					on = append(on, aql.Name(k))
+				}
+				fs = append(fs, "PRIMARY KEY ("+strings.Join(on, ", ")+")")
+			}
+			for _, x := range c.Checks {
+				fs = append(fs, "CHECK ("+x+")")
 			}
 			var xs []string
 			for _, x := range c.Indexes {
@@ -488,11 +531,39 @@ func (s *Session) inspect(tx *engine.Tx, st aql.Inspect, now time.Time) (*Result
 			}
 			r.row(c.Name, strings.Join(fs, ", "), strings.Join(xs, ", "))
 		}
+	case "VIEWS":
+		vs, err := record.Views(tx)
+		if err != nil {
+			return nil, err
+		}
+		r.Columns = []string{"view", "query"}
+		for _, v := range vs {
+			r.row(v[0], v[1])
+		}
+	case "TRIGGERS":
+		cs, err := record.List(tx)
+		if err != nil {
+			return nil, err
+		}
+		r.Columns = []string{"trigger", "collection", "runs"}
+		for _, c := range cs {
+			if a := s.rules(); a.Restricted && a.Rights[agent.On(c.Name)] == (agent.Right{}) {
+				continue
+			}
+			for _, x := range c.Triggers {
+				r.row(x.Name, c.Name, x.Text(c.Name))
+			}
+		}
+	case "ADVICE":
+		return s.db.advice.list(tx)
 	case "GRAPH":
 		return s.inspectGraph(tx)
 	case "ENTITIES":
 		return s.inspectEntities(tx)
 	case "DATABASE":
+		if s.db.of != nil { // the files are not its own
+			return say("records and indexes are intact"), record.Check(tx)
+		}
 		c, err := tx.Check()
 		if err != nil {
 			return nil, err
@@ -500,7 +571,12 @@ func (s *Session) inspect(tx *engine.Tx, st aql.Inspect, now time.Time) (*Result
 		if err := record.Check(tx); err != nil {
 			return nil, err
 		}
+		if err := checkTenants(tx); err != nil {
+			return nil, err
+		}
 		return say("storage is intact: %d pages, %d free", c.Pages, c.FreePages), nil
+	case "TENANTS":
+		return s.inspectTenants(tx)
 	case "MERGE":
 		as, records, cs, err := cognitive.PreviewMerge(tx, st.Name, now)
 		if err != nil {
@@ -558,6 +634,13 @@ func (s *Session) branching(tx *engine.Tx, st aql.Statement, now time.Time) (*Re
 	case aql.Discard:
 		if err := s.mayWrite(tx, st.Name); err != nil {
 			return nil, err
+		}
+		if s.rules().Restricted {
+			if b, err := cognitive.GetBranch(tx, st.Name); err != nil {
+				return nil, err
+			} else if b.Agent != s.st.agent.Name {
+				return nil, fmt.Errorf("agent %s has no permission to discard a branch that it did not create", aql.Name(s.st.agent.Name))
+			}
 		}
 		parent, err := cognitive.DiscardBranch(tx, st.Name)
 		if err != nil {
@@ -624,28 +707,81 @@ func (s *Session) agents(tx *engine.Tx, st aql.Statement, now time.Time) (*Resul
 		if err := s.notSandboxed("assign tasks"); err != nil {
 			return nil, err
 		}
-		t, err := agent.Assign(tx, st.Title, st.Agent, now)
+		if agent.Planned(st) {
+			if err := s.queue(tx); err != nil {
+				return nil, err
+			}
+		}
+		t, err := agent.Assign(tx, st, me, now)
 		if err != nil {
 			return nil, err
 		}
+		if t.Pool {
+			return say("added %s for anyone to take", t.ID), nil
+		}
 		return say("assigned %s to %s", t.ID, aql.Name(t.Agent)), nil
+	case aql.AlterTask, aql.CancelTask, aql.RetryTask:
+		return s.manageTask(tx, st, now)
+	case aql.NextTask:
+		if err := s.queue(tx); err != nil {
+			return nil, err
+		}
+		t, soon, err := agent.Next(tx, me, now)
+		if err != nil {
+			return nil, err
+		}
+		if t == nil {
+			r := &Result{Message: "no task is ready", Columns: taskColumns}
+			if !soon.IsZero() {
+				r.note("the next will be at %s", soon.Format(time.RFC3339))
+			}
+			return r, nil
+		}
+		return s.took(tx, t, "took")
 	case aql.Resume:
 		t, err := agent.Resume(tx, st.Task, me, now)
 		if err != nil {
 			return nil, err
 		}
-		s.st.epochs[t.ID] = t.Epoch
-		r := &Result{Message: fmt.Sprintf("resumed %s (attempt %d): %s", t.ID, t.Epoch, t.Title), Columns: []string{"checkpoint"}}
-		if t.Checkpoint == "" {
-			r.note("there is no checkpoint yet, so start from the beginning")
-		} else {
+		r, err := s.took(tx, &t, "resumed")
+		if err != nil {
+			return nil, err
+		}
+		r.Columns, r.Rows = []string{"checkpoint"}, nil
+		if t.Checkpoint != "" {
 			r.row(t.Checkpoint)
 		}
-		open, err := agent.Unfinished(tx, t.ID)
-		if len(open) > 0 {
-			r.note("started before and not finished, so find out whether they happened: %s", strings.Join(open, ", "))
+		return r, nil
+	case aql.FailTask:
+		if err := s.queue(tx); err != nil {
+			return nil, err
 		}
-		return r, err
+		t, again, err := agent.Fail(tx, st.Task, me, s.st.epochs[st.Task], st.Reason, now)
+		if err != nil {
+			return nil, err
+		}
+		if t.State == agent.Gone {
+			return repeats(say("%s failed for good, after %s", t.ID, plural(t.Failures, "failure")), again), nil
+		}
+		return say("%s failed and can be tried again from %s", t.ID, t.Start.Format(time.RFC3339)), nil
+	case aql.ReleaseTask:
+		if err := s.queue(tx); err != nil {
+			return nil, err
+		}
+		return say("released %s", st.Task), agent.Release(tx, st.Task, me, s.st.epochs[st.Task], now)
+	case aql.TaskHistory:
+		t, es, err := agent.Events(tx, st.Task)
+		if err != nil {
+			return nil, err
+		}
+		if t.Agent != "" && !s.shows(t.Agent) {
+			return nil, fmt.Errorf("agent %s has no permission to see the tasks of others", aql.Name(me))
+		}
+		r := &Result{Columns: []string{"at", "agent", "event", "text"}, Message: plural(len(es), "event")}
+		for _, e := range es {
+			r.row(e.At.Format(time.RFC3339Nano), e.Agent, e.What, e.Text)
+		}
+		return r, nil
 	case aql.StartAction:
 		if s.tx != nil {
 			return nil, errors.New("START ACTION must be saved before you act, so it cannot be used inside BEGIN")
@@ -675,15 +811,16 @@ func (s *Session) agents(tx *engine.Tx, st aql.Statement, now time.Time) (*Resul
 		}
 		return say("finished %s", aql.Quote(st.Name)), nil
 	case aql.Checkpoint:
-		if err := agent.Report(tx, st.Task, me, s.st.epochs[st.Task], st.State, false, now); err != nil {
+		if err := agent.Checkpoint(tx, st.Task, me, s.st.epochs[st.Task], st.State, now); err != nil {
 			return nil, err
 		}
 		return say("saved checkpoint for %s", st.Task), nil
 	case aql.Complete:
-		if err := agent.Report(tx, st.Task, me, s.st.epochs[st.Task], st.Result, true, now); err != nil {
+		again, err := agent.Complete(tx, st.Task, me, s.st.epochs[st.Task], st.Result, now)
+		if err != nil {
 			return nil, err
 		}
-		r := say("completed %s", st.Task)
+		r := repeats(say("completed %s", st.Task), again)
 		open, err := agent.Unfinished(tx, st.Task)
 		if len(open) > 0 {
 			r.note("it is not known whether these happened: %s", strings.Join(open, ", "))
@@ -701,8 +838,15 @@ func (s *Session) records(tx *engine.Tx, st aql.Statement, now time.Time) (*Resu
 		}
 		return &Result{Columns: fields, Rows: rows, Message: plural(len(rows), "record")}, nil
 	}
+	if q, ok := st.(aql.Query); ok {
+		fields, rows, err := record.RunQuery(s.env(tx, now), &q)
+		if err != nil {
+			return nil, err
+		}
+		return &Result{Columns: fields, Rows: rows, Message: plural(len(rows), "record")}, nil
+	}
 	switch st.(type) {
-	case aql.Insert, aql.Update, aql.Remove:
+	case aql.Insert, aql.Update, aql.Remove, aql.InsertQuery, aql.UpdateQuery, aql.RemoveQuery:
 		if err := s.mayWrite(tx, s.st.branch); err != nil {
 			return nil, err
 		}
@@ -721,19 +865,42 @@ func (s *Session) records(tx *engine.Tx, st aql.Statement, now time.Time) (*Resu
 				return say("collection %s already exists and was left as it is", aql.Name(st.Name)), err
 			}
 		}
+		s.relimit = true // for CHECK and DEFAULT, which an earlier AUREX would ignore
 		return say("created collection %s", aql.Name(st.Name)), record.Create(tx, st)
+	case aql.CreateView:
+		s.relimit = true
+		return say("created view %s", aql.Name(st.Name)), record.CreateView(s.env(tx, now), st)
+	case aql.DropView:
+		if ok, err := record.DropView(tx, st); err != nil || !ok {
+			return say("there is no view %s", aql.Name(st.Name)), err
+		}
+		return say("dropped view %s", aql.Name(st.Name)), nil
+	case aql.CreateTrigger:
+		s.relimit = true
+		return say("created trigger %s on %s", aql.Name(st.Name), aql.Name(st.Collection)), record.CreateTrigger(tx, st)
+	case aql.DropTrigger:
+		if ok, err := record.DropTrigger(tx, st); err != nil || !ok {
+			return say("there is no trigger %s", aql.Name(st.Name)), err
+		}
+		return say("dropped trigger %s", aql.Name(st.Name)), nil
 	case aql.DropCollection:
 		if st.IfExists {
 			if ok, err := record.Exists(tx, st.Name); err != nil || !ok {
 				return say("there is no collection %s", aql.Name(st.Name)), err
 			}
 		}
+		// A later collection of the same name is another one.
+		if err := agent.Forget(tx, st.Name); err != nil {
+			return nil, err
+		}
+		s.relimit = true
 		return say("dropped collection %s", aql.Name(st.Name)), record.Drop(tx, st.Name)
 	case aql.AlterCollection:
 		refs, err := record.Alter(tx, st)
 		if err != nil {
 			return nil, err
 		}
+		s.relimit = s.relimit || st.Field.Default != ""
 		what := map[string]string{"ADD": "added field %s to %s", "RENAME": "renamed field %s in %s", "DROP": "dropped field %s from %s"}[st.What]
 		r := say(what, aql.Name(st.Field.Name), aql.Name(st.Collection))
 		return r, s.noteStale(tx, r, refs, now)
@@ -743,7 +910,7 @@ func (s *Session) records(tx *engine.Tx, st aql.Statement, now time.Time) (*Resu
 		return say("dropped index %s on %s", aql.Name(st.Name), aql.Name(st.Collection)), record.DropIndex(tx, st)
 	case aql.Insert:
 		n, err := record.Insert(tx, s.st.branch, st)
-		return &Result{Message: "inserted " + plural(n, "record")}, err
+		return s.inserted(tx, n, err, now)
 	case aql.Update:
 		refs, err := record.Update(tx, s.st.branch, st)
 		if err != nil {
@@ -751,8 +918,24 @@ func (s *Session) records(tx *engine.Tx, st aql.Statement, now time.Time) (*Resu
 		}
 		r := say("updated %s", plural(len(refs), "record"))
 		return r, s.noteStale(tx, r, refs, now)
-	case aql.Remove:
-		x, err := record.Remove(tx, s.st.branch, st)
+	case aql.InsertQuery:
+		n, err := record.InsertQuery(s.env(tx, now), st)
+		return s.inserted(tx, n, err, now)
+	case aql.UpdateQuery:
+		refs, err := record.UpdateQuery(s.env(tx, now), st)
+		if err != nil {
+			return nil, err
+		}
+		r := say("updated %s", plural(len(refs), "record"))
+		return r, s.noteStale(tx, r, refs, now)
+	case aql.Remove, aql.RemoveQuery:
+		var x *record.Removed
+		var err error
+		if q, ok := st.(aql.RemoveQuery); ok {
+			x, err = record.RemoveQuery(s.env(tx, now), q)
+		} else {
+			x, err = record.Remove(tx, s.st.branch, st.(aql.Remove))
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -766,4 +949,13 @@ func (s *Session) records(tx *engine.Tx, st aql.Statement, now time.Time) (*Resu
 		return r, s.noteStale(tx, r, x.Changed, now)
 	}
 	return nil, fmt.Errorf("unhandled statement %T", st)
+}
+
+// inserted reports new records, and what became of others through triggers.
+func (s *Session) inserted(tx *engine.Tx, n int, err error, now time.Time) (*Result, error) {
+	r := say("inserted %s", plural(n, "record"))
+	if err != nil {
+		return r, err
+	}
+	return r, s.noteStale(tx, r, nil, now)
 }

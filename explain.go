@@ -13,6 +13,12 @@ import (
 
 // noteStale reports claims that no longer hold because records changed.
 func (s *Session) noteStale(tx *engine.Tx, r *Result, refs []aql.RecordRef, now time.Time) error {
+	if also := record.Touched(tx); also != nil {
+		refs = append(refs[:len(refs):len(refs)], also...)
+	}
+	if len(refs) == 0 {
+		return nil
+	}
 	v, err := cognitive.NewView(tx, s.st.branch, now)
 	if err != nil {
 		return err
@@ -43,6 +49,12 @@ func (s *Session) explain(tx *engine.Tx, st aql.Explain, now time.Time) (*Result
 	switch q := st.Statement.(type) {
 	case aql.Find:
 		x, err = record.ExplainFind(tx, s.st.branch, q, st.Analyze)
+	case aql.Query:
+		x, err = record.ExplainQuery(s.env(tx, now), &q, st.Analyze)
+	case aql.UpdateQuery:
+		x, err = record.ExplainQuery(s.env(tx, now), selectOf(q.Collection, q.Where), false)
+	case aql.RemoveQuery:
+		x, err = record.ExplainQuery(s.env(tx, now), selectOf(q.Collection, q.Where), false)
 	case aql.Update:
 		x, err = record.ExplainChange(tx, s.st.branch, q.Collection, q.Where)
 	case aql.Remove:

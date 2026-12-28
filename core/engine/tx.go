@@ -1,10 +1,14 @@
 package engine
 
 import (
+	"time"
+
 	"bytes"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
+	"strings"
 	"sync"
 
 	"github.com/sahil0017/aurex/core/index/btree"
@@ -19,6 +23,7 @@ import (
 // after they are durable in the log. Rolling back just discards them.
 type Tx struct {
 	db        *DB
+	space     string
 	writable  bool
 	done      bool
 	committed bool
@@ -31,10 +36,19 @@ type Tx struct {
 	// Memo is for callers to keep what they have worked out from this transaction,
 	// so that later statements in it need not do so again.
 	Memo map[string]any
+	// Allow, if set, is asked before a query reads a collection of records, by its name.
+	Allow func(collection string) error
 	// Timed asks callers to time their steps, for EXPLAIN ANALYZE.
 	Timed bool
 	// Stop, once closed, makes reading fail with ErrStopped. Clear it before committing.
 	Stop <-chan struct{}
+	// Wasted is told of reads that passed over many records to keep a few, and of the
+	// index that would save it.
+	Wasted func(index string, read, kept int)
+	// Nested is how many triggers have led to what is being done.
+	Nested int
+	// Now is the time for what the transaction writes, or zero for the present.
+	Now time.Time
 
 	// Numbers is for callers to say where the numbers they give things come from.
 	Numbers any
@@ -42,6 +56,7 @@ type Tx struct {
 	Ended func(committed bool)
 
 	sketch bool
+	grown  int                    // pages taken into use, less those given up
 	later  map[string]*later      // writes waiting, by collection
 	open   map[string]*Collection // returned before; each notices changes to the catalog
 }
@@ -71,9 +86,9 @@ func (db *DB) Begin(writable bool) (*Tx, error) {
 			db.writer.Unlock()
 			return nil, err
 		}
-		return &Tx{db: db, writable: true, snapTx: ^uint64(0), shadows: make(map[page.ID]*shadow, 8)}, nil
+		return &Tx{db: db, space: db.space, writable: true, snapTx: ^uint64(0), shadows: make(map[page.ID]*shadow, 8)}, nil
 	}
-	tx := &Tx{db: db, writable: false}
+	tx := &Tx{db: db, space: db.space, writable: false}
 	snap, err := db.snaps.acquire(tx, &db.failed)
 	if err != nil {
 		return nil, err
@@ -254,6 +269,7 @@ func (g pager) Mut(id page.ID) (page.Page, error) {
 }
 
 func (g pager) Alloc(t page.Type) (page.Page, error) {
+	g.tx.grown++
 	meta, err := g.Mut(0)
 	if err != nil {
 		return nil, err
@@ -278,6 +294,7 @@ func (g pager) Alloc(t page.Type) (page.Page, error) {
 }
 
 func (g pager) Free(id page.ID) error {
+	g.tx.grown--
 	meta, err := g.Mut(0)
 	if err != nil {
 		return err
@@ -422,7 +439,11 @@ func (g poolPager) Version() uint64                    { return 0 }
 func (tx *Tx) Shared() *sync.Map {
 	if tx.catVer == 0 {
 		if cs := tx.db.catCache.Load(); cs != nil && (tx.latest() || tx.snapTx == cs.txID) {
-			return cs.shared
+			if tx.space == "" {
+				return cs.shared
+			}
+			m, _ := cs.spaces.LoadOrStore(tx.space, new(sync.Map))
+			return m.(*sync.Map)
 		}
 	}
 	return nil
@@ -439,7 +460,7 @@ func (tx *Tx) Collection(name string) (*Collection, error) {
 	if c := tx.open[name]; c != nil && c.catVer == tx.catVer {
 		return c, nil
 	}
-	c, err := tx.collection(name)
+	c, err := tx.collection(tx.space + name)
 	if err != nil {
 		return nil, err
 	}
@@ -474,6 +495,7 @@ func (tx *Tx) CreateCollection(name string) (*Collection, error) {
 	if err := tx.check(true); err != nil {
 		return nil, err
 	}
+	name = tx.space + name
 	cat, err := tx.catalog()
 	if err != nil {
 		return nil, err
@@ -502,6 +524,7 @@ func (tx *Tx) DropCollection(name string) error {
 	if err := tx.check(true); err != nil {
 		return err
 	}
+	name = tx.space + name
 	t, err := (&Collection{tx: tx, name: name}).tree()
 	if err != nil {
 		return err
@@ -520,8 +543,20 @@ func (tx *Tx) DropCollection(name string) error {
 	return tx.spoil(err)
 }
 
-// Collections returns the names of all collections in order.
+// Collections returns the names of all collections in order, in the space it reads.
 func (tx *Tx) Collections() ([]string, error) {
+	all, err := tx.collections(tx.space)
+	if tx.space != "" {
+		for i, n := range all {
+			all[i] = n[len(tx.space):]
+		}
+		return all, err
+	}
+	return slices.DeleteFunc(all, func(n string) bool { return strings.HasPrefix(n, spacePrefix) }), err
+}
+
+// collections returns full names, of every space if the prefix is empty.
+func (tx *Tx) collections(prefix string) ([]string, error) {
 	if err := tx.check(false); err != nil {
 		return nil, err
 	}
@@ -530,8 +565,8 @@ func (tx *Tx) Collections() ([]string, error) {
 		return nil, err
 	}
 	var out []string
-	c := cat.Seek(nil)
-	for ; c.Valid(); c.Next() {
+	c := cat.Seek([]byte(prefix))
+	for ; c.Valid() && bytes.HasPrefix(c.Key(), []byte(prefix)); c.Next() {
 		out = append(out, string(c.Key()))
 	}
 	return out, c.Err()
@@ -737,7 +772,7 @@ func (tx *Tx) Check() (Report, error) {
 	if _, err := cat.Check(visit); err != nil {
 		return r, fmt.Errorf("catalog: %w", err)
 	}
-	names, err := tx.Collections()
+	names, err := tx.collections("")
 	if err != nil {
 		return r, err
 	}

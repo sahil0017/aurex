@@ -16,12 +16,13 @@ struct Field: Identifiable, Hashable {
         rest = rest.drop { $0 == ":" || $0 == " " }
         type = String(rest.prefix { $0 != " " })
         rest = rest.dropFirst(type.count)
-        if let at = rest.range(of: " REFERENCES ") {
+        if let at = rest.range(of: " REFERENCES ", options: .backwards) {
             let options = rest[..<at.lowerBound]
             (references, rest) = AQL.takeName(rest[at.upperBound...])
             if let on = rest.range(of: "ON REMOVE ") { onRemove = String(rest[on.upperBound...]) }
             rest = options
         }
+        if let at = rest.range(of: " DEFAULT ") { rest = rest[..<at.lowerBound] }
         primaryKey = rest.contains("PRIMARY KEY")
         notNull = rest.contains("NOT NULL")
     }
@@ -74,13 +75,30 @@ struct Collection: Identifiable, Hashable {
     private var fieldText: String
     private var indexText: [String]
     var id: String { name }
-    var key: Field? { fields.first { $0.primaryKey } }
+    /// The fields of the primary key, in its order.
+    private(set) var keys: [Field] = []
+    /// The primary key, if it has only one field.
+    var key: Field? { keys.count == 1 ? keys[0] : nil }
+
+    /// A condition that only one record meets, with its key's values written by add.
+    func isRecord(_ key: [Value], _ add: (Value) -> String) -> String {
+        zip(keys, key).map { "\(AQL.short($0.name)) = \(add($1))" }.joined(separator: " AND ")
+    }
 
     init(_ r: Row) {
         name = r.text("collection")
         fieldText = r.text("fields")
         indexText = AQL.split(r.text("indexes"), at: ",")
-        fields = AQL.split(fieldText, at: ",").map(Field.init(parsing:))
+        // After the fields come PRIMARY KEY (a, b), if it has several, and any CHECK (...).
+        var several: [String] = [], all: [Field] = []
+        for part in AQL.split(fieldText, at: ",") {
+            if part.hasPrefix("PRIMARY KEY (") {
+                several = AQL.split(String(part.dropFirst(13).dropLast()), at: ",").map { AQL.takeName($0[...]).0 }
+            } else if !part.hasPrefix("CHECK (") { all.append(Field(parsing: part)) }
+        }
+        for i in all.indices where several.contains(all[i].name) { all[i].primaryKey = true }
+        fields = all
+        keys = several.isEmpty ? all.filter(\.primaryKey) : several.compactMap { n in all.first { $0.name == n } }
         indexes = indexText.map(Index.init(parsing:))
     }
 

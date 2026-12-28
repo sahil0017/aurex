@@ -158,7 +158,7 @@ var sqlTypes = map[string]string{
 }
 
 // column reads a field as SQL defines it. target is the field a reference names.
-func (p *parser) column() (f Field, target string, unique bool) {
+func (p *parser) column() (f Field, target string, unique bool, checks []string) {
 	f.Name = p.name("a column name")
 	at := p.i
 	word := strings.ToUpper(p.name("a type"))
@@ -185,13 +185,25 @@ func (p *parser) column() (f Field, target string, unique bool) {
 			unique = true
 		case f.References == "" && p.word("REFERENCES"):
 			target = p.references(&f)
-		case p.word("DEFAULT"), p.word("CHECK"), p.word("GENERATED"), p.word("AUTO_INCREMENT"), p.word("AUTOINCREMENT"), p.word("COLLATE"):
+		case f.Default == "" && p.word("DEFAULT"):
+			f.Default = p.kept(func() { p.sumNode() })
+		case p.word("CHECK"):
+			checks = append(checks, p.check())
+		case p.word("GENERATED"), p.word("AUTO_INCREMENT"), p.word("AUTOINCREMENT"), p.word("COLLATE"):
 			p.i--
 			p.fail("this is not in the part of SQL that AUREX has (see docs/sql.md)")
 		default:
 			return
 		}
 	}
+}
+
+// check reads the condition in CHECK (...).
+func (p *parser) check() string {
+	p.needPunct("(")
+	text := p.kept(func() { p.node() })
+	p.needPunct(")")
+	return text
 }
 
 // references reads the rest of REFERENCES table (field) ON DELETE ...
@@ -214,6 +226,26 @@ func (p *parser) references(f *Field) (target string) {
 	return target
 }
 
+// keyFields reads the fields of PRIMARY KEY (a, b), and marks them. It returns nil if there
+// is only one, as if that had been written with the field.
+func (p *parser) keyFields(fs []Field) []string {
+	p.needPunct("(")
+	at := p.i
+	names := p.names()
+	for _, n := range names {
+		i := slices.IndexFunc(fs, func(f Field) bool { return f.Name == n })
+		if i < 0 {
+			p.i = at
+			p.fail(fmt.Sprintf("%s is not defined before this", Name(n)))
+		}
+		fs[i].PrimaryKey = true
+	}
+	if len(names) == 1 {
+		return nil
+	}
+	return names
+}
+
 func (p *parser) createTable() Statement {
 	s := CreateCollection{IfMissing: p.word("IF", "NOT", "EXISTS"), Targets: map[string]string{}}
 	s.Name = p.name("a table name")
@@ -232,21 +264,23 @@ func (p *parser) createTable() Statement {
 		f := find(p.name("a column name"))
 		if p.punct(",") {
 			p.i--
-			p.fail("a key can have only one column here")
+			p.fail("a reference can have only one column here")
 		}
 		p.needPunct(")")
 		return f
 	}
 	for {
 		switch {
-		case p.word("PRIMARY", "KEY"):
-			one().PrimaryKey = true
+		case s.Key == nil && p.word("PRIMARY", "KEY"):
+			s.Key = p.keyFields(s.Fields)
 		case p.word("FOREIGN", "KEY"):
 			f := one()
 			p.need("REFERENCES")
 			if t := p.references(f); t != "" {
 				s.Targets[f.Name] = t
 			}
+		case p.word("CHECK"):
+			s.Checks = append(s.Checks, p.check())
 		case p.word("UNIQUE"):
 			p.needPunct("(")
 			names := p.names()
@@ -255,7 +289,8 @@ func (p *parser) createTable() Statement {
 			}
 			s.Unique = append(s.Unique, names)
 		default:
-			f, target, unique := p.column()
+			f, target, unique, checks := p.column()
+			s.Checks = append(s.Checks, checks...)
 			s.Fields = append(s.Fields, f)
 			if target != "" {
 				s.Targets[f.Name] = target
@@ -281,9 +316,10 @@ func (p *parser) alterTable() Statement {
 		at := p.i
 		var target string
 		var unique bool
-		if s.Field, target, unique = p.column(); unique || target != "" {
+		var checks []string
+		if s.Field, target, unique, checks = p.column(); unique || target != "" || checks != nil {
 			p.i = at
-			p.fail("here, use CREATE UNIQUE INDEX instead of UNIQUE, and REFERENCES without a column")
+			p.fail("here, use CREATE UNIQUE INDEX instead of UNIQUE, REFERENCES without a column, and no CHECK")
 		}
 	case "RENAME":
 		s.Field.Name = p.name("a column name")

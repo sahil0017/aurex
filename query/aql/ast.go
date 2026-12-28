@@ -22,7 +22,8 @@ type Details struct {
 	Embedding   []float32
 }
 
-// RecordRef names a record by its primary key, as in customers(42).
+// RecordRef names a record by its primary key, as in customers(42). If that has several
+// fields, Key holds a Key.
 type RecordRef struct {
 	Collection string
 	Key        Value
@@ -152,8 +153,31 @@ type (
 	// LimitAgent replaces an agent's limits. 0 means none.
 	LimitAgent struct {
 		Agent               string
-		Statements, Seconds int // per minute, and for each statement or transaction
+		Statements, Seconds int   // per minute, and for each statement or transaction
+		Space               int64 // bytes
 	}
+	CreateTenant struct{ Name string }
+	DropTenant   struct{ Name string }
+	// UseTenant moves the session to a tenant, or out of any if Name is empty.
+	UseTenant struct{ Name string }
+	// LimitTenant replaces a tenant's limits, which are those of LimitAgent for all its
+	// agents together.
+	LimitTenant struct {
+		Tenant              string
+		Statements, Seconds int
+		Space               int64
+	}
+	// Grant allows an agent more, or, if Revoke is set, less.
+	Grant struct {
+		Agent       string
+		Revoke      bool
+		All         bool // everything, instead of what follows
+		Read, Write bool
+		On          []Target
+	}
+	// Target is what a permission is for: "KNOWLEDGE", "RELATIONS" or, if What is empty, a
+	// collection.
+	Target struct{ What, Collection string }
 	Backup struct{ To string }
 	// PruneHistory removes versions of claims that had been replaced by a time.
 	PruneHistory struct{ Before time.Time }
@@ -168,7 +192,32 @@ type (
 		Failed           bool
 	}
 
-	Assign     struct{ Title, Agent string }
+	// Assign creates a task, which any agent may take if Agent is empty.
+	Assign struct {
+		Title, Agent string
+		TaskPlan
+	}
+	// AlterTask changes what is given. To is another agent, or empty for any.
+	AlterTask struct {
+		Task string
+		To   *string
+		TaskPlan
+	}
+	// TaskPlan says when a task is to be done, and by when. Nil fields were not given.
+	TaskPlan struct {
+		Priority     *int
+		After        []string // tasks to be done before
+		Start, Due   *time.Time
+		Lease, Every *time.Duration
+		Retries      *int
+	}
+	NextTask    struct{}
+	FailTask    struct{ Task, Reason string }
+	ReleaseTask struct{ Task string }
+	CancelTask  struct{ Task, Reason string }
+	RetryTask   struct{ Task string }
+	TaskHistory struct{ Task string }
+
 	Resume     struct{ Task string }
 	Checkpoint struct{ Task, State string }
 	Complete   struct{ Task, Result string }
@@ -183,6 +232,8 @@ type (
 		OnRemove            string // "" to refuse, "CASCADE" or "SET NULL"
 		// For a DECIMAL, the most digits in all and how many come after the point.
 		Digits, Places uint8 `json:",omitempty"`
+		// Default is an expression for the value of a record that is not given one.
+		Default string `json:",omitempty"`
 	}
 	CreateCollection struct {
 		Name      string
@@ -190,6 +241,8 @@ type (
 		Unique    [][]string        // each needing a unique index
 		Targets   map[string]string // the field that a reference names, by field, if it does
 		IfMissing bool
+		Checks    []string // conditions that no record may fail
+		Key       []string // the fields of the primary key in order, if there are several
 	}
 	DropCollection struct {
 		Name     string

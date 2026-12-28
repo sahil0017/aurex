@@ -22,17 +22,20 @@ What it does today:
   explain, predict and look back.
 - **Branches for agents:** work in isolation, then merge with checks for
   contradictions and for reasoning whose basis has moved. Records branch too.
-- **Resumable tasks:** checkpoints saved atomically with what was learned.
+- **Tasks for agents:** checkpoints saved atomically with what was learned, and a queue with
+  priorities, dependencies, schedules, retries and a history of who did what.
 - **Typed records:** collections with schemas, references, indexes, joins, totals, grouping
-  and `EXPLAIN`, in AQL or [part of SQL](docs/sql.md).
+  and `EXPLAIN`, in AQL or [SQL](docs/sql.md), with subqueries, window functions, views and triggers.
+  One query can combine records with knowledge, relations and tasks.
   Knowledge can rest on a record, and becomes stale when the record changes.
 - **Search:** by words, or by meaning with a model in [Ollama](https://ollama.com).
 - **AI access:** an MCP server, with sandboxed agents.
 - **A macOS app:** see what is believed and why, settle conflicts, and edit records.
 - **Durable storage:** crash-safe transactions, tested by cutting power at every
   disk operation. Transactions can work at the same time.
-- **Safe to share:** network access with tokens and encrypted connections, limits for
-  each agent, encryption on disk, and backups while the database is in use.
+- **Safe to share:** network access with tokens and encrypted connections, limits and
+  permissions for each agent, encryption on disk, and backups while the database is in use.
+- **Tenants:** separate databases within one, each with its own agents, data and limits.
 
 It is an early version for a single machine. It has no clustering yet; see the
 [roadmap](docs/roadmap.md). The file format may still change: once 0.4.1 has

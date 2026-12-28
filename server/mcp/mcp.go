@@ -103,7 +103,7 @@ func handle(s Session, line []byte) *response {
 		resp.Result = object{
 			"protocolVersion": v,
 			"capabilities":    object{"tools": object{}},
-			"serverInfo":      object{"name": "aurex", "version": "0.4.1"},
+			"serverInfo":      object{"name": "aurex", "version": "0.5.0"},
 		}
 	case "ping":
 		resp.Result = object{}

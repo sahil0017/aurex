@@ -23,7 +23,8 @@ type group struct {
 	lead    chan struct{} // holds a token while someone is committing
 	mu      sync.Mutex
 	waiting []*call
-	commits int // attempts, for tests
+	commits int                    // attempts, for tests
+	last    func(*engine.Tx) error // called before each commit, if set
 }
 
 type call struct {
@@ -118,6 +119,9 @@ func (g *group) try(cs []*call) (bad int, err error) {
 				bad = i
 				return err
 			}
+		}
+		if g.last != nil {
+			return g.last(tx)
 		}
 		return nil
 	})

@@ -163,7 +163,7 @@ func lexInto(out []token, s string) ([]token, error) {
 			n := 1
 			if i+1 < len(s) {
 				switch s[i : i+2] {
-				case "!=", "<>", "<=", ">=":
+				case "!=", "<>", "<=", ">=", "||":
 					n = 2
 				}
 			}

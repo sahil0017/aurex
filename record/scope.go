@@ -45,6 +45,11 @@ func (c col) leaves() []col {
 func newScope(tx *engine.Tx, branch string, q *aql.Find) (*scope, error) {
 	sc := &scope{alias: q.Alias}
 	add := func(collection, alias string) error {
+		if tx.Allow != nil {
+			if err := tx.Allow(collection); err != nil {
+				return err
+			}
+		}
 		t, err := open(tx, branch, collection)
 		if err != nil {
 			return err
@@ -77,6 +82,9 @@ func (sc *scope) split(name string) (int, string, error) {
 		if rest, ok := strings.CutPrefix(name, sc.alias+aql.PathSep); ok && sc.alias != "" {
 			return 0, rest, nil
 		}
+		if sc.alias == "" {
+			name = sc.sources[0].t.local(name)
+		}
 		return 0, name, nil
 	}
 	head, rest, more := strings.Cut(name, aql.PathSep)
@@ -97,6 +105,23 @@ func (sc *scope) split(name string) (int, string, error) {
 		return 0, "", fmt.Errorf("none of the collections joined has the name or a field %s", aql.Name(head))
 	}
 	return found, name, nil
+}
+
+// local leaves out the name of the collection before one of its own fields, as in
+// customers.id, unless it has a field called that.
+func (t *table) local(path string) string {
+	head, rest, more := strings.Cut(path, aql.PathSep)
+	if _, field := t.at[head]; more && !field && head == t.Name {
+		return rest
+	}
+	return path
+}
+
+func (t *table) localAll(path string) (string, error) {
+	if aql.IsCalc(path) {
+		return aql.MapLeaves(path, t.localAll)
+	}
+	return t.local(path), nil
 }
 
 // clean rewrites a path or total so that it has one form.
@@ -204,7 +229,6 @@ func (sc *scope) tidy(q *aql.Find) (names []string, err error) {
 			every(s)
 		}
 	}
-	simple := !sc.joined() && sc.alias == "" // names are clean already
 	last := func(f string) string { return f[strings.LastIndex(f, aql.PathSep)+1:] }
 	var uses map[string]int
 	if q.Short {
@@ -230,9 +254,6 @@ func (sc *scope) tidy(q *aql.Find) (names []string, err error) {
 		}
 	}
 	q.Fields = fields
-	if simple {
-		return names, nil
-	}
 	clean := func(list []string) {
 		for i, f := range list {
 			if err == nil {

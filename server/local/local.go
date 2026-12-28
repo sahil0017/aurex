@@ -36,6 +36,7 @@ func Path(dir string) string { return filepath.Join(dir, "aurex.sock") }
 type hello struct {
 	Agent  string
 	Locked bool
+	Tenant string `json:",omitempty"`
 	Token  string `json:",omitempty"` // on a network, in place of the others
 }
 
@@ -66,6 +67,7 @@ type reply struct {
 	Error         string
 	Agent, Branch string
 	InTransaction bool
+	Tenant        string `json:",omitempty"`
 }
 
 func (r reply) to(w io.Writer) bool { return json.NewEncoder(w).Encode(r) == nil }
@@ -193,7 +195,13 @@ func (s *Server) client(c net.Conn) {
 	h, err := parseHello(line)
 	var ses *aurex.Session
 	if err == nil {
-		ses, err = s.db.Session(h.Agent, h.Locked)
+		db := s.db
+		if h.Tenant != "" {
+			db, err = db.Tenant(h.Tenant)
+		}
+		if err == nil {
+			ses, err = db.Session(h.Agent, h.Locked)
+		}
 	}
 	if err != nil {
 		reply{Error: err.Error()}.to(c)
@@ -232,7 +240,7 @@ func (s *Server) session(c net.Conn, from io.Reader, ses *aurex.Session) {
 		}
 	}()
 	send := func(rs []*aurex.Result, err error) bool {
-		r := reply{Results: rs, Agent: ses.Agent(), Branch: ses.Branch(), InTransaction: ses.InTransaction()}
+		r := reply{Results: rs, Agent: ses.Agent(), Branch: ses.Branch(), InTransaction: ses.InTransaction(), Tenant: ses.Tenant()}
 		if err != nil {
 			r.Error = err.Error()
 		}
@@ -294,6 +302,11 @@ var ErrNoServer = errors.New("no server is running")
 
 // Dial starts a session on the server for the database in dir.
 func Dial(dir, agent string, locked bool) (*Client, error) {
+	return DialTenant(dir, "", agent, locked)
+}
+
+// DialTenant is Dial for a session within a tenant, or outside any if it is empty.
+func DialTenant(dir, tenant, agent string, locked bool) (*Client, error) {
 	if len(Path(dir)) > maxPath {
 		return nil, ErrNoServer
 	}
@@ -304,7 +317,12 @@ func Dial(dir, agent string, locked bool) (*Client, error) {
 	if err != nil { // no socket, or one left by a server that was killed
 		return nil, ErrNoServer
 	}
-	return newClient(c, hello{Agent: agent, Locked: locked})
+	k, err := newClient(c, hello{Agent: agent, Locked: locked, Tenant: tenant})
+	if err == nil && k.Tenant() != tenant { // an earlier version, which knows no tenants
+		k.Close()
+		return nil, errors.New("the server is an earlier version, without tenants; restart it with this one")
+	}
+	return k, err
 }
 
 func newClient(c net.Conn, h hello) (*Client, error) {
@@ -354,6 +372,7 @@ func (k *Client) Exec(text string, args ...any) ([]*aurex.Result, error) {
 
 func (k *Client) Agent() string       { k.mu.Lock(); defer k.mu.Unlock(); return k.last.Agent }
 func (k *Client) Branch() string      { k.mu.Lock(); defer k.mu.Unlock(); return k.last.Branch }
+func (k *Client) Tenant() string      { k.mu.Lock(); defer k.mu.Unlock(); return k.last.Tenant }
 func (k *Client) InTransaction() bool { k.mu.Lock(); defer k.mu.Unlock(); return k.last.InTransaction }
 
 // Close ends the session, rolling back any open transaction.

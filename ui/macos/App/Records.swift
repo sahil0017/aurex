@@ -16,8 +16,8 @@ struct Records: View {
     @State private var view = Part.data
     /// Changes not saved yet, by branch, primary key and then field. Each is saved only on
     /// the branch it was made on.
-    @State private var drafts: [String: [Value: [String: Value]]] = [:]
-    private var draft: [Value: [String: Value]] {
+    @State private var drafts: [String: [[Value]: [String: Value]]] = [:]
+    private var draft: [[Value]: [String: Value]] {
         get { drafts[store.branch] ?? [:] }
         nonmutating set { drafts[store.branch] = newValue.isEmpty ? nil : newValue }
     }
@@ -41,7 +41,7 @@ struct Records: View {
 
     enum Part: String, CaseIterable { case data = "Data", structure = "Structure", definition = "DDL" }
     struct Edit: Identifiable { let id = UUID(); var row: Row? }
-    struct Deletion: Identifiable { let id = UUID(); var keys: [Value]; var impact: String }
+    struct Deletion: Identifiable { let id = UUID(); var keys: [[Value]]; var impact: String }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -70,7 +70,7 @@ struct Records: View {
         .onChange(of: look) { (offset, focus, typed) = (0, nil, look.condition) }
         .sheet(item: $editing) { RecordForm(collection: collection, row: $0.row) }
         .sheet(item: $importing) { ImportSheet(collection: collection, text: $0.text, from: $0.from) }
-        .confirmationDialog(deleting?.keys.count == 1 ? "Delete record \(deleting!.keys[0].display)?" : "Delete \(deleting?.keys.count ?? 0) records?",
+        .confirmationDialog(deleting?.keys.count == 1 ? "Delete record \(deleting!.keys[0].map(\.display).joined(separator: ", "))?" : "Delete \(deleting?.keys.count ?? 0) records?",
                             isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), presenting: deleting) { d in
             Button("Delete", role: .destructive) { remove(d.keys) }
         } message: { Text("This cannot be undone. " + $0.impact) }
@@ -163,9 +163,8 @@ struct Records: View {
             GridAction(title: x.0, run: { set { if !$0.filters.contains(x.1) { $0.filters.append(x.1) } } })
         })]
         if !f.references.isEmpty && v != .null { out.append(GridAction(title: "Go to \(shown) in \(f.references)", run: { follow(row, column) })) }
-        let key = result.rows[row][keyAt]
         let from = store.collections.flatMap { c in c.fields.filter { $0.references == collection.name }.map { (c.name, $0.name) } }
-        if !from.isEmpty {
+        if !from.isEmpty, let key = self.key(of: result.rows[row]).first { // which has one field, if others refer to it
             out.append(GridAction(title: "Records That Refer to \(key.display.prefix(30))", children: from.map { c, field in
                 GridAction(title: "\(c) by \(field)", run: { store.follow(to: c, [.equal(field, key)]) })
             }))
@@ -206,27 +205,30 @@ struct Records: View {
     }
 
     private var mayEdit: Bool { true } // a closed branch refuses changes itself
-    private var keyAt: Int { collection.fields.firstIndex(where: \.primaryKey) ?? 0 }
+    /// The primary key of a record as it was read, which may have several fields.
+    private func key(of r: [Value]) -> [Value] {
+        collection.keys.compactMap { k in collection.fields.firstIndex { $0.name == k.name }.flatMap { $0 < r.count ? r[$0] : nil } }
+    }
 
     /// What is saved, with the changes that are not laid over it.
     private var rows: [[Value]] {
         if draft.isEmpty { return result.rows }
         return result.rows.map { r in
-            guard keyAt < r.count, let d = draft[r[keyAt]] else { return r }
+            guard let d = draft[key(of: r)] else { return r }
             return zip(collection.fields, r).map { d[$0.name] ?? $1 }
         }
     }
 
     private var changed: Set<String> {
         var out = Set<String>()
-        for (i, r) in result.rows.enumerated() where keyAt < r.count {
-            for name in draft[r[keyAt]]?.keys ?? [:].keys { if let c = collection.fields.firstIndex(where: { $0.name == name }) { out.insert("\(i) \(c)") } }
+        for (i, r) in result.rows.enumerated() {
+            for name in draft[key(of: r)]?.keys ?? [:].keys { if let c = collection.fields.firstIndex(where: { $0.name == name }) { out.insert("\(i) \(c)") } }
         }
         return out
     }
 
     private func change(_ row: Int, _ column: Int, _ text: String?) {
-        let f = collection.fields[column], saved = result.rows[row][column], key = result.rows[row][keyAt]
+        let f = collection.fields[column], saved = result.rows[row][column], key = self.key(of: result.rows[row])
         do {
             if text == nil && f.notNull { throw Failure(message: "\(f.name) must have a value.") }
             let v = try text.map(f.value(from:)) ?? .null
@@ -237,9 +239,12 @@ struct Records: View {
 
     /// One statement for each changed record, with its values written by add.
     private func updates(_ add: (Value) -> String) -> [String] {
-        draft.sorted { ($0.key.number ?? 0, $0.key.display) < ($1.key.number ?? 0, $1.key.display) }.map { key, fields in
+        draft.sorted { a, b in
+            for (x, y) in zip(a.key, b.key) where x != y { return (x.number ?? 0, x.display) < (y.number ?? 0, y.display) }
+            return false
+        }.map { key, fields in
             let set = fields.sorted { $0.key < $1.key }.map { "\(AQL.short($0)) = \(add($1))" }.joined(separator: ", ")
-            return "UPDATE \(AQL.short(collection.name)) SET \(set) WHERE \(AQL.short(collection.fields[keyAt].name)) = \(add(key))"
+            return "UPDATE \(AQL.short(collection.name)) SET \(set) WHERE \(collection.isRecord(key, add))"
         }
     }
 
@@ -258,7 +263,7 @@ struct Records: View {
     private var ordering: String {
         guard let o = order else { return "" }
         // The key last keeps the pages from overlapping when values are equal.
-        let last = collection.key.map { $0.name == o.field ? "" : ", " + AQL.short($0.name) } ?? ""
+        let last = collection.keys.filter { $0.name != o.field }.map { ", " + AQL.short($0.name) }.joined()
         return " ORDER BY \(AQL.short(o.field)) \(o.ascending ? "ASC" : "DESC")\(last)"
     }
 
@@ -278,21 +283,21 @@ struct Records: View {
     }
 
     private func askToDelete() {
-        let keys = selected.filter { $0 < result.rows.count }.map { result.rows[$0][keyAt] }
+        let keys = selected.filter { $0 < result.rows.count }.map { key(of: result.rows[$0]) }
         guard !keys.isEmpty else { return }
         Task {
             // What rests on each is worth knowing, but not for hundreds.
-            let r = try? await store.readAll(keys.prefix(50).map { "IMPACT \(AQL.name(collection.name))(\($0.literal))" }.joined(separator: "; "))
+            let r = try? await store.readAll(keys.prefix(50).map { "IMPACT \(AQL.name(collection.name))(\($0.map(\.literal).joined(separator: ", ")))" }.joined(separator: "; "))
             let claims = Set((r ?? []).flatMap { $0.records.map { Claim($0).id } })
             deleting = Deletion(keys: keys, impact: claims.isEmpty ? "No knowledge rests on \(keys.count == 1 ? "it" : "them")."
                 : "\(claims.count == 1 ? "1 claim or decision rests" : "\(claims.count) claims and decisions rest") on \(keys.count == 1 ? "it" : "them") and will become stale.")
         }
     }
 
-    private func remove(_ keys: [Value]) {
-        let one = "REMOVE FROM \(AQL.name(collection.name)) WHERE \(AQL.name(collection.fields[keyAt].name)) = $"
-        let all = keys.indices.map { one + String($0 + 1) }.joined(separator: "; ")
-        Task { if await store.change("BEGIN; \(all); COMMIT", keys) { for k in keys { draft[k] = nil } } }
+    private func remove(_ keys: [[Value]]) {
+        var args: [Value] = []
+        let all = keys.map { k in "REMOVE FROM \(AQL.name(collection.name)) WHERE \(collection.isRecord(k) { args.append($0); return "$\(args.count)" })" }.joined(separator: "; ")
+        Task { if await store.change("BEGIN; \(all); COMMIT", args) { for k in keys { draft[k] = nil } } }
     }
 }
 
@@ -337,7 +342,7 @@ struct RecordForm: View {
     }
 
     var body: some View {
-        Sheet(title: row == nil ? "Add to \(collection.name)" : "Edit \(collection.key.map { row![$0.name].display } ?? "record")",
+        Sheet(title: row == nil ? "Add to \(collection.name)" : "Edit \(collection.keys.map { row![$0.name].display }.joined(separator: ", "))",
               action: row == nil ? "Add" : "Save", width: 520, save: save) {
             ForEach(collection.fields) { f in
                 let required = f.notNull || f.primaryKey
@@ -372,13 +377,14 @@ struct RecordForm: View {
         for f in collection.fields where !(f.primaryKey && row != nil) {
             values.append((f, given.contains(f.name) ? try f.value(from: text[f.name] ?? "") : .null))
         }
-        if let row, let k = collection.key {
+        if let row {
             // Only what changed, so as not to undo what an agent did meanwhile.
             let changed = values.filter { $1.display != row[$0.name].display || ($1 == .null) != (row[$0.name] == .null) }
             if changed.isEmpty { return true }
             let set = changed.enumerated().map { "\(AQL.name($1.0.name)) = $\($0 + 1)" }.joined(separator: ", ")
-            return await store.change("UPDATE \(AQL.name(collection.name)) SET \(set) WHERE \(AQL.name(k.name)) = $\(changed.count + 1)",
-                                      changed.map(\.1) + [row[k.name]])
+            var args = changed.map(\.1)
+            let one = collection.isRecord(collection.keys.map { row[$0.name] }) { args.append($0); return "$\(args.count)" }
+            return await store.change("UPDATE \(AQL.name(collection.name)) SET \(set) WHERE \(one)", args)
         }
         let fields = values.enumerated().map { "\(AQL.name($1.0.name)): $\($0 + 1)" }.joined(separator: ", ")
         return await store.change("INSERT INTO \(AQL.name(collection.name)) { \(fields) }", values.map(\.1))

@@ -95,6 +95,18 @@ func database(_ cli: URL) async throws {
     same(list.fields[4].references, "my list"); same(list.fields[4].onRemove, "CASCADE")
     same(list.indexes.map(\.name), ["by, it"]); same(list.indexes[0].unique, true)
 
+    // A key of several fields, in its own order.
+    _ = try await run("CREATE COLLECTION lines WITH SCHEMA { n: INT, \"it em\": TEXT, sale: INT DEFAULT 1 + 2 REFERENCES \"my list\", PRIMARY KEY (sale, \"it em\"), CHECK (n > 0 OR \"it em\" = 'a, b') }")
+    let lines = Collection(try await run("INSPECT COLLECTIONS").records.first { $0.text("collection") == "lines" }!)
+    same(lines.fields.map(\.name), ["n", "it em", "sale"]); same(lines.keys.map(\.name), ["sale", "it em"]); same(lines.key?.name, nil)
+    same(lines.fields[2].references, "my list"); same(lines.fields[2].type, "INT")
+    same(lines.isRecord([.int(1), .text("a")]) { $0.literal }, #"sale = 1 AND "it em" = "a""#)
+    check(lines.definition.contains(#"PRIMARY KEY (sale, "it em")"#), lines.definition)
+    _ = try await run("DROP COLLECTION lines")
+    _ = try await run(lines.definition)
+    same(Collection(try await run("INSPECT COLLECTIONS").records.first { $0.text("collection") == "lines" }!).definition, lines.definition)
+    _ = try await run("DROP COLLECTION lines")
+
     // Its definition makes the same collection again.
     _ = try await run("CREATE COLLECTION \"order\" WITH SCHEMA { id: INT PRIMARY KEY, who: INT REFERENCES \"my list\" }")
     let all = try await run("INSPECT COLLECTIONS").records.map { Collection($0) }

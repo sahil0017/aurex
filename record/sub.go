@@ -51,7 +51,7 @@ func (s *solver) run(c aql.Comparison) (aql.Expr, error) {
 	start := time.Now()
 	names, rows, err := Find(s.tx, s.branch, *c.Sub)
 	if err != nil {
-		return nil, fmt.Errorf("in the query for %s: %w (it is run by itself, so it cannot use fields of the query around it)", aql.PathName(c.Field), err)
+		return nil, &ErrSimple{fmt.Errorf("in the query for %s: %w", aql.PathName(c.Field), err)}
 	}
 	if len(names) != 1 {
 		return nil, fmt.Errorf("the query for %s must return one field, not %d", aql.PathName(c.Field), len(names))

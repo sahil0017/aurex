@@ -28,13 +28,31 @@ type Router struct {
 	graphVersion uint64
 	fill         sync.Mutex // held while reading embeddings into memory
 	vectors      *vectors
+	room         *room // for embeddings
 	routes       map[string]*Route
 }
 
 // New returns a router that keeps at most this many bytes of embeddings in memory.
 // The rest are read from the store each time.
 func New(vectorBytes int) *Router {
-	return &Router{vectors: newVectors(vectorBytes, 0), routes: map[string]*Route{}}
+	return with(&room{limit: int64(vectorBytes)})
+}
+
+// Another returns a router for other data that shares this one's limit on memory.
+func (r *Router) Another() *Router {
+	return with(r.room)
+}
+
+func with(r *room) *Router {
+	return &Router{room: r, vectors: newVectors(r, 0), routes: map[string]*Route{}}
+}
+
+// Release gives up the memory for embeddings, once the data is gone.
+func (r *Router) Release() {
+	r.fill.Lock()
+	defer r.fill.Unlock()
+	r.room.used.Add(-int64(r.vectors.bytes))
+	r.vectors = newVectors(&room{}, r.vectors.made)
 }
 
 // Route is how often a way of reaching data was chosen and what it cost.

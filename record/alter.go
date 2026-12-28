@@ -57,6 +57,10 @@ func Alter(tx *engine.Tx, q aql.AlterCollection) ([]aql.RecordRef, error) {
 			return nil, err
 		}
 		s.Fields[at].Name = q.To
+		if i := slices.Index(s.Key, name); i >= 0 {
+			s.Key = slices.Clone(s.Key)
+			s.Key[i] = q.To
+		}
 		for i := range s.Indexes {
 			x := &s.Indexes[i]
 			x.Fields = slices.Clone(x.Fields)
@@ -72,7 +76,7 @@ func Alter(tx *engine.Tx, q aql.AlterCollection) ([]aql.RecordRef, error) {
 		}
 		change = func(r Row) Row { return r }
 	case "DROP":
-		if at == t.pk {
+		if slices.Contains(t.pks, at) {
 			return nil, errors.New("the primary key cannot be dropped")
 		}
 		for _, x := range t.Indexes {
@@ -88,7 +92,15 @@ func Alter(tx *engine.Tx, q aql.AlterCollection) ([]aql.RecordRef, error) {
 		change = func(r Row) Row { return slices.Delete(r, at, at+1) }
 	}
 
+	if q.What != "ADD" {
+		if text, ok := t.rules.mentions(name); ok {
+			return nil, fmt.Errorf("CHECK (%s) uses %s, so it cannot be changed", text, aql.Name(name))
+		}
+	}
 	m := newMeta(s)
+	if err := m.rules.valid(); err != nil {
+		return nil, err
+	}
 	if oldIndex != "" {
 		if err := tx.DropCollection(t.indexName(&Index{Name: oldIndex})); err != nil {
 			return nil, err
@@ -141,7 +153,10 @@ func Alter(tx *engine.Tx, q aql.AlterCollection) ([]aql.RecordRef, error) {
 			return nil, err
 		}
 	}
-	return changed, saveSchema(tx, s)
+	if err := saveSchema(tx, s); err != nil {
+		return nil, err
+	}
+	return changed, checkTriggers(tx)
 }
 
 // addField checks a new field, puts it in s with any index it needs, and returns what
@@ -157,6 +172,18 @@ func (t *table) addField(s *Schema, q aql.AlterCollection) (aql.Value, error) {
 		var err error
 		if fill, err = coerce(&f, *q.Fill); err != nil {
 			return fill, err
+		}
+	} else if f.Default != "" { // as in SQL, existing records get it too
+		x, err := new(rules).read(f.Default, nil)
+		var v any
+		if err == nil {
+			v, err = x.get(nil, nil, now(t.tx))
+		}
+		if err == nil {
+			fill, err = coerceTo(&f, v)
+		}
+		if err != nil {
+			return fill, fmt.Errorf("DEFAULT of %s: %w", aql.Name(f.Name), err)
 		}
 	}
 	if f.References == "" {
@@ -183,6 +210,9 @@ func (t *table) addField(s *Schema, q aql.AlterCollection) (aql.Value, error) {
 
 // checkReference checks a field that refers to a collection.
 func checkReference(f *aql.Field, target *meta) error {
+	if target.pk < 0 {
+		return fmt.Errorf("field %s cannot refer to %s, whose primary key has several fields; a reference holds one", aql.Name(f.Name), aql.Name(target.Name))
+	}
 	if k := target.primary(); k.Type != f.Type {
 		return fmt.Errorf("field %s is %s but the primary key of %s is %s", aql.Name(f.Name), f.Type, aql.Name(target.Name), k.Type)
 	}

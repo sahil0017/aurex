@@ -45,7 +45,7 @@ func telling(st aql.Statement) bool {
 	case aql.Explain:
 		return true
 	case aql.Inspect:
-		return st.What == "ROUTER" || st.What == "MODEL" || st.What == "DATABASE"
+		return st.What == "ROUTER" || st.What == "MODEL" || st.What == "DATABASE" || st.What == "ADVICE"
 	}
 	return false
 }
@@ -93,7 +93,7 @@ func (s *Session) commitConcurrent() error {
 			defer func() { n.Names, n.Given = names, nil }()
 		}
 		for _, x := range a.steps {
-			r, err := s.run(tx, x.st, x.now)
+			r, err := s.do(tx, x.st, x.now)
 			if err != nil {
 				return fmt.Errorf("%w (%v)", ErrConflict, err)
 			}

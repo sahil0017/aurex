@@ -184,12 +184,42 @@ Branch names cannot be reused.
 |---|---|
 | `REGISTER AGENT name [SANDBOXED]` | Adds an agent. Every database starts with `user` |
 | `USE AGENT name` | Acts as another agent, unless the session is locked |
-| `ASSIGN TASK "title" TO agent` | Creates a task |
-| `RESUME t` | Takes it up and returns the last checkpoint. Only the assigned agent may |
-| `CHECKPOINT t STATE "text"` | Saves progress. Needs `RESUME` in the same session |
-| `COMPLETE t [RESULT "text"]` | Finishes it. Needs `RESUME` in the same session |
+| `ASSIGN TASK "title" TO agent \| ANYONE [when]` | Creates a task, for one agent or whoever takes it first |
+| `NEXT TASK` | Takes up the most urgent task that is ready and returns it, with its last checkpoint |
+| `RESUME t` | Takes up a certain one |
+| `CHECKPOINT t STATE "text"` | Saves progress, and keeps the task for another lease |
+| `COMPLETE t [RESULT "text"]` | Finishes it |
+| `FAIL TASK t [BECAUSE "why"]` | It did not work. It is tried again later, unless it has no retries left |
+| `RELEASE TASK t` | Gives it back, for another to go on from the last checkpoint |
+| `ALTER TASK t [TO agent \| ANYONE] [when]` | Hands it over, or changes when it is done |
+| `CANCEL TASK t [BECAUSE "why"]` | Ends it without a result |
+| `RETRY TASK t` | Makes one that failed for good or was cancelled ready again |
+| `HISTORY t` | Lists all that happened to it |
+
+`CHECKPOINT`, `COMPLETE`, `FAIL TASK` and `RELEASE TASK` need the session that took the task.
+`ALTER`, `CANCEL` and `RETRY` are refused to agents that are sandboxed or have limited
+permissions.
+
+`[when]` is any of these. `ALTER TASK` changes only those given, and `NONE` takes one away:
+
+| Clause | Meaning |
+|---|---|
+| `PRIORITY n` | 0, unless given, to 1000. Higher goes first; then the earliest due; then the oldest |
+| `AFTER t1, t2` | Not before these are complete. Their results come with the task |
+| `START AT "time"` | Not before then |
+| `DUE "time"` | Only decides the order. Nothing happens when it passes |
+| `LEASE 5 MINUTES` | If its worker saves nothing for so long, another may take it. That counts as a failure |
+| `RETRIES n` | How often to try again after a failure, 3 unless given. It waits 10 seconds, then twice as long each time, up to an hour |
+| `EVERY 1 DAY` | When it is finished, or fails for good, the next one is made. Those missed meanwhile are not made up for |
+
+Without `LEASE`, a task whose worker has died stays with its agent, which can `RESUME` it. Time
+passes only as `NEXT TASK` looks: the database starts nothing by itself, so a worker has to ask.
 
 ## Records
+
+What follows is AQL. The same records can be used with [SQL](sql.md), which also has views, triggers,
+functions, `CASE`, window functions, and queries that combine records with knowledge, relations
+and tasks.
 
 ```
 CREATE COLLECTION name WITH SCHEMA { field: TYPE [PRIMARY KEY] [NOT NULL]
@@ -298,7 +328,8 @@ ALTER COLLECTION c RENAME FIELD f TO g
 ALTER COLLECTION c DROP FIELD f
 ```
 
-`FILL` gives existing records a value. It is not a default for later ones. A `NOT NULL`
+`FILL` gives existing records a value. `DEFAULT value` after the type does that too, and is
+also used for later ones that leave the field out. A `NOT NULL`
 field needs it unless the collection is empty. A field used by an index cannot be dropped
 until the index is. The primary key can be renamed but not dropped.
 
@@ -317,6 +348,11 @@ text searches do not use one. Reference fields are indexed automatically. In a
 
 Indexes affect speed only: results and their order are the same without them.
 They hold the first 128 bytes of long text.
+
+`INSPECT ADVICE` lists the indexes that would have helped what has run since the database was
+opened, with the one that saves the most reading first. It counts reads that went through at
+least 200 records and kept a tenth or less. Each index also makes writing slower, so make those
+that are worth it. Nothing is made by itself.
 
 ### Knowledge that rests on records
 
@@ -401,21 +437,113 @@ take an idempotency key, and repeating is harmless. `START ACTION` cannot be use
 ```
 CREATE TOKEN FOR agent
 REVOKE TOKENS FOR agent
-LIMIT AGENT agent TO n STATEMENTS PER MINUTE, n SECONDS
+LIMIT AGENT agent TO n STATEMENTS PER MINUTE, n SECONDS, n MB
 LIMIT AGENT agent NONE
+REVOKE ALL FROM agent
+GRANT READ, WRITE ON target, ... TO agent
+REVOKE READ, WRITE ON target, ... FROM agent
+GRANT ALL TO agent
 ```
 
 A token lets an agent [log in over a network](connecting.md#over-a-network). It is shown
 once and cannot be read again. An agent can have several, which helps when replacing one.
 `REVOKE TOKENS` removes them all, and open sessions are refused from their next request.
 
-`LIMIT AGENT` takes either limit or both, and replaces earlier ones. The statements are
+`LIMIT AGENT` takes any of the three limits, and replaces earlier ones. The statements are
 counted over all of an agent's sessions, and the allowance refills steadily. `COMMIT` is
 never refused for lack of it. The seconds apply to each statement and to each transaction
 as a whole. Time spent waiting for another session's transaction does not count.
 
+The space, in `MB` or `GB`, is what the agent may add to the database from when it is first
+given such a limit, less what it removes. It is counted in whole pages, with indexes and
+history. A statement that would go beyond it is refused, while reading and removing still
+work. Removing records frees space only when whole pages become empty.
+
+### Permissions
+
+An agent may do everything until `REVOKE ALL FROM` it. From then on it may do only what is
+granted:
+
+```sql
+REGISTER AGENT support;
+REVOKE ALL FROM support;
+GRANT READ ON orders TO support;
+GRANT READ, WRITE ON tickets, KNOWLEDGE TO support;
+```
+
+A target is a collection, `KNOWLEDGE` for all claims and decisions, or `RELATIONS` for what
+`CONNECT` makes. Quote the name of a collection that is called one of these.
+
+- Reading is checked however a collection is reached: by a join, a reference such as
+  `customer.name`, or a query within another.
+- `UPDATE` and `REMOVE` need `READ` as well as `WRITE`, unless they are for `ALL` records and
+  take nothing from other fields, since what they match tells what is there.
+- A claim can rest only on records that its agent may read. `WHY` hides the content of others.
+- Such an agent can make branches, and discard its own. It can work on its own tasks, and sees
+  only itself in `INSPECT AGENTS`. It cannot merge, or change collections, agents or
+  permissions.
+- Removing a record can also remove or change those that refer to it, as their collection
+  says, and adding one with a reference tells whether that record exists. Neither needs a
+  permission for the other collection.
+- Dropping a collection ends what was granted on it.
+
+Permissions cannot be taken from the agent `user`, which looks after the database. They hold a
+session to its agent, so lock it with `-agent`, or let it log in with a token. Whoever can read
+the files is not held back; see [Agents](agentic.md#agents).
+
+A database that uses permissions, space limits, [tenants](#tenants), the task
+queue, views, triggers, `DEFAULT`, `CHECK` or a primary key of several fields gets data format 4, which 0.4.1 and earlier refuse, as they would ignore them.
+
 These, and `BACKUP`, are refused in a session that is locked to an agent, which includes
-every session over the network or MCP. `INSPECT AGENTS` shows tokens and limits.
+every session over the network or MCP. `INSPECT AGENTS` shows tokens, limits and permissions.
+
+## Tenants
+
+A tenant is a database within the database, for one customer, project or team. It has its own
+agents, claims, branches, tasks, collections and relations. The same names in two tenants have
+nothing to do with each other, and no statement in one can reach another.
+
+```
+CREATE TENANT tenant
+LIMIT TENANT tenant TO n STATEMENTS PER MINUTE, n SECONDS, n MB
+LIMIT TENANT tenant NONE
+DROP TENANT tenant
+INSPECT TENANTS
+USE TENANT tenant | NONE
+```
+
+```sql
+CREATE TENANT acme;
+LIMIT TENANT acme TO 6000 STATEMENTS PER MINUTE, 30 SECONDS, 2 GB;
+USE TENANT acme;
+REGISTER AGENT bot;
+CREATE TOKEN FOR bot;
+USE TENANT NONE;
+```
+
+There are three ways in:
+
+- **A token** made inside a tenant leads into it, with the same address and port as for others.
+  This is the one to give to a tenant's own programs.
+- `aurex-cli -db DIR -tenant acme`, also with `-agent` and `mcp`, stays in the tenant.
+- `USE TENANT` moves the owner's session in and, with `NONE`, back out. It cannot be used
+  inside `BEGIN` or in a locked session.
+
+The limits are for all of a tenant's agents together, and each agent can have its own as well.
+Space is everything the tenant holds, in whole pages. A new one takes about 0.15 MB. Embeddings
+that a model adds in the background are counted, but not refused.
+
+What tenants share:
+
+- **The turn to write.** `BEGIN` in one makes writers in all wait. `BEGIN CONCURRENT` does not,
+  and a limit in `SECONDS` ends one that takes too long.
+- **Files, encryption key and backups.** `BACKUP` copies every tenant, so it is refused inside
+  one. Whoever can read the files can read them all.
+- **Memory** for recently used data and for embeddings.
+
+`DROP TENANT` removes everything in it and ends its sessions. Its tokens never work again, even
+if another tenant gets the name. After a restart, a tenant's claims that still wait for an
+embedding get it once the tenant is used.
 
 ## Backup
 
@@ -431,7 +559,8 @@ Every version of a claim is kept. `PRUNE HISTORY BEFORE "2026-01-01"` gives up t
 been replaced by then. Claims, branches and merges stay exactly as they are. What is lost is
 `AS OF` an earlier time, which is refused from then on, and part of `HISTORY`. Each claim
 keeps its first version, so who made it and when stays known. It cannot be undone, and is
-refused in a session that is locked to an agent.
+refused in a session that is locked to an agent. It also gives up what `HISTORY` tells of tasks
+from before then.
 
 ### Making the file smaller
 
@@ -449,7 +578,8 @@ leaves the database as it was. It needs that much free space meanwhile.
 ## Inspecting
 
 `INSPECT` followed by `AGENTS`, `BRANCHES`, `TASKS`, `CONFLICTS`, `DECISIONS`,
-`SOURCES`, `COLLECTIONS`, `GRAPH`, `ENTITIES`, `ROUTER`, `MODEL`, or `DATABASE`, which verifies the whole of storage.
+`SOURCES`, `COLLECTIONS`, `VIEWS`, `TRIGGERS`, `GRAPH`, `ENTITIES`, `ROUTER`, `MODEL`, `TENANTS`,
+[`ADVICE`](#indexes), or `DATABASE`, which verifies the whole of storage.
 
 `INSPECT ENTITIES` lists what the relations connect, with the most connected first, up to
 1,000.
@@ -460,5 +590,5 @@ their average time, and what is held in memory.
 ## Differences from the original plan
 
 The syntax in the original product plan was a proposal. `EXECUTE`, `REASON`, `EXPLORE`,
-`GRANT`, `PARTITION` and `DISTRIBUTE` do not exist yet. `DECIDE`, `WHY`,
+`POLICY`, `PARTITION` and `DISTRIBUTE` do not exist yet. `DECIDE`, `WHY`,
 `IMPACT`, `HISTORY`, `CONFIRM`, `EMBED`, `NEAR` and `AS OF` are additions.

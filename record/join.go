@@ -27,6 +27,7 @@ type joining struct {
 
 	cost, size float64 // as estimated
 	advice     string
+	saves      *step // the one whose records it would save reading, if not for a condition on them alone
 
 	now  []Row // the combination being made. A missing source is nil
 	emit func([]Row) error
@@ -300,7 +301,9 @@ func newJoining(tx *engine.Tx, sc *scope, q aql.Find, paths []col, unordered boo
 	for i, s := range sc.sources {
 		best.want[i] = make([]bool, len(s.t.Fields))
 		if !best.ordered && !unordered {
-			best.want[i][s.t.pk] = true
+			for _, at := range s.t.pks {
+				best.want[i][at] = true
+			}
 		}
 	}
 	for _, p := range paths {
@@ -484,11 +487,15 @@ func (b *builder) step(i int, have sources, rows, share float64, on []clause, le
 		}
 	}
 	cs := conjuncts(b.plans[i].where, nil)
-	for at := range t.Indexes {
+	by := t.columns
+	if t.pk < 0 {
+		by = append(by[:len(by):len(by)], t.pks) // which serves as an index does
+	}
+	for at, columns := range by {
 		var eq []equality
 		var consts []*aql.Comparison
 		found := b.size[i]
-		for _, f := range t.columns[at] {
+		for _, f := range columns {
 			if k := slices.IndexFunc(exact, func(x equality) bool { return x.mine.next == nil && x.mine.at == f }); k >= 0 {
 				eq, consts = append(eq, exact[k]), append(consts, nil)
 				found /= float64(exact[k].distinct)
@@ -499,7 +506,11 @@ func (b *builder) step(i int, have sources, rows, share float64, on []clause, le
 				break
 			}
 		}
-		if len(eq) > 0 && try(byIndex, rows*(lookCost+found*(entryCost+lookCost)), eq, false) {
+		if at == len(t.columns) {
+			if len(eq) > 0 && try(byKey, rows*(lookCost+found), eq, false) {
+				s.consts = consts
+			}
+		} else if len(eq) > 0 && try(byIndex, rows*(lookCost+found*(entryCost+lookCost)), eq, false) {
 			s.index, s.consts = at, consts
 		}
 	}
@@ -633,6 +644,9 @@ func (j *joining) run(emit func([]Row) error) error {
 		s.made, s.took, s.table, s.all = 0, 0, nil, nil
 	}
 	defer j.lap(0)
+	if s := j.saves; s != nil {
+		defer func() { wasted(j.tx, func() string { return j.advice }, s.p.reached, j.steps[len(j.steps)-1].made) }()
+	}
 	// Those read once are read first, as reading them later would be inside another
 	// search, and because an empty one ends it all.
 	for i, s := range j.steps[1:] {
@@ -761,11 +775,8 @@ func all(tests []rowTest, now []Row) (bool, error) {
 // their primary keys.
 func (j *joining) matches(s *step, fit func(Row) error) error {
 	t := j.sc.sources[s.src].t
-	stored := func(k []byte) error {
-		b, err := t.c.Look(k)
-		if err == nil {
-			b, err = t.current(b)
-		}
+	take := func(b []byte) error {
+		b, err := t.current(b)
 		if err != nil {
 			return err
 		}
@@ -779,6 +790,13 @@ func (j *joining) matches(s *step, fit func(Row) error) error {
 			return err
 		}
 		return fit(r)
+	}
+	stored := func(k []byte) error {
+		b, err := t.c.Look(k)
+		if err != nil {
+			return err
+		}
+		return take(b)
 	}
 	if s.how == byLoop {
 		for _, r := range s.all {
@@ -799,6 +817,22 @@ func (j *joining) matches(s *step, fit func(Row) error) error {
 	}
 	switch s.how {
 	case byKey:
+		if t.pk < 0 {
+			var key []byte
+			for _, c := range s.consts {
+				if c != nil {
+					key = appendPart(key, c.Value)
+				} else {
+					key, vs = appendPart(key, vs[0]), vs[1:]
+				}
+			}
+			within := startingWith(key)
+			err := t.c.Each(within.start, within.end, func(_, b []byte) error { return take(b) })
+			if err == nil && j.done {
+				return engine.ErrStop
+			}
+			return err
+		}
 		err := stored(t.key(vs[0]))
 		if errors.Is(err, engine.ErrNotFound) {
 			return nil
@@ -859,8 +893,10 @@ func (j *joining) before(a, b []Row) int {
 			}
 			continue
 		}
-		if c := order(a[i][s.t.pk], b[i][s.t.pk]); c != 0 {
-			return c
+		for _, at := range s.t.pks {
+			if c := order(a[i][at], b[i][at]); c != 0 {
+				return c
+			}
 		}
 	}
 	return 0
@@ -891,7 +927,7 @@ func (j *joining) explain() []Step {
 		}
 		var by []string
 		eq := s.eq
-		if s.how == byIndex {
+		if s.how == byIndex || s.consts != nil && s.how == byKey {
 			eq = nil
 			next := s.eq
 			for _, c := range s.consts {
@@ -968,11 +1004,11 @@ func (j *joining) advise(b *builder) error {
 				return err
 			}
 			if !ok || !x.exact || x.mine.next != nil || b.rows[x.from.src]*10 >= b.size[s.src] ||
-				slices.ContainsFunc(t.columns, func(on []int) bool { return on[0] == x.mine.at }) || x.mine.at == t.pk {
+				slices.ContainsFunc(t.columns, func(on []int) bool { return on[0] == x.mine.at }) || x.mine.at == t.pks[0] {
 				continue
 			}
 			f := t.Fields[x.mine.at].Name
-			j.advice = fmt.Sprintf("CREATE INDEX by_%s ON %s (%s)", plain(f), aql.Name(t.Name), aql.Name(f))
+			j.advice, j.saves = fmt.Sprintf("CREATE INDEX by_%s ON %s (%s)", plain(f), aql.Name(t.Name), aql.Name(f)), s
 			return nil
 		}
 	}

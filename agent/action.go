@@ -49,29 +49,12 @@ func (a Action) put(tx *engine.Tx) error {
 	return kv.Put(tx, kv.Actions, kv.Key(a.Task, a.Name), a)
 }
 
-// holds checks that a session is the one working on a task.
-func holds(tx *engine.Tx, id, agent string, epoch uint64) (Task, error) {
-	t, err := getTask(tx, id)
-	switch {
-	case err != nil:
-		return t, err
-	case t.Agent != agent:
-		return t, fmt.Errorf("task %s is assigned to %s, not %s", id, aql.Name(t.Agent), aql.Name(agent))
-	case epoch == 0:
-		return t, fmt.Errorf("RESUME %s in this session first", id)
-	case t.Epoch != epoch:
-		return t, fmt.Errorf("task %s has been resumed by another session; stop working on it", id)
-	case t.State == Done:
-		return t, fmt.Errorf("task %s is already done", id)
-	}
-	return t, nil
-}
-
 // StartAction says whether to do an action now, having recorded that it is about to be
 // done. If not, the action's State says why: it is finished, or it is unsure and again
 // was not given.
 func StartAction(tx *engine.Tx, q aql.StartAction, agent string, epoch uint64, now time.Time) (a Action, perform bool, err error) {
-	if _, err := holds(tx, q.Task, agent, epoch); err != nil {
+	t, err := holds(tx, q.Task, agent, epoch)
+	if err != nil {
 		return a, false, err
 	}
 	if q.Name == "" || len(q.Name) > maxActionName {
@@ -94,7 +77,16 @@ func StartAction(tx *engine.Tx, q aql.StartAction, agent string, epoch uint64, n
 	}
 	a.State, a.Text, a.At = Started, "", now.UTC()
 	a.Attempts++
-	return a, true, a.put(tx)
+	if err := a.put(tx); err != nil {
+		return a, false, err
+	}
+	if t.Lease > 0 {
+		t.renew(now)
+		if err := t.put(tx); err != nil {
+			return a, false, err
+		}
+	}
+	return a, true, note(tx, q.Task, agent, "started action", q.Name, now)
 }
 
 // EndAction records how an action that was started turned out.
@@ -117,7 +109,10 @@ func EndAction(tx *engine.Tx, q aql.EndAction, agent string, epoch uint64, now t
 	if q.Failed {
 		a.State = Failed
 	}
-	return a.put(tx)
+	if err := a.put(tx); err != nil {
+		return err
+	}
+	return note(tx, q.Task, agent, a.State+" action", q.Name, now)
 }
 
 // Actions lists the actions of a task, or of all.

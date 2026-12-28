@@ -6,9 +6,9 @@ SQL and the optimizer. [decisions.md](decisions.md) explains why.
 | Phase | Scope | Status |
 |---|---|---|
 | 1 | Core storage engine | **Built** |
-| 2 | Query engine | **Partly built**: AQL, typed records, references, secondary indexes, `EXPLAIN`, totals and grouping, parameters, changing fields, joins, and [part of SQL](sql.md) |
-| 3 | Cognitive database | **Mostly built**: claims, evidence, validity, provenance, recall by keyword and by meaning |
-| 4 | Agent transactions | **Mostly built**: identities, branches of knowledge and records, semantic merge, dependency tracking, checkpoint and resume, logins, limits on rate and time. Not limits on space |
+| 2 | Query engine | **Built**: AQL, typed records, references, secondary indexes, `EXPLAIN`, [advice on indexes](aql.md#indexes), parameters, changing fields, and [SQL](sql.md) with joins, subqueries, `WITH`, window functions, views and triggers. One listed item is missing: an index for embeddings, which are compared one by one; see [decision 21](decisions.md#21-one-store-many-routes) |
+| 3 | Cognitive database | **Built**: claims, evidence, validity, provenance, recall by keyword and by meaning, and [queries that combine](sql.md#records-together-with-knowledge) records, claims, relations and tasks |
+| 4 | Agent transactions | **Built**: identities, branches of knowledge and records, semantic merge, dependency tracking, checkpoint and resume, a [task queue](agentic.md#sharing-work-between-agents) with priorities, dependencies, schedules, retries and history, logins, permissions, tenants, limits on rate, time and space |
 | 5 | Distribution: membership, sharding, partitions, Raft, failover | Not started |
 | 6 | Advanced distribution: online split and merge, distributed transactions | Not started |
 | 7 | Autonomous intelligence | Not started |
@@ -34,7 +34,7 @@ premises, sandboxed agents, fenced tasks, and a [macOS app](macos-app.md).
 - [ ] Automated failover and recovery tests
 - [ ] Cross-shard query execution
 - [ ] Workload-based rebalancing recommendations
-- [ ] Tenant isolation and resource quotas (*logins, and limits on rate and time; not on space, and no tenants*)
+- [x] Tenant isolation and resource quotas (*see [Tenants](aql.md#tenants); limits are on statements, time and space, not on memory*)
 - [ ] Benchmarks against established database systems (*SQLite done, see Measurements; no server or vector database yet*)
 
 ## Storage requirements without a phase

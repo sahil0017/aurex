@@ -113,7 +113,13 @@ who can run the CLI or read the files. To keep an agent away from both, let it
 
 `LIMIT AGENT researcher TO 600 STATEMENTS PER MINUTE, 5 SECONDS` holds back an agent that
 runs away. The first counts all its sessions together. The second applies to each
-statement, and to each transaction as a whole.
+statement, and to each transaction as a whole. `100 MB` limits what it may add.
+
+`REVOKE ALL FROM researcher`, followed by `GRANT READ ON customers TO researcher`, leaves an
+agent only what it needs. See [Permissions](aql.md#permissions).
+
+To keep customers or projects apart, give each a [tenant](aql.md#tenants): its agents have their
+own knowledge, records and trust, and cannot name anything outside it.
 
 ## Tasks
 
@@ -139,6 +145,29 @@ FINISH ACTION "email invoice 7" FOR t1 RESULT "message 88";
 If the worker stops, `RESUME` lists actions that were started and not finished. Those done
 before are not repeated. One interrupted in between is reported as `unsure`, because no
 database can know whether the email left. See [Actions](aql.md#actions-outside-the-database).
+
+### Sharing work between agents
+
+Tasks can also be a queue. Say what has to be done and in which order, and let any number of
+workers ask for the next:
+
+```sql
+ASSIGN TASK "collect filings" TO ANYONE PRIORITY 5 LEASE 5 MINUTES;
+ASSIGN TASK "summarise them" TO ANYONE AFTER t2;
+ASSIGN TASK "check for news" TO ANYONE EVERY 1 DAY START AT "2027-01-04T07:00:00Z";
+NEXT TASK;
+```
+
+- Two workers never get the same task. One that stops for longer than its lease loses it, and
+  the next goes on from its last checkpoint.
+- `FAIL TASK` leaves a task for later, and in the end gives it up, so that one that cannot
+  succeed does not occupy everyone.
+- A task that comes after others is given their results, so agents can pass work on.
+- `ALTER TASK t3 TO reviewer` hands one over. `HISTORY t3` shows who did what, and when.
+
+The database starts nothing by itself: a worker that finds nothing ready has to ask again. The
+answer says when the next task will be. All clauses are in the
+[reference](aql.md#agents-and-tasks).
 
 ## Connecting an AI agent
 
@@ -176,4 +205,4 @@ minutes.
   whose header could qualify, and `RECALL *` still checks every header.
 - `INSPECT CONFLICTS` and `DECISIONS` read every claim.
 - Token counts are estimates of about four bytes per token.
-- History is never pruned.
+- History is kept until you [prune it](aql.md#pruning-history).

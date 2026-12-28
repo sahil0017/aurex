@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sync/atomic"
 
 	"github.com/sahil0017/aurex/core/engine"
 	"github.com/sahil0017/aurex/internal/kv"
@@ -28,7 +29,7 @@ type vector struct {
 }
 
 type vectors struct {
-	limit   int
+	room    *room
 	made    int // changes when all embeddings are removed
 	bytes   int
 	last    uint64 // every entry up to here is in memory
@@ -37,8 +38,22 @@ type vectors struct {
 	byClaim map[content]int // latest entry
 }
 
-func newVectors(limit, made int) *vectors {
-	return &vectors{limit: limit, made: made, byClaim: map[content]int{}}
+// room is how much memory embeddings may take, in all the routers that share it.
+type room struct {
+	limit int64
+	used  atomic.Int64
+}
+
+func (r *room) take(n int) bool {
+	if r.used.Add(int64(n)) <= r.limit {
+		return true
+	}
+	r.used.Add(-int64(n))
+	return false
+}
+
+func newVectors(r *room, made int) *vectors {
+	return &vectors{room: r, made: made, byClaim: map[content]int{}}
 }
 
 const (
@@ -219,12 +234,13 @@ func (r *Router) Embeddings(tx *engine.Tx) (*Embeddings, error) {
 	r.fill.Lock()
 	defer r.fill.Unlock()
 	if made > r.vectors.made && !tx.Writable() { // others may still be using the old ones
-		r.vectors = newVectors(r.vectors.limit, made)
+		r.room.used.Add(-int64(r.vectors.bytes))
+		r.vectors = newVectors(r.room, made)
 	}
 	m := r.vectors
 	e := &Embeddings{size: size, until: stamp.Seq, r: r, m: m, extra: map[content][]float32{}}
 	if made != m.made {
-		e.m, m = nil, newVectors(0, made) // which has room for none
+		e.m, m = nil, newVectors(&room{}, made) // which has room for none
 	}
 	c, err := tx.Collection(kv.Vectors)
 	if err != nil {
@@ -236,7 +252,7 @@ func (r *Router) Embeddings(tx *engine.Tx) (*Embeddings, error) {
 			return err
 		}
 		e.Loaded++
-		if tx.Writable() || m.full || m.bytes+4*len(v) > m.limit {
+		if tx.Writable() || m.full || !m.room.take(4*len(v)) {
 			m.full = m.full || !tx.Writable()
 			e.extra[at] = v
 			return nil

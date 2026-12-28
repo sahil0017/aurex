@@ -83,6 +83,7 @@ const (
 	tagFalse
 	tagTrue
 	tagText
+	tagKey // of a record whose primary key has several fields
 )
 
 func appendText(b []byte, s string) []byte {
@@ -102,6 +103,8 @@ func appendValue(b []byte, v aql.Value) []byte {
 		return append(b, tagFalse)
 	case string:
 		return appendText(append(b, tagText), x)
+	case aql.Key:
+		return appendText(append(b, tagKey), string(x))
 	}
 	return append(b, tagNull)
 }
@@ -267,6 +270,8 @@ func (r *reader) value() aql.Value {
 		return aql.Value{V: true}
 	case tagText:
 		return aql.Value{V: r.text()}
+	case tagKey:
+		return aql.Value{V: aql.Key(r.text())}
 	}
 	r.bad = true
 	return aql.Value{}

@@ -23,9 +23,9 @@ stale. No agent has to remember to check.
 | **Contradictions** | Two different values for the same thing are marked as disputed |
 | **Trust** | Sources lose trust when their claims prove wrong |
 | **Branches** | Try ideas in isolation, with claims and records, then merge with checks for conflicts |
-| **Tasks** | Checkpoints saved in one step with what was learned, so work can resume |
+| **Tasks** | Checkpoints saved in one step with what was learned, and a queue with priorities, dependencies, schedules and retries |
 | **Typed records** | Collections with schemas, references, indexes, joins, totals and `EXPLAIN` |
-| **SQL** | A [documented part](https://github.com/sahil0017/aurex/blob/main/docs/sql.md) works on records, next to AQL |
+| **SQL** | [Joins, subqueries, `WITH`, window functions, views and triggers](https://github.com/sahil0017/aurex/blob/main/docs/sql.md), over records, knowledge, relations and tasks |
 | **Search** | By words, by meaning (with a model in Ollama, or your own embeddings), or both |
 | **Relations** | Follow connections between things, and find paths |
 | **Safe to share** | Tokens and TLS on the network, limits for each agent, encryption on disk |
@@ -35,7 +35,7 @@ One small program written in Go, with no other dependencies. You query it in **A
 own language.
 
 **A good fit for** agent memory, research assistants, and local tools that must explain their
-conclusions. **Use something else for** several servers, or tools that need all of SQL.
+conclusions. **Use something else for** several servers, or tools that connect as if to PostgreSQL.
 
 ## Quick start
 
@@ -325,6 +325,17 @@ The finding and the progress are saved together or not at all. After a crash, `R
 the last checkpoint and shuts out the earlier worker. Finish with
 `COMPLETE t14 RESULT "done";`.
 
+Tasks can also be a queue for many workers, who each ask for the next:
+
+```sql
+ASSIGN TASK "collect" TO ANYONE PRIORITY 5 LEASE 5 MINUTES RETRIES 2;
+ASSIGN TASK "summarise" TO ANYONE AFTER t15;
+NEXT TASK;
+```
+
+If a worker stops for longer than its lease, another goes on from its last checkpoint.
+`FAIL TASK`, `ALTER TASK … TO agent`, `CANCEL TASK` and `HISTORY t15` do the rest.
+
 ### 10. Relations
 
 ```sql
@@ -362,6 +373,7 @@ Step by step, with everything you need to run them:
 | Decide or confirm | `DECIDE "x" BECAUSE k1` · `CONFIRM k1` · `VALIDATE k2` |
 | Records | `INSERT INTO` · `FIND … IN` · `UPDATE … SET` · `REMOVE FROM` |
 | Records with SQL | `SELECT … FROM … JOIN … ON … WHERE …` |
+| Find missing indexes | `INSPECT ADVICE` · `EXPLAIN ANALYZE SELECT …` |
 | Several changes at once | `BEGIN; …; COMMIT` · `BEGIN CONCURRENT; …; COMMIT` |
 | Branches | `BRANCH x` · `USE BRANCH main` · `MERGE x` · `DISCARD BRANCH x` |
 | Look around | `INSPECT COLLECTIONS`, `TASKS`, `AGENTS`, `BRANCHES`, `CONFLICTS` or `SOURCES` |
@@ -376,7 +388,8 @@ Step by step, with everything you need to run them:
 | `chmod /data/aurex.sock.new: invalid argument` | Use a named volume (`-v mydb:/data`), not a folder on a Mac |
 | `rolled back after 30s without activity` | Keep transactions short: an idle one is undone, so that others can write. One started with `BEGIN CONCURRENT` may wait 10 minutes |
 | `others changed what this transaction depends on` | Nothing was saved. Run the whole transaction again |
-| `unsupported data format version 2`, or `3` | Version 0.3.0 or later has opened this database, or for `3`, 0.4.1 or later. Use that version |
+| `unsupported data format version 2`, `3` or `4` | A later version has opened this database: 0.3.0 for `2`, 0.4.1 for `3`, 0.5.0 for `4`. Use that version or a later one |
+| `has no permission to`, or `has reached its limit` | The agent or tenant is held back. `INSPECT AGENTS` and `INSPECT TENANTS` show how |
 
 ## Benchmark
 
@@ -477,6 +490,32 @@ This prints an `aurex://` address, once. Give it to a
 of the folder. From another container on the same Docker network, replace `localhost` by `mydb`.
 The address contains the token, so treat it like a password.
 
+## Permissions and tenants
+
+An agent may do everything until you restrict it:
+
+```sql
+REGISTER AGENT support;
+REVOKE ALL FROM support;
+GRANT READ ON orders TO support;
+GRANT READ, WRITE ON KNOWLEDGE TO support;
+LIMIT AGENT support TO 600 STATEMENTS PER MINUTE, 5 SECONDS, 100 MB;
+```
+
+A tenant is a database within the database, with its own agents, knowledge, records and limits.
+Use one for each customer or project:
+
+```sql
+CREATE TENANT acme;
+LIMIT TENANT acme TO 6000 STATEMENTS PER MINUTE, 30 SECONDS, 2 GB;
+USE TENANT acme;
+REGISTER AGENT bot;
+CREATE TOKEN FOR bot;
+```
+
+The token leads into that tenant and nowhere else. More in the
+[AQL reference](https://github.com/sahil0017/aurex/blob/main/docs/aql.md#tenants).
+
 ## Backups
 
 The database can stay in use:
@@ -500,6 +539,10 @@ docker start mydb
 **Upgrading from 0.3.0 or earlier:** make a backup first. Once version 0.4.1 has opened a
 database, earlier ones refuse it. Run `compact` afterwards to make an older database smaller.
 
+**Version 0.5.0** opens databases of 0.4.1 as they are. Once one uses permissions, space limits,
+tenants, the task queue, views, triggers, `DEFAULT`, `CHECK` or a primary key of several fields,
+0.4.1 refuses it.
+
 **Please leave 0.3.0 and earlier:** when a database is read and written at the same time, they
 can in rare cases return old data, and lose changes that are then based on it. The first of the
 two causes needs a database bigger than its cache, 32 MB; the second does not. 0.4.1 fixes both.
@@ -507,15 +550,16 @@ two causes needs a database bigger than its cache, 32 MB; the second does not. 0
 ## Limits
 
 - One machine, with one process holding the database. Others connect through it.
-- Part of SQL: no window functions, `CASE`, or subqueries that depend on the query around them.
+- SQL has no stored procedures, PostgreSQL programs cannot connect, and general queries work in memory.
 - Logins apply to the network. Whoever can run commands in the container can do anything.
 - Searching by meaning needs a model in Ollama, or embeddings that you compute.
+- Tenants share the turn to write, memory, the encryption key and backups.
 - Transactions are saved one after another. `BEGIN CONCURRENT` lets them work at once, and may
   ask to run one again.
 
 ## Tags and links
 
-`latest`, and one tag for each version, such as `0.4.1`, for `amd64` and `arm64`. The same images
+`latest`, and one tag for each version, such as `0.5.0`, for `amd64` and `arm64`. The same images
 are at `ghcr.io/sahil0017/aurex`.
 
 [Source](https://github.com/sahil0017/aurex) ·

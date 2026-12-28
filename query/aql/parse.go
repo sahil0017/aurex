@@ -19,6 +19,7 @@ type parser struct {
 
 	named  map[string]string // the results that AS names in this FIND
 	having bool              // reading a condition on groups
+	full   bool              // read every query into a Query
 	claims bool              // reading a condition on claims, which compares only with values
 }
 
@@ -33,6 +34,14 @@ func Parse(text string) ([]Statement, error) { return ParseWith(text, nil) }
 
 // ParseWith is Parse with values for the parameters. All must be used.
 func ParseWith(text string, args Args) (stmts []Statement, err error) {
+	return parse(text, args, false)
+}
+
+// ParseFull is ParseWith, except that every query becomes a Query, which can read views and
+// built-in tables.
+func ParseFull(text string, args Args) (stmts []Statement, err error) { return parse(text, args, true) }
+
+func parse(text string, args Args, full bool) (stmts []Statement, err error) {
 	space, _ := spare.Get().(*[]token)
 	if space == nil || cap(*space) < len(text)/3+4 {
 		s := make([]token, 0, len(text)/3+4)
@@ -50,7 +59,7 @@ func ParseWith(text string, args Args) (stmts []Statement, err error) {
 	if err := fill(text, toks, args); err != nil {
 		return nil, err
 	}
-	p := &parser{text: text, toks: toks, args: args}
+	p := &parser{text: text, toks: toks, args: args, full: full}
 	defer func() {
 		if r := recover(); r != nil {
 			f, ok := r.(failure)
@@ -239,7 +248,11 @@ func (p *parser) record() *RecordRef {
 	}
 	r := &RecordRef{Collection: p.name("a collection name")}
 	p.needPunct("(")
-	r.Key = p.literal()
+	key := []Value{p.literal()}
+	for p.punct(",") {
+		key = append(key, p.literal())
+	}
+	r.Key = KeyOf(key...)
 	p.needPunct(")")
 	return r
 }
@@ -374,7 +387,7 @@ func (p *parser) statement() Statement {
 	case p.word("INSERT", "INTO"):
 		s := Insert{Collection: p.name("a collection name")}
 		if p.punct("(") {
-			return p.insertValues(s)
+			return p.either(func() Statement { return p.insertValues(s) }, func() Statement { return p.insertNodes(s.Collection) })
 		}
 		for {
 			s.Rows = append(s.Rows, p.object())
@@ -382,13 +395,40 @@ func (p *parser) statement() Statement {
 				return s
 			}
 		}
-	case p.word("FIND"):
-		return p.query(false)
-	case p.word("SELECT"):
-		return p.query(true)
-	case p.word("DELETE", "FROM"):
-		s := Remove{Collection: p.name("a table name")}
-		s.Where = p.whereOrAll()
+	case p.word("FIND"), p.word("SELECT"):
+		sql := strings.EqualFold(p.toks[p.i-1].text, "SELECT")
+		return p.either(func() Statement { return p.query(sql) }, func() Statement { p.i--; return *p.fullQuery() })
+	case p.peek().kind == punct && p.peek().text == "(":
+		return *p.fullQuery()
+	case p.word("WITH"):
+		p.i--
+		return *p.fullQuery()
+	case p.word("DELETE", "FROM"), p.word("REMOVE", "FROM"):
+		return p.either(func() Statement {
+			s := Remove{Collection: p.name("a collection name")}
+			s.Where = p.whereOrAll()
+			return s
+		}, func() Statement {
+			s := RemoveQuery{Collection: p.name("a collection name")}
+			s.Where = p.whereOrAllNodes()
+			return s
+		})
+	case p.word("CREATE", "VIEW"):
+		return p.createView(false)
+	case p.word("CREATE", "OR", "REPLACE", "VIEW"):
+		return p.createView(true)
+	case p.word("DROP", "VIEW"):
+		exists := p.word("IF", "EXISTS")
+		return DropView{p.name("a view's name"), exists}
+	case p.word("CREATE", "TRIGGER"):
+		return p.createTrigger(false)
+	case p.word("CREATE", "OR", "REPLACE", "TRIGGER"):
+		return p.createTrigger(true)
+	case p.word("DROP", "TRIGGER"):
+		s := DropTrigger{IfExists: p.word("IF", "EXISTS"), Name: p.name("a trigger's name")}
+		if p.word("ON") {
+			s.Collection = p.name("a collection name")
+		}
 		return s
 	case p.word("CREATE", "TABLE"):
 		return p.createTable()
@@ -465,6 +505,9 @@ func (p *parser) statement() Statement {
 		}
 		return Impact{ID: p.claim()}
 	case p.word("HISTORY"):
+		if t := p.peek(); (t.kind == ident || t.kind == str) && (strings.HasPrefix(t.text, "t") || strings.HasPrefix(t.text, "T")) {
+			return TaskHistory{p.task()}
+		}
 		return History{p.claim()}
 	case p.word("RECONCILE"):
 		var s Reconcile
@@ -488,8 +531,20 @@ func (p *parser) statement() Statement {
 		return s
 	case p.word("DISCARD", "BRANCH"):
 		return Discard{p.name("a branch name")}
+	case p.word("USE", "TENANT"):
+		if p.word("NONE") {
+			return UseTenant{}
+		}
+		return UseTenant{p.name("a tenant name, or NONE")}
+	case p.word("CREATE", "TENANT"):
+		return CreateTenant{p.name("a tenant name")}
+	case p.word("DROP", "TENANT"):
+		return DropTenant{p.name("a tenant name")}
+	case p.word("LIMIT", "TENANT"):
+		l := p.limits(p.name("a tenant name"))
+		return LimitTenant{l.Agent, l.Statements, l.Seconds, l.Space}
 	case p.word("USE"):
-		w := p.oneOf("BRANCH", "AGENT")
+		w := p.oneOf("BRANCH", "AGENT", "TENANT")
 		return Use{w, p.name("a name")}
 	case p.word("REGISTER", "AGENT"):
 		return Register{p.name("an agent name"), p.word("SANDBOXED")}
@@ -499,8 +554,12 @@ func (p *parser) statement() Statement {
 	case p.word("REVOKE", "TOKENS"):
 		p.need("FOR")
 		return RevokeTokens{p.name("an agent name")}
+	case p.word("GRANT"):
+		return p.grant(false)
+	case p.word("REVOKE"):
+		return p.grant(true)
 	case p.word("LIMIT", "AGENT"):
-		return p.limitAgent()
+		return p.limits(p.name("an agent name"))
 	case p.word("BACKUP", "TO"):
 		return Backup{p.text1("a folder")}
 	case p.word("PRUNE", "HISTORY"):
@@ -531,8 +590,35 @@ func (p *parser) statement() Statement {
 	case p.word("ASSIGN", "TASK"):
 		s := Assign{Title: p.text1("a task title")}
 		p.need("TO")
-		s.Agent = p.name("an agent name")
+		if !p.word("ANYONE") {
+			s.Agent = p.name("an agent name, or ANYONE")
+		}
+		s.TaskPlan = p.taskPlan()
 		return s
+	case p.word("ALTER", "TASK"):
+		s := AlterTask{Task: p.task()}
+		if p.word("TO") {
+			to := ""
+			if !p.word("ANYONE") {
+				to = p.name("an agent name, or ANYONE")
+			}
+			s.To = &to
+		}
+		at := p.i
+		if s.TaskPlan = p.taskPlan(); s.To == nil && at == p.i {
+			p.fail("expected TO, " + planWords)
+		}
+		return s
+	case p.word("NEXT", "TASK"):
+		return NextTask{}
+	case p.word("FAIL", "TASK"):
+		return FailTask{p.task(), p.because()}
+	case p.word("RELEASE", "TASK"):
+		return ReleaseTask{p.task()}
+	case p.word("CANCEL", "TASK"):
+		return CancelTask{p.task(), p.because()}
+	case p.word("RETRY", "TASK"):
+		return RetryTask{p.task()}
 	case p.word("RESUME"):
 		return Resume{p.task()}
 	case p.word("CHECKPOINT"):
@@ -557,7 +643,7 @@ func (p *parser) statement() Statement {
 			}
 			return s
 		}
-		return Inspect{What: p.oneOf("AGENTS", "BRANCHES", "TASKS", "CONFLICTS", "DECISIONS", "SOURCES", "COLLECTIONS", "DATABASE", "GRAPH", "ENTITIES", "ROUTER", "MODEL")}
+		return Inspect{What: p.oneOf("AGENTS", "BRANCHES", "TASKS", "CONFLICTS", "DECISIONS", "SOURCES", "COLLECTIONS", "DATABASE", "GRAPH", "ENTITIES", "ROUTER", "MODEL", "TENANTS", "VIEWS", "TRIGGERS", "ADVICE")}
 	case p.word("CONNECT"):
 		return p.connect()
 	case p.word("DISCONNECT"):
@@ -596,9 +682,9 @@ func (p *parser) statement() Statement {
 		s := Explain{Analyze: p.word("ANALYZE")}
 		at := p.i
 		switch s.Statement = p.statement(); s.Statement.(type) {
-		case Find, Recall, Trace, Path:
+		case Find, Query, Recall, Trace, Path:
 			return s
-		case Update, Remove:
+		case Update, Remove, UpdateQuery, RemoveQuery:
 			if !s.Analyze {
 				return s
 			}
@@ -608,39 +694,7 @@ func (p *parser) statement() Statement {
 		p.i = at
 		p.fail("EXPLAIN works with FIND, RECALL, TRACE, PATH, UPDATE and REMOVE")
 	case p.word("UPDATE"):
-		s := Update{Collection: p.name("a collection name"), Set: map[string]Value{}}
-		p.need("SET")
-		for {
-			f := p.name("a field")
-			p.needPunct("=")
-			if _, dup := s.From[f]; dup {
-				p.fail("field " + f + " is given twice")
-			}
-			if t := p.peek(); t.kind == str || t.kind == constant || t.kind == ident && isLiteral(t.text) {
-				p.set(s.Set, f)
-			} else if from := p.sum(p.plain); true {
-				if _, dup := s.Set[f]; dup {
-					p.fail("field " + f + " is given twice")
-				}
-				if op, _, _, v, _ := SplitCalc(from); op == '#' {
-					s.Set[f] = v
-				} else {
-					if s.From == nil {
-						s.From = map[string]string{}
-					}
-					s.From[f] = from
-				}
-			}
-			if !p.punct(",") {
-				break
-			}
-		}
-		s.Where = p.whereOrAll()
-		return s
-	case p.word("REMOVE", "FROM"):
-		s := Remove{Collection: p.name("a collection name")}
-		s.Where = p.whereOrAll()
-		return s
+		return p.either(p.update, p.updateNodes)
 	case p.word("BEGIN", "CONCURRENT"):
 		return Begin{Concurrent: true}
 	case p.word("BEGIN", "TRANSACTION"), p.word("START", "TRANSACTION"), p.word("BEGIN"):
@@ -654,6 +708,38 @@ func (p *parser) statement() Statement {
 	}
 	p.fail("expected a statement (try HELP)")
 	return nil
+}
+
+func (p *parser) update() Statement {
+	s := Update{Collection: p.name("a collection name"), Set: map[string]Value{}}
+	p.need("SET")
+	for {
+		f := p.name("a field")
+		p.needPunct("=")
+		if _, dup := s.From[f]; dup {
+			p.fail("field " + f + " is given twice")
+		}
+		if t := p.peek(); t.kind == str || t.kind == constant || t.kind == ident && isLiteral(t.text) {
+			p.set(s.Set, f)
+		} else if from := p.sum(p.plain); true {
+			if _, dup := s.Set[f]; dup {
+				p.fail("field " + f + " is given twice")
+			}
+			if op, _, _, v, _ := SplitCalc(from); op == '#' {
+				s.Set[f] = v
+			} else {
+				if s.From == nil {
+					s.From = map[string]string{}
+				}
+				s.From[f] = from
+			}
+		}
+		if !p.punct(",") {
+			break
+		}
+	}
+	s.Where = p.whereOrAll()
+	return s
 }
 
 func (p *parser) set(m map[string]Value, field string) {
@@ -709,8 +795,46 @@ func (p *parser) recall() Statement {
 	}
 }
 
-func (p *parser) limitAgent() Statement {
-	s := LimitAgent{Agent: p.name("an agent name")}
+func (p *parser) grant(revoke bool) Statement {
+	s := Grant{Revoke: revoke, All: p.word("ALL")}
+	for !s.All {
+		switch p.oneOf("READ", "WRITE") {
+		case "READ":
+			s.Read = true
+		case "WRITE":
+			s.Write = true
+		}
+		if !p.punct(",") {
+			break
+		}
+	}
+	if !s.All {
+		p.need("ON")
+		for {
+			switch {
+			case p.word("KNOWLEDGE"):
+				s.On = append(s.On, Target{What: "KNOWLEDGE"})
+			case p.word("RELATIONS"):
+				s.On = append(s.On, Target{What: "RELATIONS"})
+			default:
+				s.On = append(s.On, Target{Collection: p.name("KNOWLEDGE, RELATIONS or a collection name")})
+			}
+			if !p.punct(",") {
+				break
+			}
+		}
+	}
+	if revoke {
+		p.need("FROM")
+	} else {
+		p.need("TO")
+	}
+	s.Agent = p.name("an agent name")
+	return s
+}
+
+func (p *parser) limits(of string) LimitAgent {
+	s := LimitAgent{Agent: of}
 	if p.word("NONE") {
 		return s
 	}
@@ -722,8 +846,12 @@ func (p *parser) limitAgent() Statement {
 			s.Statements = n
 		case s.Seconds == 0 && p.word("SECONDS"):
 			s.Seconds = n
+		case s.Space == 0 && p.word("MB"):
+			s.Space = int64(n) << 20
+		case s.Space == 0 && p.word("GB"):
+			s.Space = int64(n) << 30
 		default:
-			p.fail("expected STATEMENTS PER MINUTE or SECONDS, each once")
+			p.fail("expected STATEMENTS PER MINUTE, SECONDS, or MB or GB of space, each once")
 		}
 		if !p.punct(",") {
 			return s
@@ -778,6 +906,8 @@ func (p *parser) field() Field {
 			f.PrimaryKey = true
 		} else if p.word("NOT", "NULL") {
 			f.NotNull = true
+		} else if f.Default == "" && p.word("DEFAULT") {
+			f.Default = p.kept(func() { p.sumNode() })
 		} else if f.References == "" && p.word("REFERENCES") {
 			f.References = p.name("a collection name")
 			if p.word("ON", "REMOVE") {
@@ -807,7 +937,13 @@ func (p *parser) create() Statement {
 	p.need("WITH", "SCHEMA")
 	p.needPunct("{")
 	for {
-		s.Fields = append(s.Fields, p.field())
+		if p.word("CHECK") {
+			s.Checks = append(s.Checks, p.check())
+		} else if s.Key == nil && p.word("PRIMARY", "KEY") {
+			s.Key = p.keyFields(s.Fields)
+		} else {
+			s.Fields = append(s.Fields, p.field())
+		}
 		if !p.punct(",") {
 			break
 		}
@@ -861,7 +997,10 @@ func (p *parser) aggregate() (string, bool) {
 	}
 	fn := strings.ToUpper(t.text)
 	if !slices.Contains(aggregates, fn) {
-		p.fail("expected a field, or one of " + strings.Join(aggregates, ", "))
+		if _, ok := Functions[fn]; ok {
+			p.fail("expected a field, or one of " + strings.Join(aggregates, ", "))
+		}
+		p.fail("there is no such function (see docs/sql.md)")
 	}
 	p.i += 2
 	of := ""

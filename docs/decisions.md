@@ -87,6 +87,8 @@ A lease has to guess how long to wait before declaring a worker dead. Here a new
 
 **Cost:** two live workers for the same agent can take a task from each other.
 
+See also [38](#38-the-task-queue-is-read-not-run), which adds leases for tasks that anyone may take.
+
 ## 13. Claims and records are stored in a compact binary form
 
 Both were JSON at first. Parsing it took half the time of a search, and most of what
@@ -368,13 +370,73 @@ by an earlier one.
 
 ## 35. A query within a query runs once, first
 
-A subquery cannot depend on the query around it, so it is answered before the outer one and
-replaced by its values, which can then use an index as any constant does.
+A subquery that does not depend on the query around it is answered before the outer one and
+replaced by its values, which can then use an index as any constant does. Others are run by the
+general executor; see [39](#39-two-ways-to-run-a-query).
 
-**Cost:** there is no `EXISTS`, and no subquery that refers to the outer row. Most of those can
-be written as a join.
+## 36. A tenant is a space in the same engine
 
-## 36. Repository layout
+Each tenant is a set of collections under its own prefix, which the engine adds to every name.
+Code above the engine cannot leave it out, so a query needs no check that could be forgotten.
+One file, log and backup serve all tenants, and a thousand small ones cost little. Each has an
+id that is never used again, so an old session or token cannot reach a later tenant with the
+same name.
+
+**Cost:** tenants take turns to write, share memory, and are encrypted with one key. Creating
+or dropping any collection reads the list of all of them, which takes some milliseconds with a
+thousand tenants.
+
+## 37. Permissions are checked where data is opened
+
+An agent may do everything until it is restricted, so nothing changes for existing databases.
+For a restricted one, statements that are not listed are refused, so a new kind of statement
+starts out forbidden. Reading is checked where a query opens a collection, since joins,
+references and subqueries all lead there.
+
+**Cost:** permissions are for whole collections, not for single records or fields.
+
+## 38. The task queue is read, not run
+
+Tasks that wait are kept in the order in which they should be done, so `NEXT TASK` reads the
+first that is ready, in the same transaction that takes it. The database has no scheduler: a
+lease that has run out, a pause before trying again and a time to start are all judged when
+somebody asks. So nothing happens at a time that no transaction shows, and a crash can miss
+nothing. A lease is optional, and an old worker is still shut out by its epoch, not by a clock.
+
+**Cost:** workers have to ask again and again. A task that repeats is made when the one before it
+ends, so one that nobody takes does not pile up, but its missed times are lost.
+
+## 39. Two ways to run a query
+
+`FIND` and the SQL that means the same go to a planner that streams records and chooses among
+indexes and join orders. All other SQL goes to a second, general executor, which works on rows in
+memory and gets its records from the first, passing down the conditions that it can. A
+statement is parsed for the first if possible, so what was fast stays as it was.
+
+The general one is compared with SQLite: 61 queries on random data must give the same rows.
+
+**Cost:** two pieces of code know how to join, and big general queries need memory, limited to
+5,000,000 rows for each step.
+
+## 40. Advice on indexes, not automatic ones
+
+The database counts reads that an index would have shortened, and `INSPECT ADVICE` ranks them. It
+does not make the index, since each one slows down writing and takes space, and only the owner
+knows whether a slow query matters.
+
+**Cost:** the counts are kept in memory, and start again when the database is opened.
+
+## 41. Triggers are SQL, and split in two
+
+The body is a list of statements, as in SQLite, so there is no second language to run. `BEFORE`
+may only change or refuse the record at hand, and `AFTER` waits until the statement is done, so
+no trigger sees a statement half finished and no write happens under one that is still reading.
+Merging runs no triggers, since their effects are already on the branch.
+
+**Cost:** each run looks up its names again, so a trigger on a large load is slower than the same
+statement written once by hand.
+
+## 42. Repository layout
 
 This follows the PRD, with these differences: transactions and recovery are part of
 `core/engine`, as they share its private state; `core/vfs` is added for crash

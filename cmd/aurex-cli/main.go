@@ -21,6 +21,7 @@ import (
 	"github.com/sahil0017/aurex/agent"
 	"github.com/sahil0017/aurex/core/engine"
 	"github.com/sahil0017/aurex/core/vfs"
+	"github.com/sahil0017/aurex/query/aql"
 	"github.com/sahil0017/aurex/server/local"
 	"github.com/sahil0017/aurex/server/mcp"
 )
@@ -53,12 +54,13 @@ program which starts one does not leave it running.
 effect when connecting to a server.
 
 The database is created if it does not exist. With -agent, the session is locked
-to that registered agent. Type HELP; in the shell for the language.
+to that registered agent. With -tenant NAME, it stays in that tenant. Type HELP; in the shell for the language.
 `
 
 func main() {
 	dir := flag.String("db", "", "database directory")
 	name := flag.String("agent", "", "registered agent to act as")
+	tenant := flag.String("tenant", "", "tenant to work in")
 	code := flag.String("c", "", "AQL to run")
 	cache := flag.Int("cache", 32, "cache size in MB")
 	listen := flag.String("listen", "", "with serve, a network address to serve too")
@@ -83,11 +85,11 @@ func main() {
 		mode != "" && mode != "mcp" && mode != "serve" && mode != "backup" && mode != "compact" ||
 		mode == "mcp" && *name == "" && !remote || remote && (mode == "serve" || mode == "backup" || mode == "compact" || *name != "") ||
 		mode != "serve" && *listen != "" || mode != "backup" && *newKeyFile != "" || (mode == "serve" || mode == "compact") && *name != "" ||
-		mode != "serve" && *attached {
+		mode != "serve" && *attached || *tenant != "" && (remote || mode != "" && mode != "mcp") {
 		flag.Usage()
 		os.Exit(2)
 	}
-	o := options{*dir, *name, *code, mode, target, *listen, *keyFile, *newKeyFile, *cache, *attached}
+	o := options{*dir, *tenant, *name, *code, mode, target, *listen, *keyFile, *newKeyFile, *cache, *attached}
 	if err := o.run(); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
@@ -98,16 +100,17 @@ func main() {
 type session interface {
 	mcp.Session
 	InTransaction() bool
+	Tenant() string
 	Close()
 }
 
 const pagesPerMB = 1 << 20 / 8192
 
 type options struct {
-	dir, name, code, mode, target string
-	listen, keyFile, newKeyFile   string
-	cache                         int
-	attached                      bool
+	dir, tenant, name, code, mode, target string
+	listen, keyFile, newKeyFile           string
+	cache                                 int
+	attached                              bool
 }
 
 func keygen(path string) error {
@@ -172,7 +175,7 @@ func (o options) run() error {
 		name = agent.Default
 	}
 	if mode != "serve" && o.newKeyFile == "" {
-		k, err := local.Dial(dir, name, locked)
+		k, err := local.DialTenant(dir, o.tenant, name, locked)
 		if err == nil {
 			defer k.Close()
 			return use(k, code, mode)
@@ -211,7 +214,13 @@ func (o options) run() error {
 		}
 		return errors.Join(err, db.Close())
 	}
-	s, err := db.Session(name, locked)
+	in := db
+	if o.tenant != "" {
+		if in, err = db.Tenant(o.tenant); err != nil {
+			return errors.Join(err, db.Close())
+		}
+	}
+	s, err := in.Session(name, locked)
 	if err == nil {
 		err = use(s, code, mode)
 		s.Close()
@@ -301,6 +310,9 @@ func shell(s session) error {
 			if s.InTransaction() {
 				mark = "*>"
 			}
+			if t := s.Tenant(); t != "" {
+				fmt.Print(t, "/")
+			}
 			fmt.Printf("%s@%s%s ", s.Agent(), s.Branch(), mark)
 		} else {
 			fmt.Print("   ... ")
@@ -319,7 +331,7 @@ func shell(s session) error {
 			}
 		}
 		text += line + "\n"
-		if !strings.HasSuffix(line, ";") {
+		if !strings.HasSuffix(line, ";") || aql.Unfinished(text) {
 			continue
 		}
 		if err := exec(s, text); err != nil {

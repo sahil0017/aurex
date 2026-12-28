@@ -257,6 +257,9 @@ func (t *table) plan(where aql.Expr, want int) (*plan, error) {
 	}
 	cs := conjuncts(where, nil)
 	eq, lo, hi := t.bounds(cs, t.primary().Name)
+	if t.pk < 0 {
+		eq, lo, hi = nil, nil, nil // see byParts
+	}
 	if eq != nil && eq.Op == "=" {
 		k := t.key(eq.Value)
 		return &plan{t: t, where: where, check: where, look: full.look, byKey: &span{k, append(k[:len(k):len(k)], 0)}, estimate: 1,
@@ -284,6 +287,21 @@ func (t *table) plan(where aql.Expr, want int) (*plan, error) {
 		used int
 	}
 	var ranges []choice
+	if t.pk < 0 {
+		p, used, ranged := t.byParts(where, cs)
+		if p != nil && p.estimate == 1 {
+			p.look = full.look
+			return p, nil
+		}
+		if p != nil {
+			p.look = full.look
+			if ranged {
+				ranges = append(ranges, choice{p, used})
+			} else if err := consider(p, used); err != nil {
+				return nil, err
+			}
+		}
+	}
 	if lo != nil || hi != nil {
 		var s span
 		n := 0
@@ -356,6 +374,49 @@ func (t *table) plan(where aql.Expr, want int) (*plan, error) {
 		return full, nil
 	}
 	return best.orAll(full, want)
+}
+
+// byParts plans to read by a primary key of several fields, of which conditions fix the
+// first ones, and perhaps a range of the next. The estimate is 1 if they fix them all.
+func (t *table) byParts(where aql.Expr, cs []*aql.Comparison) (p *plan, used int, ranged bool) {
+	var by []*aql.Comparison
+	var prefix []byte
+	var s span
+	for _, at := range t.pks {
+		eq, lo, hi := t.bounds(cs, t.Fields[at].Name)
+		if eq != nil && eq.Op == "=" {
+			prefix = appendPart(prefix, eq.Value)
+			by = append(by, eq)
+			s = startingWith(prefix)
+			continue
+		}
+		if lo == nil && hi == nil {
+			break
+		}
+		ranged = true
+		s = span{prefix, startingWith(prefix).end}
+		if lo != nil {
+			s.start = appendPart(bytes.Clone(prefix), lo.Value)
+			by = append(by, lo)
+		}
+		if hi != nil {
+			s.end = startingWith(appendPart(bytes.Clone(prefix), hi.Value)).end
+			by = append(by, hi)
+		}
+		break
+	}
+	if by == nil {
+		return nil, 0, false
+	}
+	p = &plan{t: t, where: where, check: where, byKey: &s,
+		how: func() string {
+			return "look up " + aql.Name(t.Name) + " by the start of its primary key: " + texts(by...)
+		}}
+	if !ranged && len(by) == len(t.pks) {
+		p.byKey, p.estimate = &span{prefix, append(prefix[:len(prefix):len(prefix)], 0)}, 1
+		p.how = func() string { return "look up " + aql.Name(t.Name) + " by primary key: " + texts(by...) }
+	}
+	return p, len(by), ranged
 }
 
 // through offers plans that start from the records referred to, when conditions on
@@ -438,12 +499,15 @@ func (p *plan) run(fn func(b []byte) error) error {
 	}
 	took := p.t.clock()
 	defer func() { p.sift = took() }()
+	if p.index == nil && p.byKey == nil && p.where != nil {
+		defer func() { wasted(p.t.tx, p.advice, p.reached, p.matched) }()
+	}
 	if p.index == nil {
 		var s span
 		if p.byKey != nil {
 			s = *p.byKey
 		}
-		if p.byKey != nil && len(s.end) == len(s.start)+1 && bytes.HasPrefix(s.end, s.start) { // one key
+		if p.byKey != nil && len(s.start) > 0 && len(s.end) == len(s.start)+1 && s.end[len(s.start)] == 0 && bytes.HasPrefix(s.end, s.start) { // one key
 			b, err := p.t.c.Look(s.start)
 			if errors.Is(err, engine.ErrNotFound) {
 				return nil
@@ -615,6 +679,35 @@ func (p *plan) advice() string {
 		return far
 	}
 	return ""
+}
+
+// wasted reports a read that an index would have made much shorter.
+func wasted(tx *engine.Tx, advice func() string, read, kept int) {
+	if tx.Wasted == nil || read < 200 || kept*10 > read {
+		return
+	}
+	if a := advice(); a != "" {
+		tx.Wasted(a, read, kept)
+	}
+}
+
+// StillUseful reports whether an index that was suggested could be made, and is not there.
+func StillUseful(tx *engine.Tx, x aql.CreateIndex) (bool, error) {
+	if ok, err := Exists(tx, x.Collection); err != nil || !ok {
+		return false, err
+	}
+	t, err := open(tx, "main", x.Collection)
+	if err != nil {
+		return false, err
+	}
+	for _, f := range x.Fields {
+		if _, err := t.field(f); err != nil {
+			return false, nil
+		}
+	}
+	return !slices.ContainsFunc(t.Indexes, func(y Index) bool {
+		return len(y.Fields) >= len(x.Fields) && slices.Equal(y.Fields[:len(x.Fields)], x.Fields)
+	}), nil
 }
 
 func plain(s string) string {

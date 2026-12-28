@@ -111,6 +111,16 @@ func (l *later) write(t *btree.Tree) error {
 	return l.writeLists(t)
 }
 
+// Grown returns by how many bytes the transaction has made the database's contents
+// larger so far, in whole pages, or smaller if negative.
+func (tx *Tx) Grown() (int64, error) {
+	if err := tx.check(true); err != nil {
+		return 0, err
+	}
+	err := tx.settle()
+	return int64(tx.grown) * int64(tx.db.file.PageSize()), err
+}
+
 // settle writes everything that is waiting.
 func (tx *Tx) settle() error {
 	for len(tx.later) > 0 {

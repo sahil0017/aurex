@@ -72,12 +72,18 @@ func (db *DB) compactInto(temp string) (int64, error) {
 		return 0, err
 	}
 	err = db.View(func(tx *Tx) error { return copyAll(tx, to) })
+	if err == nil {
+		var format int
+		if format, err = db.Format(); err == nil {
+			err = to.Require(format)
+		}
+	}
 	return size, errors.Join(err, to.Close())
 }
 
 // copyAll writes every collection in key order, which fills the pages.
 func copyAll(tx *Tx, to *DB) error {
-	names, err := tx.Collections()
+	names, err := tx.collections("")
 	if err != nil {
 		return err
 	}

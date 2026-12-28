@@ -50,7 +50,7 @@ func Shorten(tx *engine.Tx, name string) error {
 		if err != nil {
 			return err
 		}
-		k := m.key(r[m.pk])
+		k := m.keyOf(r)
 		records = append(records, pair{k, m.encode(r)})
 		for i := range entries {
 			entries[i] = append(entries[i], pair{k: append(m.entry(columns[i], r), k...)})

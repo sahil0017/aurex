@@ -30,8 +30,19 @@ import (
 const DefaultPort = "7878"
 
 // Login starts a session for whoever has a token made with CREATE TOKEN. It is locked to
-// the token's agent, and ends when the token is revoked.
+// the token's agent, and ends when the token is revoked. The token says which tenant it is
+// for, if any.
 func (db *DB) Login(token string) (*Session, error) {
+	if id := agent.TokenTenant(token); id != "" && db.of == nil {
+		t, err := db.tenantBy(func(t agent.Tenant) bool { return t.ID == id })
+		if err == nil && t == nil {
+			err = agent.ErrLogin
+		}
+		if err != nil {
+			return nil, err
+		}
+		return t.Login(token)
+	}
 	s := &Session{db: db, locked: true, token: token, st: state{branch: cognitive.Main, epochs: map[string]uint64{}}}
 	err := db.eng.View(func(tx *engine.Tx) (err error) { s.st.agent, err = agent.Login(tx, token); return err })
 	if err != nil {
@@ -78,6 +89,9 @@ func (id identity) fingerprint() string {
 // Identity returns the certificate for serving the database on a network, and its
 // fingerprint, by which clients know it.
 func (db *DB) Identity() (cert tls.Certificate, fingerprint string, err error) {
+	if db.of != nil {
+		return db.of.root.Identity()
+	}
 	var id identity
 	if err = db.eng.Update(func(tx *engine.Tx) (err error) { id, err = ensureIdentity(tx); return err }); err != nil {
 		return cert, "", err
@@ -103,11 +117,12 @@ func (s *Session) access(tx *engine.Tx, st aql.Statement, now time.Time) (*Resul
 		if err := s.notLocked("create tokens"); err != nil {
 			return nil, err
 		}
-		secret, err := agent.CreateToken(tx, st.Agent, now)
+		secret, err := agent.CreateToken(tx, s.db.id(), st.Agent, now)
 		if err != nil {
 			return nil, err
 		}
-		id, err := ensureIdentity(tx)
+		var id identity
+		err = tx.Within("", func() (err error) { id, err = ensureIdentity(tx); return err }) // one server serves all
 		if err != nil {
 			return nil, err
 		}
@@ -134,9 +149,32 @@ func (s *Session) access(tx *engine.Tx, st aql.Statement, now time.Time) (*Resul
 			return say("agent %s has no limits", aql.Name(st.Agent)), nil
 		}
 		return say("agent %s is limited to %s", aql.Name(st.Agent), l), nil
+	case aql.Grant:
+		if err := s.notLocked("change permissions"); err != nil {
+			return nil, err
+		}
+		for _, on := range st.On {
+			if on.Collection == "" || st.Revoke {
+				continue
+			}
+			if ok, err := record.Exists(tx, on.Collection); err != nil {
+				return nil, err
+			} else if !ok {
+				return nil, fmt.Errorf("collection %s does not exist", aql.Name(on.Collection))
+			}
+		}
+		a, err := agent.Grant(tx, st)
+		if err != nil {
+			return nil, err
+		}
+		s.relimit = true
+		return say("agent %s may %s", aql.Name(a.Name), a.Permissions()), nil
 	case aql.Backup:
 		if err := s.notLocked("make backups"); err != nil {
 			return nil, err
+		}
+		if s.db.of != nil {
+			return nil, errOutside("BACKUP copies every tenant")
 		}
 		if tx.Writable() {
 			return nil, errors.New("BACKUP cannot be used inside BEGIN")
@@ -152,6 +190,9 @@ func (s *Session) access(tx *engine.Tx, st aql.Statement, now time.Time) (*Resul
 		}
 		n, of, err := cognitive.Prune(tx, st.Before, now)
 		if err != nil {
+			return nil, err
+		}
+		if _, err := agent.PruneEvents(tx, st.Before); err != nil {
 			return nil, err
 		}
 		r := say("removed %s of %s from before %s", plural(n, "replaced version"), plural(of, "claim"), st.Before.Format(time.RFC3339))
@@ -216,6 +257,9 @@ func (db *DB) CopyTo(dir string, key []byte) error {
 	if key == nil {
 		key = []byte{}
 	}
+	if db.of != nil {
+		return errOutside("CopyTo copies every tenant")
+	}
 	return db.eng.View(func(tx *engine.Tx) error { _, err := tx.Backup(dir, key); return err })
 }
 
@@ -230,37 +274,92 @@ type usage struct {
 	at   time.Time
 }
 
+// loadLimits puts into effect what was committed about agents and tenants.
 func (db *DB) loadLimits() error {
-	m := map[string]agent.Limits{}
-	err := db.eng.View(func(tx *engine.Tx) error {
+	format, err := db.reload()
+	if err != nil {
+		return err
+	}
+	return db.eng.Require(format)
+}
+
+func (db *DB) reload() (format int, err error) {
+	// One at a time, so that nothing older replaces something newer.
+	db.loading.Lock()
+	defer db.loading.Unlock()
+	m := map[string]agent.Agent{}
+	err = db.eng.View(func(tx *engine.Tx) error {
 		as, err := agent.List(tx)
+		if err != nil {
+			return err
+		}
 		for _, a := range as {
-			if a.Limits != (agent.Limits{}) {
-				m[a.Name] = a.Limits
+			if a.Restricted || a.Limits != (agent.Limits{}) {
+				m[a.Name] = a
 			}
+			if a.Restricted || a.Space > 0 {
+				format = 4 // since an earlier AUREX would let it do more
+			}
+		}
+		if on, err := agent.Queued(tx); err != nil {
+			return err
+		} else if on {
+			format = 4
+		}
+		if on, err := record.Later(tx); err != nil {
+			return err
+		} else if on {
+			format = 4
+		}
+		if db.of != nil {
+			return nil
+		}
+		ts, err := agent.Tenants(tx)
+		if err == nil {
+			db.tenants.update(ts)
+		}
+		if len(ts) > 0 {
+			format = 4 // since an earlier AUREX would not see them, and could not compact
 		}
 		return err
 	})
 	if err == nil {
-		db.limits.Store(&m)
+		db.rules.Store(&m)
 	}
-	return err
+	return format, err
 }
 
-func (db *DB) limitsOf(name string) agent.Limits { return (*db.limits.Load())[name] }
+// bound is what holds a session back: its agent's limits, or its tenant's.
+type bound struct {
+	who, key string
+	agent.Limits
+}
+
+func (s *Session) bounds() (out []bound) {
+	name := s.st.agent.Name
+	if l := (*s.db.rules.Load())[name].Limits; l != (agent.Limits{}) {
+		out = append(out, bound{"agent " + aql.Name(name), name, l})
+	}
+	if t := s.db.of; t != nil {
+		if now := t.now.Load(); now.Limits != (agent.Limits{}) {
+			out = append(out, bound{"tenant " + aql.Name(now.Name), "", now.Limits})
+		}
+	}
+	return out
+}
 
 // allow counts a statement against a limit for each minute, which refills steadily.
-func (l *limiter) allow(name string, perMinute int, now time.Time) error {
+func (l *limiter) allow(b bound, now time.Time) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	most := float64(perMinute)
-	u := l.usage[name]
+	most := float64(b.Statements)
+	u := l.usage[b.key]
 	if u == nil {
 		if l.usage == nil {
 			l.usage = map[string]*usage{}
 		}
 		u = &usage{left: most, at: now}
-		l.usage[name] = u
+		l.usage[b.key] = u
 	}
 	if d := now.Sub(u.at); d > 0 {
 		u.left, u.at = u.left+most*d.Minutes(), now
@@ -268,51 +367,54 @@ func (l *limiter) allow(name string, perMinute int, now time.Time) error {
 	u.left = min(u.left, most)
 	if u.left < 1 {
 		wait := math.Ceil((1 - u.left) / most * 60)
-		return fmt.Errorf("agent %s has reached its limit of %d statements per minute; try again in %.0f s", aql.Name(name), perMinute, wait)
+		return fmt.Errorf("%s has reached its limit of %d statements per minute; try again in %.0f s", b.who, b.Statements, wait)
 	}
 	u.left--
 	return nil
 }
 
-// limited checks an agent's limits before a statement.
+// limited checks the limits on a session before a statement.
 func (s *Session) limited(st aql.Statement) error {
-	name := s.st.agent.Name
-	l := s.db.limitsOf(name)
-	if l == (agent.Limits{}) {
-		return nil
-	}
 	switch st.(type) {
-	case aql.Commit, aql.Rollback, aql.LimitAgent:
+	case aql.Commit, aql.Rollback, aql.LimitAgent, aql.LimitTenant, aql.UseTenant:
 		return nil
 	}
-	if l.Seconds > 0 && s.tx != nil && time.Since(s.began) > time.Duration(l.Seconds)*time.Second {
-		return tooLong(name, l)
-	}
-	if l.Statements > 0 {
-		return s.db.limiter.allow(name, l.Statements, s.db.now())
+	for _, b := range s.bounds() {
+		if b.Seconds > 0 && s.tx != nil && time.Since(s.began) > time.Duration(b.Seconds)*time.Second {
+			return b.tooLong()
+		}
+		if b.Statements > 0 {
+			if err := s.db.limiter.allow(b, s.db.now()); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
 
-func tooLong(name string, l agent.Limits) error {
-	return fmt.Errorf("agent %s is limited to %d seconds for a statement or transaction", aql.Name(name), l.Seconds)
+func (b bound) tooLong() error {
+	return fmt.Errorf("%s is limited to %d seconds for a statement or transaction", b.who, b.Seconds)
 }
 
-// timed is ctx with the agent's limit on time. explain says why it ended.
+// timed is ctx with the limit on time. explain says why it ended.
 func (s *Session) timed(ctx context.Context) (c context.Context, cancel func(), explain func(error) error) {
-	name := s.st.agent.Name
-	l := s.db.limitsOf(name)
-	if l.Seconds == 0 {
+	var least bound
+	for _, b := range s.bounds() {
+		if b.Seconds > 0 && (least.Seconds == 0 || b.Seconds < least.Seconds) {
+			least = b
+		}
+	}
+	if least.Seconds == 0 {
 		return ctx, func() {}, func(err error) error { return err }
 	}
 	until := time.Now()
 	if s.tx != nil {
 		until = s.began
 	}
-	c, cancel = context.WithDeadline(ctx, until.Add(time.Duration(l.Seconds)*time.Second))
+	c, cancel = context.WithDeadline(ctx, until.Add(time.Duration(least.Seconds)*time.Second))
 	return c, cancel, func(err error) error {
 		if errors.Is(err, engine.ErrStopped) && ctx.Err() == nil {
-			return tooLong(name, l)
+			return least.tooLong()
 		}
 		return err
 	}
