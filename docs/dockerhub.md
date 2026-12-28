@@ -204,6 +204,11 @@ k8  acme.mood = "customers are leaving"  observation  0.8         active  agent:
 note: 5 claims could not be compared, having no embedding
 ```
 
+With 10,000 embeddings or more, `APPROXIMATE` makes this quicker, but it may miss some claims:
+`RECALL * NEAR "who runs the company?" APPROXIMATE LIMIT 3;`. In
+[our test](https://github.com/sahil0017/aurex/blob/main/docs/decisions.md#21-one-store-many-routes)
+with 37,000 sentences it took 6 ms instead of 60 ms, and found 95% of the true ten nearest.
+
 ### 5. Records
 
 For ordinary data, create collections with a schema:
@@ -367,6 +372,7 @@ Step by step, with everything you need to run them:
 |---|---|
 | Save, change or withdraw a claim | `REMEMBER a.b = 1` · `REVISE k1 TO 2` · `INVALIDATE k1` |
 | Read claims | `RECALL a` · `RECALL a.b` · `RECALL * WHERE confidence > 0.5` |
+| Search by meaning | `RECALL * NEAR "x"` · `RECALL * NEAR "x" APPROXIMATE` |
 | Fit a prompt | `RECALL a BUDGET 500 TOKENS` |
 | Understand | `WHY k1` · `IMPACT k1` · `HISTORY k1` |
 | Look back | `RECALL a AS OF "2026-06-30"` · `RECALL a AS OF k3` |
@@ -539,6 +545,11 @@ docker start mydb
 **Upgrading from 0.3.0 or earlier:** make a backup first. Once version 0.4.1 has opened a
 database, earlier ones refuse it. Run `compact` afterwards to make an older database smaller.
 
+**Version 0.6.0** opens databases of 0.5.0 as they are, and 0.5.0 can open them again. It adds
+`NEAR … APPROXIMATE`, and very large transactions and recovery after a crash need much less
+memory. It also fixes a fault in 0.5.0: inside `BEGIN CONCURRENT`, `PATH` and `TRACE` could
+use relations that others had saved since, and miss those of the transaction itself.
+
 **Version 0.5.0** opens databases of 0.4.1 as they are. Once one uses permissions, space limits,
 tenants, the task queue, views, triggers, `DEFAULT`, `CHECK` or a primary key of several fields,
 0.4.1 refuses it.
@@ -559,7 +570,7 @@ two causes needs a database bigger than its cache, 32 MB; the second does not. 0
 
 ## Tags and links
 
-`latest`, and one tag for each version, such as `0.5.0`, for `amd64` and `arm64`. The same images
+`latest`, and one tag for each version, such as `0.6.0`, for `amd64` and `arm64`. The same images
 are at `ghcr.io/sahil0017/aurex`.
 
 [Source](https://github.com/sahil0017/aurex) ·
