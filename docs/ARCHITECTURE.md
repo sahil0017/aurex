@@ -6,6 +6,7 @@ This describes the code as it is. See the [roadmap](roadmap.md) for what is plan
 |---|---|
 | `cmd/aurex-cli` | AQL shell; starts the MCP server and the local server |
 | `server/local` | Shares one open database with other processes over a socket |
+| `server/web` | The page for a browser on the same computer, and the HTTP requests behind it |
 | `clients` | Python and Node clients for the local server |
 | `server/mcp` | Model Context Protocol over standard input and output |
 | `aurex` (root) | Sessions: running statements, transactions, sandbox rules |

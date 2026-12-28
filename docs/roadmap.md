@@ -104,26 +104,26 @@ SQLite 3.54.1, median times:
 
 | Operation | AUREX | SQLite |
 |---|---|---|
-| Load orders, 1,000 per transaction | 124,000/s | 124,000/s |
-| Load claims (SQLite: rows in a text index) | 95,000/s | 121,000/s |
+| Load orders, 1,000 per transaction | 120,000/s | 128,000/s |
+| Load claims (SQLite: rows in a text index) | 95,000/s | 120,000/s |
 | Find an order by primary key | 0.004 ms | 0.005 ms |
-| Find 10 orders by an indexed field | 0.013 ms | 0.017 ms |
-| Find 10 orders by the customer's name | 0.015 ms | 0.011 ms |
-| Join 20,000 orders with customers, total by name | 6.8 ms | 8.0 ms |
-| Search 20,000 orders without an index | 0.76 ms | 0.94 ms |
-| Total of 20,000 orders | 1.16 ms | 0.99 ms |
-| Count and total for each of 2,000 customers | 3.0 ms | 7.4 ms |
-| Follow relations 3 deep | 0.011 ms | 0.044 ms |
-| Text search, 1 match | 0.008 ms | 0.062 ms |
+| Find 10 orders by an indexed field | 0.014 ms | 0.017 ms |
+| Find 10 orders by the customer's name | 0.016 ms | 0.011 ms |
+| Join 20,000 orders with customers, total by name | 6.9 ms | 7.9 ms |
+| Search 20,000 orders without an index | 0.77 ms | 0.94 ms |
+| Total of 20,000 orders | 1.17 ms | 0.99 ms |
+| Count and total for each of 2,000 customers | 3.1 ms | 7.4 ms |
+| Follow relations 3 deep | 0.011 ms | 0.043 ms |
+| Text search, 1 match | 0.008 ms | 0.063 ms |
 | Text search, best 10 of 100 matches | 0.14 ms | 0.19 ms |
 | Insert or update one order, synced | 4.0 ms | 4.0 ms |
-| 50 writers at once, each insert synced | 5,300/s | 191/s |
-| Size on disk, in use, with logs | 13.8 MB | 7.0 MB |
-| Size on disk, closed | 4.9 MB | 2.4 MB |
-| Size on disk, after `compact` and `VACUUM` | 3.6 MB | 2.3 MB |
+| 50 writers at once, each insert synced | 5,500/s | 191/s |
+| Size on disk, in use, with logs | 12.6 MB | 6.6 MB |
+| Size on disk, closed | 4.1 MB | 2.4 MB |
+| Size on disk, after `compact` and `VACUUM` | 3.4 MB | 2.3 MB |
 
 SQLite is faster at loading claims, on finding a few orders by the customer's name and on a
-plain total, level on loading orders, and smaller on disk.
+plain total, slightly faster at loading orders, and smaller on disk.
 
 Read these with care:
 

@@ -26,12 +26,13 @@ jobs:
       - run: docker build --provenance=false -t "$IMAGE:${GITHUB_REF_NAME#v}-${{ matrix.arch }}" .
       - name: Try it
         run: |
-          docker run -d --name db -v db:/data "$IMAGE:${GITHUB_REF_NAME#v}-${{ matrix.arch }}"
+          docker run -d --name db -p 127.0.0.1:7879:7879 -v db:/data "$IMAGE:${GITHUB_REF_NAME#v}-${{ matrix.arch }}"
           sleep 2
           docker exec db aurex-cli -db /data -c 'CREATE COLLECTION t WITH SCHEMA {id: INT PRIMARY KEY}; INSERT INTO t {id: 42}'
           docker restart db
           sleep 2
           docker exec db aurex-cli -db /data -c 'FIND RECORDS IN t' | grep 42
+          curl -fsS http://localhost:7879/ | grep '<title>AUREX'
       - name: Publish
         env:
           TOKEN: ${{ github.token }}

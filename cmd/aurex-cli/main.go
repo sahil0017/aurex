@@ -24,6 +24,7 @@ import (
 	"github.com/sahil0017/aurex/query/aql"
 	"github.com/sahil0017/aurex/server/local"
 	"github.com/sahil0017/aurex/server/mcp"
+	"github.com/sahil0017/aurex/server/web"
 )
 
 const usage = `usage: aurex-cli -db DIR [options] [-c AQL | mcp | serve | backup FOLDER | compact]
@@ -42,6 +43,9 @@ connect to it instead, so any number can be used at once.
 With "serve", -listen ADDRESS also serves other computers and containers, for example
 -listen :7878. They log in with a token, made with CREATE TOKEN FOR agent, and connect
 by giving -db the address that comes with it, or by setting AUREX_URL to it.
+
+With "serve", -web ADDRESS serves a page for using the database in a browser on this
+computer, for example -web localhost:7879. It asks for a token too.
 
 -key-file FILE, or AUREX_KEY_FILE, is the key of an encrypted database. A new database
 given a key is encrypted. If the key is lost, so is the data. To encrypt an existing
@@ -64,6 +68,7 @@ func main() {
 	code := flag.String("c", "", "AQL to run")
 	cache := flag.Int("cache", 32, "cache size in MB")
 	listen := flag.String("listen", "", "with serve, a network address to serve too")
+	page := flag.String("web", "", "with serve, an address for the web page")
 	keyFile := flag.String("key-file", os.Getenv("AUREX_KEY_FILE"), "file holding the encryption key")
 	newKeyFile := flag.String("new-key-file", "", "with backup, file holding the key for the copy")
 	attached := flag.Bool("attached", false, "with serve, stop when standard input closes")
@@ -84,12 +89,12 @@ func main() {
 	if *dir == "" || *cache < 1 || flag.NArg() > 2 || (target != "") != (mode == "backup") || mode != "" && *code != "" ||
 		mode != "" && mode != "mcp" && mode != "serve" && mode != "backup" && mode != "compact" ||
 		mode == "mcp" && *name == "" && !remote || remote && (mode == "serve" || mode == "backup" || mode == "compact" || *name != "") ||
-		mode != "serve" && *listen != "" || mode != "backup" && *newKeyFile != "" || (mode == "serve" || mode == "compact") && *name != "" ||
+		mode != "serve" && (*listen != "" || *page != "") || mode != "backup" && *newKeyFile != "" || (mode == "serve" || mode == "compact") && *name != "" ||
 		mode != "serve" && *attached || *tenant != "" && (remote || mode != "" && mode != "mcp") {
 		flag.Usage()
 		os.Exit(2)
 	}
-	o := options{*dir, *tenant, *name, *code, mode, target, *listen, *keyFile, *newKeyFile, *cache, *attached}
+	o := options{*dir, *tenant, *name, *code, mode, target, *listen, *page, *keyFile, *newKeyFile, *cache, *attached}
 	if err := o.run(); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
@@ -108,7 +113,7 @@ const pagesPerMB = 1 << 20 / 8192
 
 type options struct {
 	dir, tenant, name, code, mode, target string
-	listen, keyFile, newKeyFile           string
+	listen, web, keyFile, newKeyFile      string
 	cache                                 int
 	attached                              bool
 }
@@ -202,7 +207,7 @@ func (o options) run() error {
 		return err
 	}
 	if mode == "serve" {
-		return errors.Join(serve(db, dir, o.listen, o.attached), db.Close())
+		return errors.Join(serve(db, dir, o.listen, o.web, o.attached), db.Close())
 	}
 	if o.newKeyFile != "" {
 		key, err := readKey(o.newKeyFile)
@@ -242,7 +247,7 @@ func compact(dir string, opts aurex.Options) error {
 	return err
 }
 
-func serve(db *aurex.DB, dir, listen string, attached bool) error {
+func serve(db *aurex.DB, dir, listen, page string, attached bool) error {
 	srv, err := local.Listen(db, dir)
 	if err != nil {
 		return err
@@ -254,6 +259,17 @@ func serve(db *aurex.DB, dir, listen string, attached bool) error {
 		}
 		fmt.Fprintf(os.Stderr, "listening on %s; clients log in with aurex://TOKEN@HOST:%d?cert=%s\n", at, at.(*net.TCPAddr).Port, fingerprint)
 	}
+	served := make(chan error, 2)
+	closeWeb := func() error { return nil }
+	if page != "" {
+		ui, err := web.Listen(db, page)
+		if err != nil {
+			return errors.Join(err, srv.Close())
+		}
+		closeWeb = ui.Close
+		go func() { served <- ui.Serve() }()
+		fmt.Fprintf(os.Stderr, "web page on http://localhost:%d; log in with a token from: CREATE TOKEN FOR user\n", ui.Addr().(*net.TCPAddr).Port)
+	}
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
 	if attached {
@@ -263,7 +279,6 @@ func serve(db *aurex.DB, dir, listen string, attached bool) error {
 			stop <- os.Interrupt
 		}()
 	}
-	served := make(chan error, 1)
 	go func() { served <- srv.Serve() }()
 	fmt.Fprintln(os.Stderr, "serving", dir, "- press Ctrl-C to stop")
 	select {
@@ -271,7 +286,8 @@ func serve(db *aurex.DB, dir, listen string, attached bool) error {
 		fmt.Fprintln(os.Stderr, "stopping")
 	case err = <-served:
 	}
-	return errors.Join(err, srv.Close())
+	// First the page, as clients of the other may be waiting for a transaction left open in it.
+	return errors.Join(err, closeWeb(), srv.Close())
 }
 
 func use(s session, code, mode string) error {

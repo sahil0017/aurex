@@ -17,6 +17,10 @@ GitHub page of this repository, which is private. Only the latest release gets f
 - **Overload from the network.** `LIMIT AGENT` holds back an agent that has logged in. Do
   not open the port to the whole internet; use a firewall or a private network.
 
+- **The web page is not encrypted.** It answers only to `localhost`, but a program can claim to use
+  that name. With Docker, publish its port as `127.0.0.1:7879:7879`, so that only your computer
+  reaches it.
+
 ## How the network is protected
 
 Connections always use TLS 1.3. The server's certificate is its own, and clients accept

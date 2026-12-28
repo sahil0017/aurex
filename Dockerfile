@@ -1,5 +1,5 @@
 # AUREX server. Data and the socket for clients in /data. Clients elsewhere use port 7878,
-# where nobody can log in until a token is created.
+# and browsers on the same computer 7879. Nobody can log in to either until a token is created.
 FROM golang:1.27-alpine AS build
 WORKDIR /src
 COPY . .
@@ -14,5 +14,5 @@ COPY --from=build /aurex-cli /usr/local/bin/aurex-cli
 COPY LICENSE /usr/share/licenses/aurex/LICENSE
 USER aurex
 VOLUME /data
-EXPOSE 7878
-CMD ["aurex-cli", "-db", "/data", "-listen", ":7878", "serve"]
+EXPOSE 7878 7879
+CMD ["aurex-cli", "-db", "/data", "-listen", ":7878", "-web", ":7879", "serve"]

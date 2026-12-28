@@ -30,7 +30,8 @@ What it does today:
   Knowledge can rest on a record, and becomes stale when the record changes.
 - **Search:** by words, or by meaning with a model in [Ollama](https://ollama.com).
 - **AI access:** an MCP server, with sandboxed agents.
-- **A macOS app:** see what is believed and why, settle conflicts, and edit records.
+- **A web page:** run queries, look through tables, see what is believed and why, and settle
+  conflicts, from the Docker image or `aurex-cli`. There is also a macOS app.
 - **Durable storage:** crash-safe transactions, tested by cutting power at every
   disk operation. Transactions can work at the same time.
 - **Safe to share:** network access with tokens and encrypted connections, limits and
@@ -38,17 +39,19 @@ What it does today:
 - **Tenants:** separate databases within one, each with its own agents, data and limits.
 
 It is an early version for a single machine. It has no clustering yet; see the
-[roadmap](docs/roadmap.md). The file format may still change: once 0.4.1 has
-opened a database, earlier versions refuse it.
+[roadmap](docs/roadmap.md). The file format may still change: once this
+version has opened a database, 0.6.0 and earlier refuse it.
 
 ## Try it
 
 With Docker:
 
 ```sh
-docker run -d --name mydb -p 127.0.0.1:7878:7878 -v mydb:/data sahil0012/aurex
+docker run -d --name mydb -p 127.0.0.1:7878:7878 -p 127.0.0.1:7879:7879 -v mydb:/data sahil0012/aurex
 docker exec -it mydb aurex-cli -db /data    # shell; type HELP; for the language
 ```
+
+[In a browser](docs/connecting.md#in-a-browser), it is at <http://localhost:7879>.
 
 The same image is at `ghcr.io/sahil0017/aurex`.
 

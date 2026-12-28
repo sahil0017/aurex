@@ -40,7 +40,7 @@ conclusions. **Use something else for** several servers, or tools that connect a
 ## Quick start
 
 ```sh
-docker run -d --name mydb --restart unless-stopped -v mydb:/data sahil0012/aurex
+docker run -d --name mydb --restart unless-stopped -p 127.0.0.1:7879:7879 -v mydb:/data sahil0012/aurex
 docker exec -it mydb aurex-cli -db /data
 ```
 
@@ -50,6 +50,18 @@ The second command opens a shell. End statements with `;`, type `HELP;` for the 
 ```sh
 docker exec mydb aurex-cli -db /data -c 'INSPECT DATABASE'
 ```
+
+## Use it in a browser
+
+Make a token, open <http://localhost:7879> and paste it there:
+
+```sh
+docker exec mydb aurex-cli -db /data -c 'CREATE TOKEN FOR user'
+```
+
+Run AQL and SQL, look through tables, see why a claim is believed, and settle what is disputed or
+stale. The page works only in a browser on the same computer, so keep the `127.0.0.1` in
+`-p 127.0.0.1:7879:7879`. Port taken? Use another, such as `-p 127.0.0.1:8080:7879`.
 
 ## Inside AUREX
 
@@ -394,7 +406,8 @@ Step by step, with everything you need to run them:
 | `chmod /data/aurex.sock.new: invalid argument` | Use a named volume (`-v mydb:/data`), not a folder on a Mac |
 | `rolled back after 30s without activity` | Keep transactions short: an idle one is undone, so that others can write. One started with `BEGIN CONCURRENT` may wait 10 minutes |
 | `others changed what this transaction depends on` | Nothing was saved. Run the whole transaction again |
-| `unsupported data format version 2`, `3` or `4` | A later version has opened this database: 0.3.0 for `2`, 0.4.1 for `3`, 0.5.0 for `4`. Use that version or a later one |
+| `unsupported data format version 2`, `3`, `4` or `5` | A later version has opened this database: 0.3.0 for `2`, 0.4.1 for `3`, 0.5.0 for `4`, 0.7.0 for `5`. Use that version or a later one |
+| The browser cannot open the page | Start the container with `-p 127.0.0.1:7879:7879`, and open `localhost`, not the computer's name |
 | `has no permission to`, or `has reached its limit` | The agent or tenant is held back. `INSPECT AGENTS` and `INSPECT TENANTS` show how |
 
 ## Benchmark
@@ -406,22 +419,22 @@ not in Docker. **Bold** is better by more than 10%.
 | Operation | AUREX | SQLite |
 |---|---|---|
 | Find an order by primary key | **0.004 ms** | 0.005 ms |
-| Find 10 orders by an indexed field | **0.013 ms** | 0.017 ms |
-| Find 10 orders by the customer's name (join) | 0.015 ms | **0.011 ms** |
-| Join 20,000 orders with customers, total by name | **6.8 ms** | 8.0 ms |
-| Search 20,000 orders without an index | **0.76 ms** | 0.94 ms |
-| Total of 20,000 orders | 1.16 ms | **0.99 ms** |
-| Count and total for each of 2,000 customers | **3.0 ms** | 7.4 ms |
-| Follow relations 3 deep | **0.011 ms** | 0.044 ms |
-| Text search, 1 match | **0.008 ms** | 0.062 ms |
+| Find 10 orders by an indexed field | **0.014 ms** | 0.017 ms |
+| Find 10 orders by the customer's name (join) | 0.016 ms | **0.011 ms** |
+| Join 20,000 orders with customers, total by name | **6.9 ms** | 7.9 ms |
+| Search 20,000 orders without an index | **0.77 ms** | 0.94 ms |
+| Total of 20,000 orders | 1.17 ms | **0.99 ms** |
+| Count and total for each of 2,000 customers | **3.1 ms** | 7.4 ms |
+| Follow relations 3 deep | **0.011 ms** | 0.043 ms |
+| Text search, 1 match | **0.008 ms** | 0.063 ms |
 | Text search, best 10 of 100 matches | **0.14 ms** | 0.19 ms |
 | Insert or update one order | 4.0 ms | 4.0 ms |
-| 50 writers at once | **5,300/s** | 191/s |
-| Load 20,000 orders | 124,000/s | 124,000/s |
-| Load 10,000 claims (SQLite: rows in a text index) | 95,000/s | **121,000/s** |
-| Size on disk, in use | 13.8 MB | **7.0 MB** |
-| Size on disk, closed | 4.9 MB | **2.4 MB** |
-| Size on disk, after `compact` and `VACUUM` | 3.6 MB | **2.3 MB** |
+| 50 writers at once | **5,500/s** | 191/s |
+| Load 20,000 orders | 120,000/s | 128,000/s |
+| Load 10,000 claims (SQLite: rows in a text index) | 95,000/s | **120,000/s** |
+| Size on disk, in use | 12.6 MB | **6.6 MB** |
+| Size on disk, closed | 4.1 MB | **2.4 MB** |
+| Size on disk, after `compact` and `VACUUM` | 3.4 MB | **2.3 MB** |
 
 **In short:** AUREX is quicker at most lookups, at grouping and text search, and much quicker with
 many writers. SQLite loads claims faster and takes about half the space, or two thirds
@@ -545,6 +558,11 @@ docker start mydb
 **Upgrading from 0.3.0 or earlier:** make a backup first. Once version 0.4.1 has opened a
 database, earlier ones refuse it. Run `compact` afterwards to make an older database smaller.
 
+**Upgrading to 0.7.0:** make a backup first. It converts the database when it first opens it, and
+0.6.0 and earlier then refuse it. Claims take less space; run `compact` afterwards to make the file
+smaller. 0.7.0 also adds the page [in a browser](#use-it-in-a-browser). To use it, create the
+container again with its port. The data stays in the volume.
+
 **Version 0.6.0** opens databases of 0.5.0 as they are, and 0.5.0 can open them again. It adds
 `NEAR … APPROXIMATE`, and very large transactions and recovery after a crash need much less
 memory. It also fixes a fault in 0.5.0: inside `BEGIN CONCURRENT`, `PATH` and `TRACE` could
@@ -570,7 +588,7 @@ two causes needs a database bigger than its cache, 32 MB; the second does not. 0
 
 ## Tags and links
 
-`latest`, and one tag for each version, such as `0.6.0`, for `amd64` and `arm64`. The same images
+`latest`, and one tag for each version, such as `0.7.0`, for `amd64` and `arm64`. The same images
 are at `ghcr.io/sahil0017/aurex`.
 
 [Source](https://github.com/sahil0017/aurex) ·

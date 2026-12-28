@@ -175,7 +175,7 @@ claim stale without any trigger, and a change that is undone restores it.
 ## 20. Claim headers instead of a column page format
 
 Each version of a claim has a binary header of about 50 bytes, stored apart from its
-text in `sys/headers`: validity, kind, source, confidence as given, whether it has
+text in `sys/heads`: validity, kind, source, confidence as given, whether it has
 evidence, and its size in tokens. `RECALL` rules claims out and ranks them by header,
 then reads the best first and stops once no unread claim could change the answer.
 
@@ -465,7 +465,40 @@ Merging runs no triggers, since their effects are already on the branch.
 **Cost:** each run looks up its names again, so a trigger on a large load is slower than the same
 statement written once by hand.
 
-## 42. Repository layout
+## 42. Claims are kept in the order of their numbers
+
+Claims used to be sorted by id as text: `k1`, `k10`, `k100`, `k2`. So each batch of new claims
+went into the middle of older ones, and left pages about 70% full. Now the keys hold the number,
+in two to four bytes for most databases, and new claims go at the end, which fills each page.
+10,000 short claims take 30% fewer pages. Loading them is only slightly faster, as most of that
+time goes to other work and to waiting for the disk.
+
+A database of an earlier version is converted when it is first opened, in one transaction, so an
+interruption leaves it as it was. The alternative, reading both kinds of key for ever, would put
+two orders in every search.
+
+**Cost:** the data format is now version 5. A database opened by this version cannot be opened by
+an earlier one. The first opening takes longer. The file does not shrink by itself; `compact`
+does that. Claims that rank equally are now listed by number, so `k9` comes before `k10`.
+
+## 43. The web page works only on the same computer
+
+The page is part of the program, so the Docker image needs nothing else. It uses plain HTTP: a
+browser would warn about a certificate that the server made itself, and people would learn to click
+the warning away. So the server answers only requests addressed to `localhost` or a loopback
+address. This also stops another website from reaching it by pointing its own name at this computer.
+
+A login gives the browser a random key, which the page sends in a header. A cookie would be sent to
+every other server on `localhost`, whatever its port, and by requests that other websites start.
+
+Each open page has its own session, so two of them can be on different branches. Every request
+says which branch it expects and whether a transaction is open. If the session is gone, as after a
+long pause, a new one goes to that branch first, and nothing is run if a transaction was lost. So a
+change meant for a branch or a transaction cannot end up in main.
+
+**Cost:** using it from another computer takes a tunnel. A login does not survive a restart.
+
+## 44. Repository layout
 
 This follows the PRD, with these differences: transactions and recovery are part of
 `core/engine`, as they share its private state; `core/vfs` is added for crash

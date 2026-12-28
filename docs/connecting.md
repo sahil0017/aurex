@@ -122,6 +122,25 @@ aurex-cli -c 'RECALL *'      # or a shell, or mcp for an AI agent
 In another language, connect with TLS 1.3, check that the SHA-256 of the server's
 certificate is `cert`, and send `{"Token":"..."}` as the first line. The rest is the same.
 
+## In a browser
+
+```sh
+aurex-cli -db ./mydb -web localhost:7879 serve
+aurex-cli -db ./mydb -c 'CREATE TOKEN FOR user'      # in another terminal
+```
+
+Open <http://localhost:7879> and paste the token. The page runs AQL and SQL, shows tables and
+claims, and settles contradictions and stale claims. The Docker image serves it
+[as well](#in-docker).
+
+- **You can do what the token's agent can do.** For someone who should only look, register an
+  agent and [limit it](aql.md#access).
+- **It answers only to `localhost`**, as the page is not encrypted. To use it from another
+  computer, make a tunnel: `ssh -L 7879:localhost:7879 server`.
+- **A transaction left open is rolled back** after 30 seconds without activity, as anywhere else.
+  The page says so.
+- Log in again after 12 hours without use, or after the server restarts.
+
 ## Inside a Go program
 
 ```go
@@ -147,6 +166,9 @@ It also listens on port 7878, where nobody can log in until you
 
 - **From a program on your computer,** add `-p 127.0.0.1:7878:7878` to `docker run`. The
   address from `CREATE TOKEN` then works as it is.
+- **From a browser on your computer,** add `-p 127.0.0.1:7879:7879`, and see
+  [In a browser](#in-a-browser). Keep the `127.0.0.1`, as without it your network could reach the
+  port, where nothing is encrypted.
 - **From another container,** put both on one network (`docker network create mynet`, then
   `--network mynet`) and replace `localhost` in the address by the container's name, `mydb`.
 
@@ -163,7 +185,7 @@ socket. Start the AUREX container first, so that it creates the volume.
 
 - **Use a named volume, not a folder on the Mac.** The socket cannot be created in a Mac
   folder, so the server refuses to start there.
-- **The macOS app cannot open a database in Docker.** It uses only the socket.
+- **The macOS app cannot open a database in Docker.** It uses only the socket. Use the page instead.
 - **The data outlives the container.** `docker volume rm mydb` deletes it.
 
 ## Backups
