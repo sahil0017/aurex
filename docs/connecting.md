@@ -11,6 +11,8 @@ network. Give each project its own database.
 | Is in a language without a client | [`pipe`](#any-other-language), from any language |
 | Runs in Docker, or connects to a database in Docker | [A container](#in-docker) |
 | Runs on another computer | [The network](#over-a-network) |
+| Has more tenants than one server can hold | [Tenants on several servers](#tenants-on-several-servers) |
+| Must go on when a computer fails | [Several servers](#several-servers) |
 | Is a single Go program | [The database inside the program](#inside-a-go-program), with no server |
 | Is an AI agent | [MCP](agentic.md#connecting-an-ai-agent) |
 
@@ -293,6 +295,188 @@ docker exec mydb aurex-cli -db /data backup /tmp/copy
 docker cp mydb:/tmp/copy ./mydb-monday
 docker exec mydb rm -r /tmp/copy
 ```
+
+## Keeping a copy up to date
+
+A backup is one moment. `follow` keeps a second copy current for as long as it runs, on another
+disk or another computer.
+
+**On another disk:**
+
+```sh
+aurex-cli -db ./mydb follow /Volumes/spare/mydb
+```
+
+**On another computer:** the server must [listen on the network](#over-a-network). On its computer, make
+a token for this:
+
+```sh
+aurex-cli -db ./mydb -c 'CREATE TOKEN TO COPY'
+```
+
+On the other one, use the address that it gives, with the server's name in place of `localhost`:
+
+```sh
+aurex-cli -db 'aurex://copy:...' follow ./mydb-copy
+```
+
+It copies everything once, and then each change as it is saved. `INSPECT COPIES` on the server
+shows who follows and how far behind they are.
+
+**The copy can be read** while it follows, like any database on that computer:
+
+```sh
+aurex-cli -db ./mydb-copy -c 'RECALL *'
+```
+
+Clients, `pipe`, `mcp` and the shell work too. Add `-listen :7878` or `-web localhost:7879` before
+`follow` to serve it on the network or in a browser, with the same tokens as the original. Queries see
+one state of the original, a moment old. Changes are refused, and so is `BEGIN`.
+
+**If the original is lost**, stop `follow`, turn the copy into a database, and serve it:
+
+```sh
+aurex-cli -db ./mydb-copy promote
+aurex-cli -db ./mydb-copy -listen :7878 serve
+```
+
+Agents, tokens and the certificate are part of the copy, so clients only need the new server's name.
+
+- **The last moment can be missing**, unless [changes wait for the copy](#losing-nothing). A change is
+  saved on the original first, and reaches the copy just after. For a planned move, stop
+  writing and wait until `INSPECT COPIES` says `up to date`.
+- **You decide when to switch.** Nothing does it by itself. Do not go on writing to the original
+  after `promote`, as the two would then differ for good.
+- **A copy goes on answering when the original is away.** `INSPECT COPIES` on the copy says whether it
+  is connected, and as of when it is.
+- **It is not a backup.** A record deleted by mistake is deleted from the copy too. Keep
+  [backups](#backups) as well.
+- **Interruptions do no harm.** It connects again by itself, compares, and gets only what differs.
+  That reads both files once. It also repairs damaged pages of the copy.
+- **If the server is stopped, `follow` waits for one** and does not start another. A program that
+  uses the database without a server makes changes that arrive once there is a server again.
+- **The token gives away everything**, including what other tokens and tenants protect. It can do
+  nothing else. `REVOKE TOKENS TO COPY` cancels it.
+- An encrypted database needs a key for its copy: `-key-file FILE`, which can be a different one.
+  Without one, `follow` refuses.
+- To run `compact` on a local database, stop `follow` and the server first.
+
+### Losing nothing
+
+```sh
+aurex-cli -db ./mydb -listen :7878 -copies 1 serve
+```
+
+With `-copies 1`, a change is answered as saved only once a copy has saved it too. If the original
+is then lost, that copy has everything that was answered. With `-copies 2`, two copies have it, so
+one of them can be lost as well. There are two new errors:
+
+| The error says | Is the change saved? | What to do |
+|---|---|---|
+| `nothing was saved, as too few copies are connected` | No | Run it again once a copy is back |
+| `this was saved here, but too few copies confirmed it in time` | Yes, here | Do not run it again. The copies get it when they connect |
+
+- **Without its copies, the database can only be read.** To go on writing with one copy away, run two
+  and ask for one.
+- **Each change takes longer**, by the way to the copy and back and its disk. Changes made at the same
+  time share that.
+- **Others can see a change just before it is confirmed.** If the original is lost at that moment, they
+  have seen something that the copy does not have.
+- Make the token with `CREATE TOKEN TO COPY` before you start the server with `-copies`, as that is a
+  change too.
+- With more than one copy, promote the one that `INSPECT COPIES` last showed as the furthest along.
+
+## Several servers
+
+With three servers, any one of them can fail and the others go on by themselves, within a few seconds and
+without losing anything that was answered as saved. With five, any two can. Each has a copy of the
+whole database. One leads and takes all changes, and the others choose another if it is lost.
+
+**1. On the server that has the database**, stop whatever uses it. Name all servers as the others and
+the clients can reach them, this one first:
+
+```sh
+aurex-cli -db ./mydb cluster a.example:7878,b.example:7878,c.example:7878
+```
+
+**2. On each of the others**, run the command that this prints for it. It holds a secret, so treat it
+like a password:
+
+```sh
+aurex-cli -db ./mydb join 'aurex://cluster:...'
+```
+
+**3. On every server**, run this, and have it started again after a restart of the computer:
+
+```sh
+aurex-cli -db ./mydb serve
+```
+
+**4. Give clients all the addresses.** `CREATE TOKEN` on the leader does so by itself:
+
+```
+aurex://app:TOKEN@a.example:7878,b.example:7878,c.example:7878?cert=...
+```
+
+The Go, Python and Node clients and `aurex-cli` find the one that leads. If a server is lost, the
+connection to it ends with an error, and connecting again finds the next leader. As after any lost
+connection, the last statement may or may not have been saved.
+
+- **More than half must be there.** With one of three servers left, the database can only be read.
+- **Until all have received the database once**, losing one may stop the others too. `INSPECT COPIES`
+  on the leader shows who has it.
+- **Each change takes longer**, by the way to the nearest other server and its disk.
+- **The others can be read**, with `-db` and their folder or their address alone, and are a moment
+  behind. A leader that has been cut off can also answer with old data, for up to about 5 seconds.
+- **The error `saved here, but too few copies confirmed it in time`** means here that the change may
+  be kept or lost, depending on who leads next. Look before you run it again.
+- **A server that lost its disk** joins again with an empty folder and the same command. Do this only while
+  all the others are connected, as what it had confirmed is gone.
+- **Do not run the same `join` command on two computers**, and do not restore a backup into one
+  server's folder.
+- To take a folder out of the cluster, for example if the other servers are lost for good, stop its server
+  and use `promote`. Make sure that the others never run again.
+- The servers are fixed when the cluster is made. To change them, `promote` one and begin again.
+- `-web`, `-copies` and `-idle` do not work with a cluster.
+
+## Tenants on several servers
+
+[Tenants](aql.md#tenants) can be spread over several databases, each on its own server or cluster. One
+database has the list of them, and the others are its shards.
+
+**1. On the shard**, which [listens on the network](#over-a-network), make a token for this:
+
+```sh
+aurex-cli -db ./shard -c 'CREATE TOKEN TO HOST TENANTS'
+```
+
+**2. In the first database**, add the shard with the address that this gives. Put the server's name in
+place of `localhost`. Then create tenants on it:
+
+```sql
+ADD SHARD eu AT "aurex://host:...@eu.example:7878?cert=...";
+CREATE TENANT acme ON eu;
+```
+
+**3. Use the tenant** as if it were in the first database:
+
+```sh
+aurex-cli -db ./mydb -tenant acme -c 'CREATE TOKEN FOR user'
+```
+
+The address that this gives has the shard's own servers, so the tenant's programs connect straight to
+them and do not need the first server. A client that comes to the first server with such a token is passed on, in any
+language and without knowing it.
+
+- **Everything within a tenant works as before**, with joins, transactions and `WHY`. Nothing reaches
+  across tenants, wherever they are.
+- **If a shard is away**, its tenants are too, and all others go on. Make it a [cluster](#several-servers) to avoid
+  that. If the first server is away, tenants on shards can still be used with their own addresses.
+- **Each database has its own backups and encryption key.** A backup of the first one has only
+  the list of tenants on shards, and the tokens for them.
+- **One tenant must fit on one server**, and an existing tenant cannot be moved to a shard yet.
+- If making a tenant is interrupted, run it again. It finds what is there.
+- The web page opens tenants only on the server that has them.
 
 ## Encryption
 

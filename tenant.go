@@ -57,10 +57,19 @@ func (db *DB) tenantBy(want func(agent.Tenant) bool) (*DB, error) {
 	db.loading.Lock()
 	defer db.loading.Unlock()
 	var ts []agent.Tenant
-	if err := db.eng.View(func(tx *engine.Tx) (err error) { ts, err = agent.Tenants(tx); return err }); err != nil {
+	i := -1
+	err := db.eng.View(func(tx *engine.Tx) (err error) {
+		if ts, err = agent.Tenants(tx); err != nil {
+			return err
+		}
+		if i = slices.IndexFunc(ts, want); i < 0 {
+			return nil
+		}
+		return elsewhere(tx, ts[i])
+	})
+	if err != nil {
 		return nil, err
 	}
-	i := slices.IndexFunc(ts, want)
 	if i < 0 {
 		return nil, nil
 	}
@@ -71,7 +80,7 @@ func (db *DB) tenantBy(want func(agent.Tenant) bool) (*DB, error) {
 	t.of.now.Store(&ts[i])
 	// It was initialised when it was created, but perhaps by a version that had less.
 	var ready bool
-	err := t.eng.View(func(tx *engine.Tx) (err error) { ready, err = kv.Ready(tx); return err })
+	err = t.eng.View(func(tx *engine.Tx) (err error) { ready, err = kv.Ready(tx); return err })
 	if err == nil && !ready {
 		err = t.eng.Update(func(tx *engine.Tx) error {
 			if err := initialise(tx, t.now()); err != nil {
@@ -200,20 +209,10 @@ func (s *Session) manageTenants(tx *engine.Tx, st aql.Statement, now time.Time) 
 	s.relimit = true
 	switch st := st.(type) {
 	case aql.CreateTenant:
-		t, err := agent.CreateTenant(tx, st.Name, now)
-		if err != nil {
-			return nil, err
-		}
-		before, err := tx.Grown()
-		if err != nil {
-			return nil, err
-		}
-		return say("created tenant %s; USE TENANT %[1]s to work in it", aql.Name(t.Name)), tx.Within(t.ID, func() error {
-			if err := initialise(tx, now); err != nil {
-				return err
-			}
-			return agent.CountUsed(tx, before)
-		})
+		return say("created tenant %s; USE TENANT %[1]s to work in it", aql.Name(st.Name)),
+			makeTenant(tx, agent.Tenant{Name: st.Name, ID: agent.NewTenantID()}, now)
+	case aql.DropShard:
+		return say("dropped shard %s", aql.Name(st.Name)), agent.DropShard(tx, st.Name)
 	case aql.DropTenant:
 		return say("dropped tenant %s and everything in it", aql.Name(st.Name)), agent.DropTenant(tx, st.Name)
 	case aql.LimitTenant:
@@ -221,12 +220,25 @@ func (s *Session) manageTenants(tx *engine.Tx, st aql.Statement, now time.Time) 
 		if err != nil {
 			return nil, err
 		}
-		if l == (agent.Limits{}) {
-			return say("tenant %s has no limits", aql.Name(st.Tenant)), nil
-		}
-		return say("tenant %s is limited to %s", aql.Name(st.Tenant), l), nil
+		return limitsOf(st.Tenant, l), nil
 	}
 	return nil, fmt.Errorf("unhandled statement %T", st)
+}
+
+func makeTenant(tx *engine.Tx, t agent.Tenant, now time.Time) error {
+	if _, err := agent.CreateTenant(tx, t, now); err != nil {
+		return err
+	}
+	before, err := tx.Grown()
+	if err != nil {
+		return err
+	}
+	return tx.Within(t.ID, func() error {
+		if err := initialise(tx, now); err != nil {
+			return err
+		}
+		return agent.CountUsed(tx, before)
+	})
 }
 
 func (s *Session) ownsTenants() error {
@@ -244,13 +256,17 @@ func (s *Session) inspectTenants(tx *engine.Tx) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	r := &Result{Columns: []string{"tenant", "created", "limits", "MB used"}, Message: plural(len(ts), "tenant")}
+	r := &Result{Columns: []string{"tenant", "created", "limits", "MB used", "shard"}, Message: plural(len(ts), "tenant")}
 	for _, t := range ts {
+		if t.Shard != "" {
+			r.row(t.Name, t.At.Format(time.RFC3339), t.Describe(), nil, t.Shard)
+			continue
+		}
 		var used int64
 		if err := tx.Within(t.ID, func() (err error) { used, err = agent.Used(tx); return err }); err != nil {
 			return nil, err
 		}
-		r.row(t.Name, t.At.Format(time.RFC3339), t.Describe(), round(float64(used)/(1<<20)))
+		r.row(t.Name, t.At.Format(time.RFC3339), t.Describe(), round(float64(used)/(1<<20)), "")
 	}
 	return r, nil
 }
@@ -258,7 +274,7 @@ func (s *Session) inspectTenants(tx *engine.Tx) (*Result, error) {
 func checkTenants(tx *engine.Tx) error {
 	ts, err := agent.Tenants(tx)
 	for _, t := range ts {
-		if err == nil {
+		if err == nil && t.Shard == "" {
 			if err = tx.Within(t.ID, func() error { return record.Check(tx) }); err != nil {
 				err = fmt.Errorf("tenant %s: %w", aql.Name(t.Name), err)
 			}

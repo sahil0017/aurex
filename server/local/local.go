@@ -38,6 +38,16 @@ type hello struct {
 	Locked bool
 	Tenant string `json:",omitempty"`
 	Token  string `json:",omitempty"` // on a network, in place of the others
+	Follow bool   `json:",omitempty"` // to keep a copy, instead of a session
+
+	// Another database can log in with a token from CREATE TOKEN TO HOST TENANTS. It then
+	// either asks for something, or starts a session as Agent in a Tenant that is here for it.
+	// Servers are where it found this one.
+	Host    *aurex.HostCall `json:",omitempty"`
+	Servers string          `json:",omitempty"`
+	Hops    int             `json:",omitempty"` // how often this was passed on
+
+	Cluster *clusterCall `json:",omitempty"` // from another server of a cluster, instead of the rest
 }
 
 func parseHello(line []byte) (h hello, err error) {
@@ -69,6 +79,11 @@ type reply struct {
 	InTransaction bool
 	Blocking      bool   // others who want to write wait for the transaction
 	Tenant        string `json:",omitempty"`
+	Follow        bool   `json:",omitempty"` // what follows is for a copy
+	Copy          bool   `json:",omitempty"` // the database can only be read here
+
+	Host    *hostReply    `json:",omitempty"`
+	Cluster *clusterReply `json:",omitempty"`
 }
 
 func (r reply) to(w io.Writer) bool { return json.NewEncoder(w).Encode(r) == nil }
@@ -83,6 +98,8 @@ type Server struct {
 	// everyone from writing.
 	IdleTransaction time.Duration
 
+	open context.Context // until Close
+	shut context.CancelFunc
 	db   *aurex.DB
 	l    *net.UnixListener
 	path string
@@ -122,7 +139,9 @@ func Listen(db *aurex.DB, dir string) (*Server, error) {
 	if err != nil {
 		return nil, errors.Join(err, l.Close(), os.Remove(tmp))
 	}
-	return &Server{IdleTransaction: 30 * time.Second, db: db, l: l, path: path, finished: make(chan struct{}), conns: map[net.Conn]bool{}}, nil
+	UseShards(db)
+	open, shut := context.WithCancel(context.Background())
+	return &Server{open: open, shut: shut, IdleTransaction: 30 * time.Second, db: db, l: l, path: path, finished: make(chan struct{}), conns: map[net.Conn]bool{}}, nil
 }
 
 // Serve accepts clients until Close.
@@ -155,23 +174,46 @@ func (s *Server) accept(l net.Listener, serve func(net.Conn)) error {
 			s.mu.Unlock()
 			return err
 		}
-		s.conns[c] = true
-		if s.unused != nil {
-			s.unused.Stop()
-		}
-		s.wg.Add(1)
+		s.begin(c)
 		s.mu.Unlock()
 		go func() {
-			defer s.wg.Done()
+			defer s.end(c)
 			serve(c)
-			s.mu.Lock()
-			delete(s.conns, c)
-			if s.unused != nil && len(s.conns) == 0 {
-				s.unused.Reset(s.idle)
-			}
-			s.mu.Unlock()
 		}()
 	}
+}
+
+// begin and end count a client. The lock must be held for begin.
+func (s *Server) begin(c net.Conn) {
+	s.conns[c] = true
+	if s.unused != nil {
+		s.unused.Stop()
+	}
+	s.wg.Add(1)
+}
+
+func (s *Server) end(c net.Conn) {
+	s.mu.Lock()
+	delete(s.conns, c)
+	if s.unused != nil && len(s.conns) == 0 {
+		s.unused.Reset(s.idle)
+	}
+	s.mu.Unlock()
+	s.wg.Done()
+}
+
+// enter serves a client that connected elsewhere. It reports false if the server is closed.
+func (s *Server) enter(c net.Conn, serve func()) bool {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return false
+	}
+	s.begin(c)
+	s.mu.Unlock()
+	defer s.end(c)
+	serve()
+	return true
 }
 
 // CloseUnused closes the server once it has had no clients for a time. Call it before Serve,
@@ -201,6 +243,7 @@ func (s *Server) close(ifUnused bool) error {
 		return nil
 	}
 	s.closed = true
+	s.shut()
 	defer close(s.finished)
 	if s.unused != nil {
 		s.unused.Stop()
@@ -225,6 +268,10 @@ func (s *Server) client(c net.Conn) {
 		return
 	}
 	h, err := parseHello(line)
+	if err == nil && h.Follow { // whoever has the socket can read the files anyway
+		s.feed(c, in, "this computer", nil)
+		return
+	}
 	var ses *aurex.Session
 	if err == nil {
 		db := s.db
@@ -234,6 +281,11 @@ func (s *Server) client(c net.Conn) {
 		if err == nil {
 			ses, err = db.Session(h.Agent, h.Locked)
 		}
+	}
+	if e := (*aurex.Elsewhere)(nil); errors.As(err, &e) {
+		h.Token = "" // a client here logs in by being here
+		s.relay(c, in, h, e)
+		return
 	}
 	if err != nil {
 		reply{Error: err.Error()}.to(c)
@@ -272,7 +324,7 @@ func (s *Server) session(c net.Conn, from io.Reader, ses *aurex.Session) {
 		}
 	}()
 	send := func(rs []*aurex.Result, err error) bool {
-		r := reply{Results: rs, Agent: ses.Agent(), Branch: ses.Branch(), InTransaction: ses.InTransaction(), Blocking: ses.Blocking(), Tenant: ses.Tenant()}
+		r := reply{Results: rs, Agent: ses.Agent(), Branch: ses.Branch(), InTransaction: ses.InTransaction(), Blocking: ses.Blocking(), Tenant: ses.Tenant(), Copy: s.db.IsCopy()}
 		if err != nil {
 			r.Error = err.Error()
 		}

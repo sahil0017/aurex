@@ -68,7 +68,7 @@ func (m *meaning) load() error {
 
 // nudge says that claims may have been written.
 func (m *meaning) nudge() {
-	if m.on.Load() {
+	if m.on.Load() && !m.db.follows() { // a copy gets the embeddings of the original
 		select {
 		case m.wake <- struct{}{}:
 		default:
@@ -101,6 +101,9 @@ func (m *meaning) run(ctx context.Context) {
 
 // embedWaiting gives every waiting text an embedding.
 func (m *meaning) embedWaiting(ctx context.Context) error {
+	if m.db.follows() {
+		return nil
+	}
 	m.work.Lock()
 	defer m.work.Unlock()
 	for {

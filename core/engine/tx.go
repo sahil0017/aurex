@@ -87,6 +87,10 @@ func (db *DB) Begin(writable bool) (*Tx, error) {
 			db.writer.Unlock()
 			return nil, err
 		}
+		if db.follows {
+			db.writer.Unlock()
+			return nil, ErrFollows
+		}
 		return &Tx{db: db, space: db.space, writable: true, snapTx: ^uint64(0), shadows: make(map[page.ID]*shadow, 8)}, nil
 	}
 	tx := &Tx{db: db, space: db.space, writable: false}
@@ -102,6 +106,9 @@ func (db *DB) Begin(writable bool) (*Tx, error) {
 // a read transaction would see, others neither see it nor wait for it, and it does not
 // wait for them.
 func (db *DB) Sketch() (*Tx, error) {
+	if db.follows {
+		return nil, ErrFollows
+	}
 	tx, err := db.Begin(false)
 	if err == nil {
 		tx.writable, tx.sketch, tx.shadows = true, true, map[page.ID]*shadow{}
@@ -149,9 +156,10 @@ func (tx *Tx) end() {
 	if tx.latest() {
 		tx.db.writer.Unlock()
 	} else {
-		if tx.db.snaps.release(tx) && tx.db.pool.HasVersions() {
+		pool := tx.db.pool // a copy may get another as soon as nobody reads
+		if tx.db.snaps.release(tx) && pool.HasVersions() {
 			oldest, _ := tx.db.snaps.globalOldest()
-			if err := tx.db.pool.Prune(oldest); err != nil {
+			if err := pool.Prune(oldest); err != nil {
 				tx.db.fail(err)
 			}
 		}
@@ -170,23 +178,48 @@ func (tx *Tx) Rollback() {
 }
 
 // Commit makes the transaction durable and then visible. If it returns ErrFailed
-// the transaction may or may not have been saved; reopening settles which.
+// the transaction may or may not have been saved; reopening settles which. See
+// RequireCopies for ErrFewCopies and ErrUnconfirmed.
 func (tx *Tx) Commit() error {
+	saved, err := tx.commit()
+	if err != nil || saved == 0 {
+		return err
+	}
+	// Others can write meanwhile, and be confirmed together with this.
+	return tx.db.feeds.wait(saved, tx.db.snaps.closed.Load)
+}
+
+// commit returns the number of the transaction, or 0 if it changed nothing.
+func (tx *Tx) commit() (uint64, error) {
 	if tx.done {
-		return ErrTxDone
+		return 0, ErrTxDone
 	}
 	defer tx.end()
 	if !tx.latest() {
-		return ErrReadOnly
+		return 0, ErrReadOnly
 	}
 	if tx.broken != nil {
-		return fmt.Errorf("cannot commit after an earlier error: %w", tx.broken)
+		return 0, fmt.Errorf("cannot commit after an earlier error: %w", tx.broken)
 	}
 	if err := tx.settle(); err != nil {
-		return err
+		return 0, err
 	}
 	db := tx.db
 	ids := slices.Sorted(maps.Keys(tx.shadows))
+	if len(ids) > 0 {
+		if err := db.feeds.enough(); err != nil {
+			return 0, err
+		}
+		if db.opts.Term > 0 {
+			meta, err := pager{tx}.Mut(0)
+			if err != nil {
+				return 0, err
+			}
+			le.PutUint64(meta[metaTerm:], db.opts.Term)
+			le.PutUint64(meta[metaIndex:], le.Uint64(meta[metaIndex:])+1)
+			ids = slices.Sorted(maps.Keys(tx.shadows))
+		}
+	}
 	lsn := db.log.Position().LSN
 	changed := ids[:0]
 	wrote, err := db.log.Commit(func(yield func(wal.Change, error) bool) {
@@ -208,16 +241,17 @@ func (tx *Tx) Commit() error {
 		}
 	})
 	if err != nil && len(changed) == 0 {
-		return err // nothing has been written
+		return 0, err // nothing has been written
 	}
 	if err != nil {
-		return db.fail(err)
+		return 0, db.fail(err)
 	}
 	tx.committed = true
 	if !wrote {
-		return nil
+		return 0, nil
 	}
 	newTx := db.log.Position().LastTx
+	db.feeds.tell(changed, newTx)
 
 	// The transaction is durable, so later trouble stops the database but does
 	// not make this commit fail. Install all changed pages before advancing the
@@ -262,10 +296,11 @@ func (tx *Tx) Commit() error {
 	if alone {
 		db.snaps.letGo()
 	}
+	db.feeds.wake()
 	if db.failed.Load() == nil && db.log.Size() >= db.opts.CheckpointBytes {
 		db.checkpoint() // records its own failure
 	}
-	return nil
+	return newTx, nil
 }
 
 // change returns a page after the transaction, and before it if that is wanted.

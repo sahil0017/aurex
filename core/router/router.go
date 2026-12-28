@@ -47,6 +47,19 @@ func with(r *room) *Router {
 	return &Router{room: r, vectors: newVectors(r, 0), routes: map[string]*Route{}, graph: graphCopy{open: map[*engine.Tx]*changes{}}, GroupFrom: GroupFrom}
 }
 
+// Reset forgets everything that is in memory, for when the data has been replaced by some
+// that need not follow from it.
+func (r *Router) Reset() {
+	g := &r.graph
+	g.mu.Lock()
+	g.index, g.version, g.noted, g.size = nil, 0, nil, 0
+	g.mu.Unlock()
+	r.fill.Lock()
+	defer r.fill.Unlock()
+	r.room.used.Add(-int64(r.vectors.bytes))
+	r.vectors = newVectors(r.room, -1) // which the next query replaces
+}
+
 // Release gives up the memory for embeddings, once the data is gone.
 func (r *Router) Release() {
 	r.fill.Lock()

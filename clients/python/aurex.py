@@ -11,6 +11,10 @@ TOKEN gives in place of the path, set AUREX_URL to it, or give its parts:
     aurex.connect("aurex://AGENT:TOKEN@host:7878?cert=FINGERPRINT")
     aurex.connect()   # uses AUREX_URL
     aurex.connect(host="host", user="AGENT", token="TOKEN", cert="FINGERPRINT")
+
+The address of a cluster has several hosts: @a:7878,b:7878,c:7878. This finds the one that takes
+changes, waiting up to 10 seconds, and otherwise one that can be read. If it is lost later, a
+statement raises ConnectionError; connect again to go on.
 """
 import hashlib
 import json
@@ -19,6 +23,7 @@ import socket
 import ssl
 import subprocess
 import threading
+import time
 import urllib.parse
 
 
@@ -31,18 +36,21 @@ class AurexError(Exception):
 
 
 def _parts(address):
-    """Splits an address into the arguments of _dial."""
-    url = urllib.parse.urlsplit(address)
+    """Splits an address into the arguments of _dial, for each of its hosts."""
+    before, at, rest = address.partition("@")
+    hosts, mark, query = rest.partition("?")
+    url = urllib.parse.urlsplit(before + "@host" + mark + query)
     user, token = urllib.parse.unquote(url.username or ""), urllib.parse.unquote(url.password or "")
     if url.password is None:  # an address from an earlier version has only the token
         user, token = None, user
     cert = urllib.parse.parse_qs(url.query).get("cert", [""])[0]
-    if not token or not url.hostname or len(cert) != 64:
+    each = [urllib.parse.urlsplit("aurex://" + h) for h in hosts.rstrip("/").split(",")]
+    if not at or not token or len(cert) != 64 or not all(h.hostname for h in each):
         raise ValueError("an address looks like aurex://AGENT:TOKEN@host:7878?cert=FINGERPRINT")
-    return url.hostname, url.port or 7878, user, token, cert
+    return [(h.hostname, h.port or 7878, user, token, cert) for h in each]
 
 
-def _dial(host, port, user, token, cert):
+def _dial(host, port, user, token, cert, timeout=10):
     """Connects to a server on a network and returns the socket and the login."""
     if not token or not cert:
         raise ValueError("a server on a network needs host, token and cert, which CREATE TOKEN gives in its address")
@@ -51,7 +59,7 @@ def _dial(host, port, user, token, cert):
     context.minimum_version = ssl.TLSVersion.TLSv1_3
     context.check_hostname = False
     context.verify_mode = ssl.CERT_NONE
-    plain = socket.create_connection((host, port), timeout=10)
+    plain = socket.create_connection((host, port), timeout=timeout)
     try:
         sock = context.wrap_socket(plain, server_hostname=host)
     except BaseException:
@@ -98,7 +106,7 @@ class Connection:
                 raise ValueError("give the folder or address of a database, or set AUREX_URL")
         path = os.fspath(path)
         if path.startswith("aurex://"):  # the token decides the agent
-            self._begin(*_dial(*_parts(path)))
+            self._find(_parts(path))
             return
         for attempt in range(5):
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -114,6 +122,33 @@ class Connection:
                 sock.close()
                 raise
             _start(path)
+
+    def _find(self, servers):
+        """Connects to the server that takes changes, or after some time to one that can be read."""
+        if len(servers) == 1:
+            self._begin(*_dial(*servers[0]))
+            return
+        end = time.monotonic() + 10
+        while True:
+            late, wait, refused, error = time.monotonic() > end, False, False, None
+            for server in servers:
+                try:
+                    sock, hello = _dial(*server, timeout=2)
+                    sock.settimeout(10)  # for the login only
+                    self._begin(sock, hello)
+                    sock.settimeout(None)
+                except (OSError, AurexError) as err:
+                    error = err
+                    refused = refused or str(err).startswith("login refused")
+                    wait = wait or "not ready" in str(err)
+                    continue
+                if not self._copy or late:
+                    return
+                wait = True
+                self.close()
+            if error and (late or refused and not wait):
+                raise error
+            time.sleep(0.3)
 
     def _begin(self, sock, hello):
         self._sock, self._in = sock, None
@@ -136,6 +171,7 @@ class Connection:
                 self.close()  # a late reply must not answer the next request
                 raise
         reply = json.loads(reply)
+        self._copy = reply.get("Copy", False)
         results = reply["Results"] or []
         if reply["Error"]:
             raise AurexError(reply["Error"], results)

@@ -149,16 +149,30 @@ type (
 		Name      string
 		Sandboxed bool
 	}
-	CreateToken  struct{ Agent string }
-	RevokeTokens struct{ Agent string }
+	// CreateToken is for an agent or, if Copy is set, for copying the database, or, if Host
+	// is set, for another database to keep tenants here.
+	CreateToken struct {
+		Agent string
+		Copy  bool
+		Host  bool
+	}
+	RevokeTokens struct {
+		Agent string
+		Copy  bool
+		Host  bool
+	}
 	// LimitAgent replaces an agent's limits. 0 means none.
 	LimitAgent struct {
 		Agent               string
 		Statements, Seconds int   // per minute, and for each statement or transaction
 		Space               int64 // bytes
 	}
-	CreateTenant struct{ Name string }
-	DropTenant   struct{ Name string }
+	// CreateTenant makes a tenant here, or on a shard.
+	CreateTenant struct{ Name, Shard string }
+	// AddShard names another database that can hold tenants, or says where it is now.
+	AddShard   struct{ Name, Address string }
+	DropShard  struct{ Name string }
+	DropTenant struct{ Name string }
 	// UseTenant moves the session to a tenant, or out of any if Name is empty.
 	UseTenant struct{ Name string }
 	// LimitTenant replaces a tenant's limits, which are those of LimitAgent for all its

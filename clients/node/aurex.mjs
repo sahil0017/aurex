@@ -13,6 +13,10 @@
 //   await connect()   // uses AUREX_URL
 //   await connect({ host: "host", user: "AGENT", token: "TOKEN", cert: "FINGERPRINT" })
 //
+// The address of a cluster has several hosts: @a:7878,b:7878,c:7878. This finds the one that
+// takes changes, waiting up to 10 seconds, and otherwise one that can be read. If it is lost
+// later, statements are rejected; connect again to go on.
+//
 // Whole numbers beyond Number.MAX_SAFE_INTEGER lose precision in JavaScript.
 import { spawn } from "node:child_process";
 import net from "node:net";
@@ -33,6 +37,8 @@ class Connection {
   #waiting = [];
   #parts = [];
   #failed = null;
+  /** @internal */
+  copy = false;
 
   constructor(socket) {
     this.#socket = socket;
@@ -51,6 +57,7 @@ class Connection {
       this.#parts = [];
       const { resolve, reject } = this.#waiting.shift();
       const results = reply.Results ?? [];
+      this.copy = reply.Copy ?? false;
       if (reply.Error) reject(new AurexError(reply.Error, results));
       else resolve(results);
     }
@@ -93,26 +100,32 @@ class Connection {
   }
 }
 
-/** Splits an address into what dial takes. */
+/** Splits an address into what dial takes, for each of its hosts. */
 function parts(address) {
-  const url = new URL(address);
+  const bad = new Error("an address looks like aurex://AGENT:TOKEN@host:7878?cert=FINGERPRINT");
+  const [, before, hosts, rest] = /^([^@]*@)([^/?]+)(.*)$/.exec(address) ?? [];
+  if (!hosts) throw bad;
+  const url = new URL(before + "host" + rest);
   const cert = url.searchParams.get("cert") ?? "";
   let user = decodeURIComponent(url.username);
   let token = decodeURIComponent(url.password);
   // An address from an earlier version has only the token.
   if (!token && !address.slice(0, address.indexOf("@")).includes(":", "aurex://".length)) [user, token] = ["", user];
-  if (!token || !url.hostname || cert.length !== 64)
-    throw new Error("an address looks like aurex://AGENT:TOKEN@host:7878?cert=FINGERPRINT");
-  return { host: url.hostname.replace(/^\[|\]$/g, ""), port: Number(url.port || 7878), user, token, cert };
+  if (!token || cert.length !== 64) throw bad;
+  return hosts.split(",").map((h) => {
+    if (!h) throw bad;
+    const one = new URL("aurex://" + h);
+    return { host: one.hostname.replace(/^\[|\]$/g, ""), port: Number(one.port || 7878), user, token, cert };
+  });
 }
 
 /** Connects to a server on a network and returns the socket and the login. */
-async function dial({ host, port = 7878, user = "", token, cert }) {
+async function dial({ host, port = 7878, user = "", token, cert }, timeout = 10_000) {
   if (!host || !token || !cert)
     throw new Error("a server on a network needs host, token and cert, which CREATE TOKEN gives in its address");
   // The certificate is not signed by an authority. It must be exactly the one expected.
   const socket = tls.connect({ host, port, rejectUnauthorized: false, minVersion: "TLSv1.3" });
-  socket.setTimeout(10_000, () => socket.destroy(new Error("timed out connecting to AUREX")));
+  socket.setTimeout(timeout, () => socket.destroy(new Error("timed out connecting to AUREX")));
   await new Promise((resolve, reject) => socket.once("secureConnect", resolve).once("error", reject));
   socket.setTimeout(0);
   if (socket.getPeerCertificate().fingerprint256?.replaceAll(":", "").toLowerCase() !== cert.toLowerCase()) {
@@ -154,6 +167,32 @@ async function begin(socket, hello) {
   return db;
 }
 
+/** Connects to the server that takes changes, or after some time to one that can be read. */
+async function find(servers) {
+  for (const end = Date.now() + 10_000; ; await new Promise((resolve) => setTimeout(resolve, 300))) {
+    const late = Date.now() > end;
+    let wait = false, refused = false, error;
+    for (const server of servers) {
+      let timer;
+      try {
+        const { socket, hello } = await dial(server, 2_000);
+        timer = setTimeout(() => socket.destroy(new Error("timed out connecting to AUREX")), 10_000);
+        const db = await begin(socket, hello);
+        if (!db.copy || late) return db;
+        wait = true;
+        db.close();
+      } catch (err) {
+        error = err;
+        refused ||= err.message.startsWith("login refused");
+        wait ||= err.message.includes("not ready");
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    if (late ? error : refused && !wait) throw error;
+  }
+}
+
 /**
  * Connects to a database folder, or to an aurex:// address or its parts, whose token decides the
  * agent. Without either, uses AUREX_URL.
@@ -161,7 +200,9 @@ async function begin(socket, hello) {
 export async function connect(where = process.env.AUREX_URL, { agent = "user", locked = false } = {}) {
   if (!where) throw new Error("give the folder or address of a database, or set AUREX_URL");
   if (typeof where === "object" || where.startsWith("aurex://")) {
-    const { socket, hello } = await dial(typeof where === "object" ? where : parts(where));
+    const servers = typeof where === "object" ? [where] : parts(where);
+    if (servers.length > 1) return find(servers);
+    const { socket, hello } = await dial(servers[0]);
     return begin(socket, hello);
   }
   for (let attempt = 1; ; attempt++) {

@@ -35,10 +35,14 @@ What it does today:
 - **Durable storage:** crash-safe transactions, tested by cutting power at every
   disk operation. Transactions can work at the same time.
 - **Safe to share:** network access with tokens and encrypted connections, limits and
-  permissions for each agent, encryption on disk, and backups while the database is in use.
-- **Tenants:** separate databases within one, each with its own agents, data and limits.
+  permissions for each agent, encryption on disk, backups while the database is in use, and a
+  [copy that stays up to date](docs/connecting.md#keeping-a-copy-up-to-date) on another disk or computer.
+- **Several servers, if you want them:** three or more with a copy each, which
+  [go on by themselves](docs/connecting.md#several-servers) when one is lost.
+- **Tenants:** separate databases within one, each with its own agents, data and limits. They can be
+  [spread over several servers](docs/connecting.md#tenants-on-several-servers).
 
-It is an early version for a single machine. It has no clustering yet; see the
+It is an early version. Each tenant must still fit on one server; see the
 [roadmap](docs/roadmap.md). The file format may still change: once this
 version has opened a database, 0.6.0 and earlier refuse it.
 

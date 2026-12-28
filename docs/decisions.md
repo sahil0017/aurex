@@ -524,7 +524,76 @@ and starts another.
 request crosses to the server and back. A Go program cannot open the database itself until the
 server has stopped.
 
-## 45. Repository layout
+## 45. A copy receives pages, not statements or the log
+
+A copy could repeat the statements, but those that ask for the time, a random token or a model would
+give something else. It could receive the log, but the log is deleted at each checkpoint. Keeping it
+for a copy that is away could fill the disk, and a copy that is too far behind would need another way
+to catch up anyway.
+
+So the database sends the pages that changed, as one read transaction sees them, and remembers only
+their numbers, and only while a copy is connected. When it connects, both sides compare hashes of all
+pages. This one step makes the first copy, catches up after an interruption, and puts right whatever
+else happened, such as a restored backup, `compact` or a damaged page. Nothing about copies is stored
+in the database.
+
+A copy is behind by a moment, since commits do not wait for it unless asked to. Waiting makes each
+commit as slow as the network, and stops all writing when the copies are away, so it is a choice, as
+in Kafka: `-copies N` is its `acks=all` with `min.insync.replicas`. Like there, a change that was saved
+here but not confirmed in time is not undone, as a copy may have it already. Switching over is done by a person:
+with two computers, neither can tell whether the other has failed or only the network between them.
+
+The token for it is of a kind of its own. A copy has every tenant, the hashes of all tokens and the
+server's private key, so no agent's token should be enough.
+
+**Cost:** connecting reads both files in full. A small change sends whole pages, compressed. The last
+changes before a failure can be lost.
+
+A copy can be read, as a batch is shown to readers like a commit. What is kept in memory between
+statements holds the version of the data that it came from, so it notices. That fails if the copy jumps
+to another history, as when a backup was restored. So the first batch on each connection, if it
+changes anything, waits until no statement is running and clears that memory. A copy refuses `BEGIN`,
+even for reading, as an open transaction would hold that up.
+
+## 46. Raft with the database as its log
+
+Raft usually keeps a log of its own, and applies it to the database. That would write everything twice
+more, and need snapshots for servers that are far behind. Copies already solve that part, so only
+what Raft says about its log is kept, for the database as a whole: a position made of a term and a
+number, which is compared when voting. Where Raft removes entries that the leader does not have, the
+copy compares pages and takes the leader's.
+
+- **The first server leads alone until enough others have the database.** Otherwise two empty servers could
+  outvote the only one with data. It gives the database to no more than it needs until then.
+- **A server asks "would you vote" first**, and the others refuse while they hear from a leader. So one with a
+  bad connection does not interrupt the rest.
+- **Changing role closes the database and opens it again.** That takes a moment, but there is one way
+  in which a copy or a database begins, and it is tested by itself.
+- **Reads ask nobody.** A leader that has been cut off can answer with old data until it steps down.
+  Asking the others for each read would cost a round trip each time.
+
+**Cost:** the servers cannot be changed while in use. A copy whose history differs reads both files in
+full.
+
+## 47. A tenant is what moves, and a server passes clients on
+
+Data has to be divided somewhere. Staleness, `WHY`, merging, joins and transactions all follow links, and none leave a
+tenant. Divided by tenant, they work as they did, and no transaction needs two servers.
+
+- **The list of tenants is in one database**, not in a service of its own. Tokens contain the
+  shard's address, so the list is needed to manage tenants, and not for each connection. It can be a
+  cluster like any database.
+- **The server passes connections on**, instead of telling clients where to go. So every client works,
+  in any language and of any version. **Cost:** a client that uses the first server's address takes a detour. The
+  token's own address does not.
+- **Tenants have random ids**, 80 bits long. A counter would give two databases the same ones.
+- **One database's tenants on a shard are out of reach for the shard's own tenants, and the other way
+  round.** But databases that share a shard trust each other, as a token for hosting reaches the
+  tenants of all of them.
+
+**Cost:** one tenant cannot be larger than one server, and there is no query across tenants.
+
+## 48. Repository layout
 
 This follows the PRD, with these differences: transactions and recovery are part of
 `core/engine`, as they share its private state; `core/vfs` is added for crash

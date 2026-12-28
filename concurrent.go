@@ -45,7 +45,7 @@ func telling(st aql.Statement) bool {
 	case aql.Explain:
 		return true
 	case aql.Inspect:
-		return st.What == "ROUTER" || st.What == "MODEL" || st.What == "DATABASE" || st.What == "ADVICE"
+		return st.What == "ROUTER" || st.What == "MODEL" || st.What == "DATABASE" || st.What == "ADVICE" || st.What == "COPIES"
 	}
 	return false
 }
@@ -105,7 +105,7 @@ func (s *Session) commitConcurrent() error {
 		}
 		return nil
 	})
-	if err != nil {
+	if err != nil && !saved(err) {
 		s.st, s.relimit = s.saved, false
 	}
 	return err

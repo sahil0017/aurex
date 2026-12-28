@@ -68,7 +68,7 @@ func (s *Session) run(tx *engine.Tx, st aql.Statement, now time.Time) (*Result, 
 		return s.agents(tx, st, now)
 	case aql.CreateToken, aql.RevokeTokens, aql.LimitAgent, aql.Grant, aql.Backup, aql.PruneHistory:
 		return s.access(tx, st, now)
-	case aql.CreateTenant, aql.DropTenant, aql.LimitTenant:
+	case aql.CreateTenant, aql.DropTenant, aql.LimitTenant, aql.DropShard:
 		return s.manageTenants(tx, st, now)
 	case aql.EmbedWith:
 		return s.embedWith(tx, st)
@@ -563,6 +563,8 @@ func (s *Session) inspect(tx *engine.Tx, st aql.Inspect, now time.Time) (*Result
 		}
 	case "ADVICE":
 		return s.db.advice.list(tx)
+	case "COPIES":
+		return s.inspectCopies()
 	case "GRAPH":
 		return s.inspectGraph(tx)
 	case "ENTITIES":
@@ -582,6 +584,8 @@ func (s *Session) inspect(tx *engine.Tx, st aql.Inspect, now time.Time) (*Result
 			return nil, err
 		}
 		return say("storage is intact: %d pages, %d free", c.Pages, c.FreePages), nil
+	case "SHARDS":
+		return s.inspectShards(tx)
 	case "TENANTS":
 		return s.inspectTenants(tx)
 	case "MERGE":

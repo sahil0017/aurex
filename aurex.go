@@ -45,6 +45,10 @@ type DB struct {
 	meaning *meaning
 	numbers *kv.Counter
 	advice  advice
+	copies  copies
+	hosts   []string
+	reach   atomic.Pointer[Reach]
+	copy    *copyState // or nil if this does not follow another database
 
 	tenants tenants
 	of      *tenancy // or nil if this is not a tenant
@@ -63,7 +67,12 @@ func Open(dir string, o Options) (*DB, error) {
 	if db.now == nil {
 		db.now = time.Now
 	}
-	err = e.Update(func(tx *engine.Tx) error { return initialise(tx, db.now()) })
+	if o.Engine.Term > 0 {
+		err = e.Stamp()
+	}
+	if err == nil {
+		err = e.Update(func(tx *engine.Tx) error { return initialise(tx, db.now()) })
+	}
 	if err == nil {
 		err = db.start()
 	}
@@ -145,6 +154,8 @@ type Session struct {
 	attempt *attempt // if it was BEGIN CONCURRENT
 
 	token   string // if it logged in with one
+	host    string // the token, if it is for the owner of a database that has this tenant here
+	servers string // if set, where clients find the server
 	relimit bool   // limits were changed and not yet put into effect
 
 	from *outside // if it came to a tenant with USE TENANT
@@ -153,6 +164,7 @@ type Session struct {
 // Session starts a session as a registered agent, on the main branch. If locked,
 // it can never act as another agent; use that for sessions driven by a model.
 func (db *DB) Session(name string, locked bool) (*Session, error) {
+	defer db.reading()()
 	s := &Session{db: db, locked: locked, st: state{branch: cognitive.Main, epochs: map[string]uint64{}}}
 	err := db.eng.View(func(tx *engine.Tx) (err error) { s.st.agent, err = agent.Get(tx, name); return err })
 	return s, err
@@ -238,6 +250,7 @@ func (s *Session) ExecContext(ctx context.Context, text string, args ...any) ([]
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	defer s.db.reading()()
 	if err := s.db.dropped(); err != nil {
 		s.rollback()
 		if s.from != nil {
@@ -248,6 +261,12 @@ func (s *Session) ExecContext(ctx context.Context, text string, args ...any) ([]
 	}
 	if s.token != "" { // it may have been revoked
 		if err := s.db.eng.View(func(tx *engine.Tx) error { _, err := agent.Login(tx, s.token); return err }); err != nil {
+			s.rollback()
+			return nil, err
+		}
+	}
+	if s.host != "" {
+		if err := s.db.of.root.eng.View(func(tx *engine.Tx) error { return agent.MayHost(tx, s.host) }); err != nil {
 			s.rollback()
 			return nil, err
 		}
@@ -273,12 +292,19 @@ func (s *Session) ExecContext(ctx context.Context, text string, args ...any) ([]
 				s.rollback()
 				err = fmt.Errorf("%w\nthe transaction was rolled back", err)
 			}
+			if saved(err) && r != nil {
+				out = append(out, r)
+			}
 			return out, err
 		}
 		out = append(out, r)
 	}
 	return out, nil
 }
+
+// saved reports whether an error came after the changes had been saved. They stay, so what
+// goes with them must too, and the result is given along with the error.
+func saved(err error) bool { return errors.Is(err, engine.ErrUnconfirmed) }
 
 func stopped(ctx context.Context) error {
 	if ctx.Err() != nil {
@@ -290,6 +316,9 @@ func stopped(ctx context.Context) error {
 func (s *Session) exec(ctx context.Context, st aql.Statement) (r *Result, err error) {
 	switch st := st.(type) {
 	case aql.Begin:
+		if s.db.follows() {
+			return nil, engine.ErrFollows
+		}
 		if s.tx != nil {
 			return nil, errors.New("already in a transaction")
 		}
@@ -308,11 +337,12 @@ func (s *Session) exec(ctx context.Context, st aql.Statement) (r *Result, err er
 			return nil, errors.New("not in a transaction")
 		}
 		if s.attempt != nil {
-			if err := s.commitConcurrent(); err != nil {
+			err := s.commitConcurrent()
+			if err != nil && !saved(err) {
 				return nil, err
 			}
 			s.db.meaning.nudge()
-			return say("committed"), s.applyLimits()
+			return say("committed"), errors.Join(err, s.applyLimits())
 		}
 		tx := s.tx
 		s.tx = nil
@@ -320,13 +350,13 @@ func (s *Session) exec(ctx context.Context, st aql.Statement) (r *Result, err er
 		if err == nil {
 			err = tx.Commit()
 		}
-		if err != nil {
+		if err != nil && !saved(err) {
 			tx.Rollback()
 			s.st = s.saved
 			return nil, err
 		}
 		s.db.meaning.nudge()
-		return say("committed"), s.applyLimits()
+		return say("committed"), errors.Join(err, s.applyLimits())
 	case aql.Rollback:
 		if s.tx == nil {
 			return nil, errors.New("not in a transaction")
@@ -337,6 +367,9 @@ func (s *Session) exec(ctx context.Context, st aql.Statement) (r *Result, err er
 		return say("%s", aql.Summary), nil
 	case aql.UseTenant:
 		return s.useTenant(st)
+	}
+	if r, err := s.shards(ctx, st); r != nil || err != nil {
+		return r, err
 	}
 	if st, err = s.askModel(ctx, st); err != nil {
 		return nil, err
@@ -375,15 +408,15 @@ func (s *Session) exec(ctx context.Context, st aql.Statement) (r *Result, err er
 		s.st = before.clone() // an earlier attempt may have changed it
 		return run(tx)
 	})
-	if err != nil {
+	if err != nil && !saved(err) {
 		s.st, s.relimit = before, false
 		return nil, err
 	}
 	if _, ok := st.(aql.EmbedWith); ok {
-		return r, s.db.meaning.load()
+		return r, errors.Join(err, s.db.meaning.load())
 	}
 	s.db.meaning.nudge()
-	return r, s.applyLimits()
+	return r, errors.Join(err, s.applyLimits())
 }
 
 // askModel does the part of a statement that needs the model, which must not hold up a

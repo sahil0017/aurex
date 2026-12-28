@@ -37,6 +37,8 @@ BRANCHES
 AGENTS AND TASKS (tasks have ids such as t7)
   REGISTER AGENT name [SANDBOXED]                  USE AGENT name
   CREATE TOKEN FOR agent        lets it log in over the network; shown once
+  CREATE TOKEN TO COPY          lets another computer keep a copy: aurex-cli -db ADDRESS follow FOLDER
+  CREATE TOKEN TO HOST TENANTS  lets another database keep tenants in this one
   REVOKE TOKENS FOR agent       logs it out everywhere
   LIMIT AGENT name TO 600 STATEMENTS PER MINUTE, 5 SECONDS, 100 MB | LIMIT AGENT name NONE
   REVOKE ALL FROM agent         it may then do only what is granted; GRANT ALL TO agent undoes that
@@ -44,6 +46,8 @@ AGENTS AND TASKS (tasks have ids such as t7)
   A tenant is a database within the database, with its own agents, knowledge and records:
   CREATE TENANT acme            DROP TENANT acme   USE TENANT acme | NONE
   LIMIT TENANT acme TO 6000 STATEMENTS PER MINUTE, 30 SECONDS, 2 GB | LIMIT TENANT acme NONE
+  A shard is another database, with its own server, that holds tenants of this one:
+  ADD SHARD eu AT "address"     CREATE TENANT acme ON eu    DROP SHARD eu    INSPECT SHARDS
   ASSIGN TASK "title" TO agent | ANYONE [PRIORITY 0..1000] [AFTER t1, t2] [START AT "time"] [DUE "time"]
     [LEASE 5 MINUTES] [RETRIES n] [EVERY 1 DAY]
   NEXT TASK                     take the most urgent one that is ready, with its last checkpoint
@@ -111,6 +115,7 @@ OTHER
   BEGIN CONCURRENT; ... COMMIT;                    without making others wait; COMMIT may ask to run it again
   BACKUP TO "folder"                               a copy of the database, made while it is used
   PRUNE HISTORY BEFORE "2026-01-01"                give up replaced versions of claims from before
-  INSPECT AGENTS | BRANCHES | TASKS | ACTIONS [FOR t7] | CONFLICTS | DECISIONS | SOURCES | COLLECTIONS | VIEWS | TRIGGERS | GRAPH | ENTITIES | ROUTER | MODEL | DATABASE | TENANTS
+  INSPECT AGENTS | BRANCHES | TASKS | ACTIONS [FOR t7] | CONFLICTS | DECISIONS | SOURCES | COLLECTIONS | VIEWS | TRIGGERS | GRAPH | ENTITIES | ROUTER | MODEL | DATABASE | TENANTS | SHARDS
+  INSPECT COPIES                                   who follows this database, and how far behind they are
   INSPECT ADVICE                                   indexes that would have helped what has run
   HELP`

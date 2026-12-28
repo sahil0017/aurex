@@ -1,6 +1,7 @@
 package aurex
 
 import (
+	"cmp"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -15,6 +16,7 @@ import (
 	"math"
 	"math/big"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -34,6 +36,9 @@ const DefaultPort = "7878"
 // the token's agent, and ends when the token is revoked. The token says which tenant it is
 // for, if any.
 func (db *DB) Login(token string) (*Session, error) {
+	if db.of == nil {
+		defer db.reading()()
+	}
 	if id := agent.TokenTenant(token); id != "" && db.of == nil {
 		t, err := db.tenantBy(func(t agent.Tenant) bool { return t.ID == id })
 		if err == nil && t == nil {
@@ -56,9 +61,10 @@ func (db *DB) Login(token string) (*Session, error) {
 // is backed up and encrypted with it, and clients recognise a restored database.
 type identity struct{ Cert, Key []byte }
 
+const identityKey = "identity"
+
 func ensureIdentity(tx *engine.Tx) (identity, error) {
-	const key = "identity"
-	id, ok, err := kv.Get[identity](tx, kv.Meta, key)
+	id, ok, err := kv.Get[identity](tx, kv.Meta, identityKey)
 	if ok || err != nil {
 		return id, err
 	}
@@ -79,7 +85,7 @@ func ensureIdentity(tx *engine.Tx) (identity, error) {
 	if id.Key, err = x509.MarshalPKCS8PrivateKey(private); err != nil {
 		return id, err
 	}
-	return id, kv.Put(tx, kv.Meta, key, id)
+	return id, kv.Put(tx, kv.Meta, identityKey, id)
 }
 
 func (id identity) fingerprint() string {
@@ -94,7 +100,12 @@ func (db *DB) Identity() (cert tls.Certificate, fingerprint string, err error) {
 		return db.of.root.Identity()
 	}
 	var id identity
-	if err = db.eng.Update(func(tx *engine.Tx) (err error) { id, err = ensureIdentity(tx); return err }); err != nil {
+	var ok bool
+	err = db.eng.View(func(tx *engine.Tx) (err error) { id, ok, err = kv.Get[identity](tx, kv.Meta, identityKey); return err })
+	if err == nil && !ok {
+		err = db.eng.Update(func(tx *engine.Tx) (err error) { id, err = ensureIdentity(tx); return err })
+	}
+	if err != nil {
 		return cert, "", err
 	}
 	private, err := x509.ParsePKCS8PrivateKey(id.Key)
@@ -102,6 +113,17 @@ func (db *DB) Identity() (cert tls.Certificate, fingerprint string, err error) {
 		return cert, "", fmt.Errorf("%w: server identity: %v", engine.ErrCorrupt, err)
 	}
 	return tls.Certificate{Certificate: [][]byte{id.Cert}, PrivateKey: private}, id.fingerprint(), nil
+}
+
+// at is where clients find the server, as far as it knows.
+func (db *DB) at() string {
+	if db.of != nil {
+		return db.of.root.at()
+	}
+	if len(db.hosts) > 0 {
+		return strings.Join(db.hosts, ",")
+	}
+	return "localhost:" + DefaultPort
 }
 
 // notLocked keeps statements for the owner of the database from the agents that use it.
@@ -118,7 +140,24 @@ func (s *Session) access(tx *engine.Tx, st aql.Statement, now time.Time) (*Resul
 		if err := s.notLocked("create tokens"); err != nil {
 			return nil, err
 		}
-		secret, err := agent.CreateToken(tx, s.db.id(), st.Agent, now)
+		var secret string
+		var err error
+		who, login := aql.Name(st.Agent), st.Agent
+		if st.Copy {
+			if s.db.of != nil {
+				return nil, errOutside("a copy has every tenant")
+			}
+			who, login = "copying the database", "copy"
+			secret, err = agent.CreateCopyToken(tx, now)
+		} else if st.Host {
+			if s.db.of != nil {
+				return nil, errOutside("a tenant has no tenants")
+			}
+			who, login = "keeping tenants here", "host"
+			secret, err = agent.CreateHostToken(tx, now)
+		} else {
+			secret, err = agent.CreateToken(tx, s.db.id(), st.Agent, now)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -127,17 +166,35 @@ func (s *Session) access(tx *engine.Tx, st aql.Statement, now time.Time) (*Resul
 		if err != nil {
 			return nil, err
 		}
-		r := &Result{Columns: []string{"token", "address"}, Message: "created a token for " + aql.Name(st.Agent)}
+		r := &Result{Columns: []string{"token", "address"}, Message: "created a token for " + who}
 		address := url.URL{
-			Scheme: "aurex", User: url.UserPassword(st.Agent, secret),
-			Host: "localhost:" + DefaultPort, RawQuery: "cert=" + id.fingerprint(),
+			Scheme: "aurex", User: url.UserPassword(login, secret),
+			Host: cmp.Or(s.servers, s.db.at()), RawQuery: "cert=" + id.fingerprint(),
 		}
 		r.row(secret, address.String())
-		r.note("this is shown only once; whoever has it can act as %s", aql.Name(st.Agent))
+		if st.Copy {
+			r.note("this is shown only once; whoever has it can read everything in the database, in all tenants")
+			r.note("on the other computer, run: aurex-cli -db ADDRESS follow FOLDER")
+			return r, nil
+		}
+		if st.Host {
+			r.note("this is shown only once; whoever has it can read, change and drop every tenant that is here for another database, but nothing else")
+			r.note("in the other database, run: ADD SHARD name AT \"ADDRESS\"")
+			return r, nil
+		}
+		r.note("this is shown only once; whoever has it can act as %s", who)
 		return r, nil
 	case aql.RevokeTokens:
 		if err := s.notLocked("revoke tokens"); err != nil {
 			return nil, err
+		}
+		if st.Copy {
+			n, err := agent.RevokeCopyTokens(tx)
+			return say("revoked %s for copying the database", plural(n, "token")), err
+		}
+		if st.Host {
+			n, err := agent.RevokeHostTokens(tx)
+			return say("revoked %s for keeping tenants here", plural(n, "token")), err
 		}
 		n, err := agent.RevokeTokens(tx, st.Agent)
 		return say("revoked %s for %s", plural(n, "token"), aql.Name(st.Agent)), err

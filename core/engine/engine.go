@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -53,6 +54,8 @@ const (
 	metaFree     = page.HeaderSize + 24 // head of the free list
 	metaCatalog  = page.HeaderSize + 32 // root of the catalog tree
 	metaEnd      = page.HeaderSize + 40
+	metaTerm     = page.HeaderSize + 40 // these two are the Position; 0 outside a cluster
+	metaIndex    = page.HeaderSize + 48
 )
 
 var le = binary.LittleEndian
@@ -73,6 +76,34 @@ type Options struct {
 	// Key encrypts everything stored. It is chosen when the database is created, has
 	// vfs.KeySize bytes, and is needed each time. Without it the data is lost.
 	Key []byte
+	// Cluster allows opening a folder that belongs to a cluster, which only what runs the
+	// cluster may do.
+	Cluster bool
+	// Term is given to the leader of a cluster, and marks everything it commits.
+	Term uint64
+}
+
+// Position says how far a database in a cluster is. Each term has one leader, which counts its
+// commits. So two databases with the same position are the same, and of two positions the
+// greater has everything that a majority has confirmed for the smaller.
+type Position struct{ Term, Index uint64 }
+
+// Less compares positions.
+func (p Position) Less(q Position) bool {
+	return p.Term < q.Term || p.Term == q.Term && p.Index < q.Index
+}
+
+func positionOf(meta page.Page) Position {
+	return Position{le.Uint64(meta[metaTerm:]), le.Uint64(meta[metaIndex:])}
+}
+
+// Position is that of the last commit.
+func (db *DB) Position() (Position, error) {
+	meta, err := db.pool.Get(0)
+	if err != nil {
+		return Position{}, err
+	}
+	return positionOf(meta), nil
 }
 
 // DB is safe for concurrent use. One write transaction runs at a time. Any
@@ -100,6 +131,8 @@ type store struct {
 	catCache atomic.Pointer[catalogSnapshot]
 	failed   atomic.Pointer[error]
 	spills   atomic.Uint64 // files made for large transactions
+	feeds    feeds         // to copies that follow this database
+	follows  bool          // this is such a copy
 }
 
 type catalogSnapshot struct {
@@ -136,6 +169,12 @@ func Open(dir string, opts Options) (*DB, error) {
 	if err := db.fs.MkdirAll(filepath.Join(dir, walName)); err != nil {
 		return nil, err
 	}
+	// Said here too, as whatever follows into a copy holds its lock.
+	if names, err := db.fs.List(dir); err == nil {
+		if err := db.belongs(names); err != nil {
+			return nil, fmt.Errorf("open %s: %w", dir, err)
+		}
+	}
 	if db.lock, err = db.fs.Lock(filepath.Join(dir, lockName)); err != nil {
 		return nil, err
 	}
@@ -152,6 +191,9 @@ func Open(dir string, opts Options) (*DB, error) {
 func (db *DB) open() error {
 	names, err := db.fs.List(db.dir)
 	if err != nil {
+		return err
+	}
+	if err := db.belongs(names); err != nil {
 		return err
 	}
 	if err := removeCompact(db.base, db.dir); err != nil {
@@ -185,9 +227,7 @@ func (db *DB) open() error {
 	if err := db.recover(); err != nil {
 		return err
 	}
-	db.pool = buffer.New(db.file, db.opts.CachePages)
-	db.snaps = newSnapshotTracker(db.log.Position().LastTx)
-	db.batcher = newBatcher(db)
+	db.ready()
 	if _, err := db.pool.Get(0); err != nil {
 		db.log.Close()
 		return err
@@ -200,6 +240,27 @@ func (db *DB) open() error {
 	// corrupt, leave catCache nil so tx.Check() / Collection() reports it.
 	_ = db.refreshCatalogCache(db.log.Position().LastTx)
 	return nil
+}
+
+// belongs returns an error if the folder is for something else to change.
+func (db *DB) belongs(names []string) error {
+	if slices.Contains(names, ClusterName) != db.opts.Cluster {
+		if db.opts.Cluster {
+			return errors.New("the folder does not belong to a cluster")
+		}
+		return ErrCluster
+	}
+	if slices.Contains(names, copyName) {
+		return ErrCopy
+	}
+	return nil
+}
+
+// ready makes what transactions need, once there are a data file and a log.
+func (db *DB) ready() {
+	db.pool = buffer.New(db.file, db.opts.CachePages)
+	db.snaps = newSnapshotTracker(db.log.Position().LastTx)
+	db.batcher = newBatcher(db)
 }
 
 // upgrade marks a database written by an earlier version as having the present format.
@@ -387,6 +448,9 @@ func (db *DB) Close() error {
 	if !db.snaps.closeAndWait() {
 		return ErrClosed
 	}
+	db.feeds.mu.Lock()
+	db.feeds.tellWaiting()
+	db.feeds.mu.Unlock()
 	var err error
 	if db.failed.Load() == nil {
 		err = db.checkpoint()

@@ -1,8 +1,10 @@
 package agent
 
 import (
+	"crypto/rand"
+	"errors"
 	"fmt"
-	"strconv"
+	"strings"
 	"time"
 
 	"github.com/sahil0017/aurex/core/engine"
@@ -16,6 +18,16 @@ type Tenant struct {
 	Name, ID string
 	At       time.Time
 	Limits
+	Shard string `json:",omitempty"` // which has it, if that is not this database
+	For   string `json:",omitempty"` // the database that has this tenant here, if that is another
+}
+
+// NewTenantID returns an id that no tenant of any database has.
+func NewTenantID() string { return strings.ToLower(rand.Text()[:16]) }
+
+// IsTenantID reports whether an id that came from elsewhere is such as NewTenantID gives.
+func IsTenantID(id string) bool {
+	return len(id) == 16 && strings.Trim(id, "abcdefghijklmnopqrstuvwxyz234567") == ""
 }
 
 func tenantKey(name string) string { return kv.Key("tenant", name) }
@@ -33,19 +45,19 @@ func Tenants(tx *engine.Tx) (out []Tenant, err error) {
 	return out, err
 }
 
-// CreateTenant records a tenant. Its space is still empty.
-func CreateTenant(tx *engine.Tx, name string, now time.Time) (Tenant, error) {
-	if _, ok, err := kv.Get[Tenant](tx, kv.Meta, tenantKey(name)); err != nil {
+// CreateTenant records a tenant with a name and an id. Its space is still empty.
+func CreateTenant(tx *engine.Tx, t Tenant, now time.Time) (Tenant, error) {
+	if _, ok, err := kv.Get[Tenant](tx, kv.Meta, tenantKey(t.Name)); err != nil {
 		return Tenant{}, err
 	} else if ok {
-		return Tenant{}, fmt.Errorf("tenant %s already exists", aql.Name(name))
+		return Tenant{}, fmt.Errorf("tenant %s already exists", aql.Name(t.Name))
 	}
 	s, err := kv.Next(tx, now)
 	if err != nil {
 		return Tenant{}, err
 	}
-	t := Tenant{Name: name, ID: strconv.FormatUint(s.Seq, 36), At: s.At}
-	return t, kv.Put(tx, kv.Meta, tenantKey(name), t)
+	t.At = s.At
+	return t, kv.Put(tx, kv.Meta, tenantKey(t.Name), t)
 }
 
 // DropTenant removes a tenant and everything it holds.
@@ -54,7 +66,20 @@ func DropTenant(tx *engine.Tx, name string) error {
 	if err != nil {
 		return err
 	}
+	if t.Shard != "" {
+		return errElsewhere
+	}
 	if err := tx.DropSpace(t.ID); err != nil {
+		return err
+	}
+	return ForgetTenant(tx, name, t.ID)
+}
+
+var errElsewhere = errors.New("the tenant is on another shard")
+
+// ForgetTenant removes only the record of a tenant, unless another has the name by now.
+func ForgetTenant(tx *engine.Tx, name, id string) error {
+	if t, err := GetTenant(tx, name); err != nil || t.ID != id {
 		return err
 	}
 	c, err := tx.Collection(kv.Meta)

@@ -35,8 +35,10 @@ func TokenTenant(secret string) string {
 // token is stored under a hash of the secret, which cannot be worked out from it. The
 // secret is random and long, so a plain hash is enough.
 type token struct {
-	Agent string
+	Agent string // "" if it is for copying the database, which an earlier AUREX refuses
 	At    time.Time
+	Copy  bool `json:",omitempty"`
+	Host  bool `json:",omitempty"` // for another database, to keep tenants here
 }
 
 func tokenKey(secret string) string {
@@ -50,28 +52,70 @@ func CreateToken(tx *engine.Tx, tenant, name string, now time.Time) (string, err
 	if _, err := Get(tx, name); err != nil {
 		return "", err
 	}
+	return createToken(tx, tenant, token{Agent: name, At: now.UTC()})
+}
+
+// CreateCopyToken returns a new secret with which the whole database can be copied, and
+// nothing else done.
+func CreateCopyToken(tx *engine.Tx, now time.Time) (string, error) {
+	return createToken(tx, "", token{At: now.UTC(), Copy: true})
+}
+
+// CreateHostToken returns a new secret with which another database can keep tenants in this
+// one. It reaches no other tenants, and nothing outside of them.
+func CreateHostToken(tx *engine.Tx, now time.Time) (string, error) {
+	return createToken(tx, "", token{At: now.UTC(), Host: true})
+}
+
+func createToken(tx *engine.Tx, tenant string, t token) (string, error) {
 	b := make([]byte, 32)
 	rand.Read(b)
 	if tenant != "" {
 		tenant += tokenTenant
 	}
 	secret := tokenPrefix + tenant + base64.RawURLEncoding.EncodeToString(b)
-	return secret, kv.Put(tx, kv.Tokens, tokenKey(secret), token{name, now.UTC()})
+	return secret, kv.Put(tx, kv.Tokens, tokenKey(secret), t)
 }
 
 // Login returns the agent a secret belongs to.
 func Login(tx *engine.Tx, secret string) (Agent, error) {
-	if !strings.HasPrefix(secret, tokenPrefix) {
-		return Agent{}, ErrLogin
+	t, err := findToken(tx, secret)
+	if err == nil && (t.Copy || t.Host) {
+		err = ErrLogin
 	}
-	t, ok, err := kv.Get[token](tx, kv.Tokens, tokenKey(secret))
 	if err != nil {
 		return Agent{}, err
 	}
-	if !ok {
-		return Agent{}, ErrLogin
-	}
 	return Get(tx, t.Agent)
+}
+
+// MayCopy returns nil if a secret is for copying the database.
+func MayCopy(tx *engine.Tx, secret string) error {
+	t, err := findToken(tx, secret)
+	if err == nil && !t.Copy {
+		err = ErrLogin
+	}
+	return err
+}
+
+// MayHost returns nil if a secret is for keeping tenants here.
+func MayHost(tx *engine.Tx, secret string) error {
+	t, err := findToken(tx, secret)
+	if err == nil && !t.Host {
+		err = ErrLogin
+	}
+	return err
+}
+
+func findToken(tx *engine.Tx, secret string) (token, error) {
+	if !strings.HasPrefix(secret, tokenPrefix) {
+		return token{}, ErrLogin
+	}
+	t, ok, err := kv.Get[token](tx, kv.Tokens, tokenKey(secret))
+	if err == nil && !ok {
+		err = ErrLogin
+	}
+	return t, err
 }
 
 // RevokeTokens removes all of an agent's tokens and returns how many there were.
@@ -79,9 +123,23 @@ func RevokeTokens(tx *engine.Tx, name string) (int, error) {
 	if _, err := Get(tx, name); err != nil {
 		return 0, err
 	}
+	return revokeTokens(tx, func(t token) bool { return !t.Copy && !t.Host && t.Agent == name })
+}
+
+// RevokeCopyTokens removes all tokens for copying the database.
+func RevokeCopyTokens(tx *engine.Tx) (int, error) {
+	return revokeTokens(tx, func(t token) bool { return t.Copy })
+}
+
+// RevokeHostTokens removes all tokens for keeping tenants here. The tenants stay.
+func RevokeHostTokens(tx *engine.Tx) (int, error) {
+	return revokeTokens(tx, func(t token) bool { return t.Host })
+}
+
+func revokeTokens(tx *engine.Tx, which func(token) bool) (int, error) {
 	var keys []string
 	err := kv.Scan(tx, kv.Tokens, "", func(k string, t token) error {
-		if t.Agent == name {
+		if which(t) {
 			keys = append(keys, k)
 		}
 		return nil

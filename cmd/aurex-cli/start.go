@@ -11,12 +11,14 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/sahil0017/aurex/core/engine"
 	"github.com/sahil0017/aurex/server/local"
 )
 
 const (
 	exitInUse   = 3                // how a server says that another process has the database
 	defaultIdle = time.Minute      // for a server started in the background
+	noStart     = -1               // for idle: use only a server that runs already
 	inUsePeriod = 30 * time.Second // to wait for that process to share it, or to finish, before giving up
 )
 
@@ -37,6 +39,9 @@ func (o options) connect(agent string, locked bool) (*local.Client, error) {
 		k, err := local.DialTenant(o.dir, o.tenant, agent, locked)
 		if !errors.Is(err, local.ErrNoServer) {
 			return k, err
+		}
+		if o.idle == noStart {
+			return nil, engine.ErrCluster
 		}
 		k, err = o.start(agent, locked)
 		if !errors.As(err, new(inUse)) && !errors.Is(err, errStopped) {

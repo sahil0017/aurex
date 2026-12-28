@@ -458,6 +458,10 @@ take an idempotency key, and repeating is harmless. `START ACTION` cannot be use
 
 ```
 CREATE TOKEN FOR agent
+CREATE TOKEN TO COPY
+REVOKE TOKENS TO COPY
+CREATE TOKEN TO HOST TENANTS
+REVOKE TOKENS TO HOST TENANTS
 REVOKE TOKENS FOR agent
 LIMIT AGENT agent TO n STATEMENTS PER MINUTE, n SECONDS, n MB
 LIMIT AGENT agent NONE
@@ -559,7 +563,7 @@ What tenants share:
 
 - **The turn to write.** `BEGIN` in one makes writers in all wait. `BEGIN CONCURRENT` does not,
   and a limit in `SECONDS` ends one that takes too long.
-- **Files, encryption key and backups.** `BACKUP` copies every tenant, so it is refused inside
+- **Files, encryption key and backups.** `BACKUP` copies every tenant in the same database, so it is refused inside
   one. Whoever can read the files can read them all.
 - **Memory** for recently used data and for embeddings.
 
@@ -567,11 +571,37 @@ What tenants share:
 if another tenant gets the name. After a restart, a tenant's claims that still wait for an
 embedding get it once the tenant is used.
 
+### Tenants on other servers
+
+When one server is too small for all tenants, some can live on another. That is a database of its own
+with its own server or [cluster](connecting.md#several-servers), called a shard. How to set one up is in
+[Tenants on several servers](connecting.md#tenants-on-several-servers).
+
+```
+ADD SHARD shard AT "address"
+CREATE TENANT tenant ON shard
+DROP SHARD shard
+INSPECT SHARDS
+```
+
+- `ADD SHARD` for one that exists changes its address, for example after its token was replaced.
+- `LIMIT TENANT`, `DROP TENANT` and `INSPECT TENANTS` are used as for any tenant, in the database that has
+  the list. The first two need the shard to be there, and cannot be used inside `BEGIN`.
+- `USE TENANT` works only for tenants in the same database. For the others, start with `-tenant`.
+- `DROP SHARD` is refused while tenants are on it.
+
 ## Backup
 
 `BACKUP TO "folder"` writes a copy of the database as it is at that moment, while others
 read and write. The folder must be empty or not exist, and is on the server's computer.
 Open the copy like any database. It includes tokens, and is encrypted if the database is.
+
+To keep a copy that stays up to date, see
+[Keeping a copy up to date](connecting.md#keeping-a-copy-up-to-date). `CREATE TOKEN TO COPY` makes a
+token for doing so from another computer. It cannot log in, and tokens for agents cannot copy.
+`INSPECT COPIES` lists who follows at present, and how many transactions behind each is. On a copy, it
+says whether that is connected. All of
+these are for the owner, outside any tenant.
 
 ## Saving space
 

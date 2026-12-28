@@ -9,7 +9,7 @@ SQL and the optimizer. [decisions.md](decisions.md) explains why.
 | 2 | Query engine | **Built**: AQL, typed records, references, secondary indexes, `EXPLAIN`, [advice on indexes](aql.md#indexes), parameters, changing fields, and [SQL](sql.md) with joins, subqueries, `WITH`, window functions, views and triggers. Embeddings have an [approximate index](aql.md#searching-very-many-embeddings), used only when a query allows it |
 | 3 | Cognitive database | **Built**: claims, evidence, validity, provenance, recall by keyword and by meaning, and [queries that combine](sql.md#records-together-with-knowledge) records, claims, relations and tasks |
 | 4 | Agent transactions | **Built**: identities, branches of knowledge and records, semantic merge, dependency tracking, checkpoint and resume, a [task queue](agentic.md#sharing-work-between-agents) with priorities, dependencies, schedules, retries and history, logins, permissions, tenants, limits on rate, time and space |
-| 5 | Distribution: membership, sharding, partitions, Raft, failover | Not started |
+| 5 | Distribution: membership, sharding, partitions, Raft, failover | **Built**: [copies](connecting.md#keeping-a-copy-up-to-date) that follow and can be read, commits that wait for them, [failover](connecting.md#several-servers) with Raft, and [sharding by tenant](connecting.md#tenants-on-several-servers). Moving shards is next |
 | 6 | Advanced distribution: online split and merge, distributed transactions | Not started |
 | 7 | Autonomous intelligence | Not started |
 
@@ -30,8 +30,8 @@ premises, sandboxed agents, fenced tasks, and a [macOS app](macos-app.md).
 - [ ] At least three nodes with replicated shard groups
 - [ ] Hash and range sharding
 - [ ] Online partition splitting
-- [ ] Shard-aware query routing
-- [ ] Automated failover and recovery tests
+- [x] Shard-aware query routing (*by tenant*)
+- [x] Automated failover and recovery tests
 - [ ] Cross-shard query execution
 - [ ] Workload-based rebalancing recommendations
 - [x] Tenant isolation and resource quotas (*see [Tenants](aql.md#tenants); limits are on statements, time and space, not on memory*)
@@ -53,23 +53,29 @@ machines, and each depends on the one before.
 | Looking inside a running server | `INSPECT` and `EXPLAIN` | Metrics for other tools to collect, and a list of slow queries |
 | Other programs | AUREX's own clients, [`pipe`](connecting.md#any-other-language) for any language, MCP and the web page | Decided: whether to add the PostgreSQL protocol, a REST API, or neither |
 
-### 2. Several machines (phase 5)
+### 2. Several machines (phases 5 and 6)
 
-1. **Copies:** a second server follows the first by receiving its log. Includes copying a whole
-   database to a new follower, showing how far behind it is, and checking that both are the same.
-2. **Failover:** three servers agree with Raft on what is saved and on who leads. Done when tests
-   stop servers and cut the network at every step, and nothing answered as saved is lost.
-3. **Sharding:** collections divided by hash or range, with each query sent to the servers that
-   hold its data.
+The model is Kafka's. A shard is a database with its own log and its own writer. One server leads
+each shard, others follow it, and a small group of servers agrees on who leads. All of it is optional:
+a database in a folder stays as it is.
 
-To decide before sharding: where a claim lives when it rests on a claim or record in another shard.
-Staleness, `WHY` and merging all follow such links.
+| Step | What | State |
+|---|---|---|
+| Copies | [`follow`](connecting.md#keeping-a-copy-up-to-date) keeps a copy up to date, `INSPECT COPIES` shows how far behind it is, each connection checks that both are the same, and `promote` switches over | Done |
+| Safe commits | [`-copies N`](connecting.md#losing-nothing): a change is answered as saved once N copies have it | Done |
+| Readable copies | Queries on [a copy](connecting.md#keeping-a-copy-up-to-date) while it follows | Done |
+| Failover | [Three or more servers](connecting.md#several-servers) agree with Raft on who leads, and take over from one that is lost. Tests cut the power and the network while clients write, and nothing answered as saved is lost | Done |
+| Sharding by tenant | [Each tenant lives in one shard](connecting.md#tenants-on-several-servers), and clients are passed on to the server that leads it | Done |
+| Moving shards | From one server to another while in use, resumable after a crash | Next |
 
-### 3. Sharding in use (phase 6)
+Sharding is by tenant because staleness, `WHY`, merging, joins and transactions all follow links
+between records and claims, and those stay within a tenant. So they work as they do now. **Cost:** one
+tenant cannot outgrow one server. Not planned until that is a real limit: dividing one tenant by hash
+or range, and transactions and queries across shards.
 
-- Splitting, merging and moving shards while they are in use, resumable after a crash
-- Transactions and queries across shards
-- Advice on rebalancing, based on the workload
+### 3. Advice on placing shards
+
+- Which tenants to move, based on the workload
 
 ### 4. A database that tunes itself (phase 7)
 

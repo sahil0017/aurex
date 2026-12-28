@@ -29,7 +29,8 @@ import (
 	"github.com/sahil0017/aurex/server/web"
 )
 
-const usage = `usage: aurex-cli -db DIR [options] [-c AQL | mcp | pipe | start | serve | backup FOLDER | compact]
+const usage = `usage: aurex-cli -db DIR [options] [-c AQL | mcp | pipe | start | serve | backup FOLDER | follow FOLDER | promote | compact
+                               | cluster HOSTS | join ADDRESS]
 
   aurex-cli -db DIR                    interactive AQL shell, or run AQL from a pipe
   aurex-cli -db DIR -c "RECALL *"      run AQL and exit
@@ -38,7 +39,11 @@ const usage = `usage: aurex-cli -db DIR [options] [-c AQL | mcp | pipe | start |
   aurex-cli -db DIR start              share the database in the background while it is used
   aurex-cli -db DIR serve              share the database until stopped with Ctrl-C
   aurex-cli -db DIR backup FOLDER      copy the database, even while it is used
+  aurex-cli -db DIR follow FOLDER      keep a copy up to date in another folder, until stopped
+  aurex-cli -db FOLDER promote         turn such a copy into a database of its own
   aurex-cli -db DIR compact            make the file as small as it can be, while not in use
+  aurex-cli -db DIR cluster HOSTS      make the database the first of a cluster of servers
+  aurex-cli -db FOLDER join ADDRESS    make an empty folder another server of the cluster
   aurex-cli keygen FILE                make a key for an encrypted database
 
 Only one process can open a database. While "serve" is running, the other forms
@@ -52,6 +57,20 @@ with -idle, such as -idle 10m. "serve" has no such limit unless it is given.
 With "serve", -listen ADDRESS also serves other computers and containers, for example
 -listen :7878. They log in with a token, made with CREATE TOKEN FOR agent, and connect
 by giving -db the address that comes with it, or by setting AUREX_URL to it.
+
+With "serve", -copies N makes every change wait until N copies made with "follow" have saved
+it too, and refuses changes while fewer are connected.
+
+"follow" can copy from another computer too: give -db an address made with CREATE TOKEN TO
+COPY. After an interruption it receives only what differs. Meanwhile the copy can be read with
+-db FOLDER, and -listen and -web work as with "serve". It can be changed only after "promote",
+for which "follow" must be stopped, and then no longer follows.
+
+"cluster" is for three or more servers that each have a copy, and go on without one that is
+lost. HOSTS are their addresses, this one first: a:7878,b:7878,c:7878. It prints what to run on
+each of the others. Then run "serve" on all of them, which listens on that port, or on -listen.
+One server leads, and saves a change once more than half have it. If it is lost the others
+choose another. Clients give all the addresses, as CREATE TOKEN does, and find the leader.
 
 With "serve", -web ADDRESS serves a page for using the database in a browser on this
 computer, for example -web localhost:7879. It asks for a token too.
@@ -82,6 +101,7 @@ func main() {
 	newKeyFile := flag.String("new-key-file", "", "with backup, file holding the key for the copy")
 	attached := flag.Bool("attached", false, "with serve, stop when standard input closes")
 	idle := flag.Duration("idle", 0, "with serve, start or pipe, stop the server when unused for this long")
+	copies := flag.Int("copies", 0, "with serve, how many copies must save each change")
 	flag.Usage = func() { fmt.Fprint(os.Stderr, usage) }
 	flag.Parse()
 	mode, target := flag.Arg(0), flag.Arg(1)
@@ -96,16 +116,16 @@ func main() {
 		*dir = os.Getenv("AUREX_URL")
 	}
 	remote := local.IsAddress(*dir)
-	if *dir == "" || *cache < 1 || flag.NArg() > 2 || (target != "") != (mode == "backup") || mode != "" && *code != "" ||
-		mode != "" && mode != "mcp" && mode != "pipe" && mode != "start" && mode != "serve" && mode != "backup" && mode != "compact" ||
-		mode == "mcp" && *name == "" && !remote || remote && (mode == "serve" || mode == "start" || mode == "backup" || mode == "compact" || *name != "") ||
-		mode != "serve" && (*listen != "" || *page != "") || mode != "backup" && *newKeyFile != "" || (mode == "serve" || mode == "start" || mode == "compact") && *name != "" ||
-		mode != "serve" && *attached || *tenant != "" && (remote || mode != "" && mode != "mcp" && mode != "pipe") ||
+	if *dir == "" || *cache < 1 || flag.NArg() > 2 || (target != "") != (mode == "backup" || mode == "follow" || mode == "cluster" || mode == "join") || mode != "" && *code != "" ||
+		mode != "" && mode != "mcp" && mode != "pipe" && mode != "start" && mode != "serve" && mode != "backup" && mode != "compact" && mode != "follow" && mode != "promote" && mode != "cluster" && mode != "join" ||
+		mode == "mcp" && *name == "" && !remote || remote && (mode == "serve" || mode == "start" || mode == "backup" || mode == "compact" || mode == "promote" || mode == "cluster" || mode == "join" || *name != "") ||
+		mode != "serve" && mode != "follow" && (*listen != "" || *page != "") || mode != "backup" && *newKeyFile != "" || (mode == "serve" || mode == "start" || mode == "compact" || mode == "follow" || mode == "promote" || mode == "cluster" || mode == "join") && *name != "" ||
+		mode != "serve" && (*attached || *copies != 0) || *copies < 0 || *tenant != "" && (remote || mode != "" && mode != "mcp" && mode != "pipe") ||
 		*idle < 0 || *idle > 0 && (remote || *listen != "" || *page != "" || mode != "serve" && mode != "start" && mode != "pipe") {
 		flag.Usage()
 		os.Exit(2)
 	}
-	o := options{*dir, *tenant, *name, *code, mode, target, *listen, *page, *keyFile, *newKeyFile, *cache, *attached, *idle}
+	o := options{*dir, *tenant, *name, *code, mode, target, *listen, *page, *keyFile, *newKeyFile, *cache, *copies, *attached, *idle}
 	if err := o.run(); err != nil {
 		if mode == "pipe" { // where the program is looking
 			json.NewEncoder(os.Stdout).Encode(map[string]any{"Results": nil, "Error": err.Error()})
@@ -126,12 +146,15 @@ type session interface {
 	Close()
 }
 
+// confirmTime is how long copies have to confirm a change.
+const confirmTime = 10 * time.Second
+
 const pagesPerMB = 1 << 20 / 8192
 
 type options struct {
 	dir, tenant, name, code, mode, target string
 	listen, web, keyFile, newKeyFile      string
-	cache                                 int
+	cache, copies                         int
 	attached                              bool
 	idle                                  time.Duration
 }
@@ -167,6 +190,21 @@ func readKey(path string) ([]byte, error) {
 
 func (o options) run() error {
 	dir, name, code, mode := o.dir, o.name, o.code, o.mode
+	if mode == "follow" {
+		key, err := readKey(o.keyFile)
+		if err != nil {
+			return err
+		}
+		if !local.IsAddress(dir) {
+			if _, err := os.Stat(dir); err != nil {
+				return err // rather than follow a new, empty database
+			}
+			if samePlace(dir, o.target) {
+				return errors.New("a database cannot follow itself; give another folder")
+			}
+		}
+		return o.follow(aurex.Options{Engine: engine.Options{CachePages: o.cache * pagesPerMB, Key: key}})
+	}
 	if local.IsAddress(dir) {
 		k, err := local.DialNetwork(dir)
 		if err != nil {
@@ -195,6 +233,24 @@ func (o options) run() error {
 	opts := aurex.Options{Engine: engine.Options{CachePages: o.cache * pagesPerMB, Key: key}}
 	if mode == "compact" {
 		return compact(dir, opts)
+	}
+	if mode == "cluster" || mode == "join" {
+		return o.makeCluster(opts)
+	}
+	if local.IsNode(dir) {
+		if mode == "serve" {
+			return o.serveNode(opts)
+		}
+		if mode == "start" || mode == "pipe" { // these would start a server that stops when unused
+			o.idle = noStart
+		}
+	}
+	if mode == "promote" {
+		if err := aurex.Promote(dir, opts); err != nil {
+			return err
+		}
+		fmt.Println(dir, "is now a database of its own; make sure that nothing writes to the one it followed")
+		return nil
 	}
 	locked := name != ""
 	if !locked {
@@ -238,8 +294,9 @@ func (o options) run() error {
 	if err != nil {
 		return err
 	}
+	local.UseShards(db)
 	if mode == "serve" {
-		return errors.Join(serve(db, dir, o.listen, o.web, o.attached, o.idle), db.Close())
+		return errors.Join(serve(db, dir, o.listen, o.web, o.copies, o.attached, o.idle), db.Close())
 	}
 	if o.newKeyFile != "" {
 		key, err := readKey(o.newKeyFile)
@@ -253,7 +310,16 @@ func (o options) run() error {
 	}
 	in := db
 	if o.tenant != "" {
-		if in, err = db.Tenant(o.tenant); err != nil {
+		in, err = db.Tenant(o.tenant)
+		if e := (*aurex.Elsewhere)(nil); errors.As(err, &e) {
+			k, err := local.DialShard(e, name, locked)
+			if err == nil {
+				err = use(k, code, mode)
+				k.Close()
+			}
+			return errors.Join(err, db.Close())
+		}
+		if err != nil {
 			return errors.Join(err, db.Close())
 		}
 	}
@@ -279,7 +345,13 @@ func compact(dir string, opts aurex.Options) error {
 	return err
 }
 
-func serve(db *aurex.DB, dir, listen, page string, attached bool, idle time.Duration) error {
+func serve(db *aurex.DB, dir, listen, page string, copies int, attached bool, idle time.Duration) error {
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
+	return serveUntil(stop, db, dir, listen, page, copies, attached, idle)
+}
+
+func serveUntil(stop chan os.Signal, db *aurex.DB, dir, listen, page string, copies int, attached bool, idle time.Duration) error {
 	srv, err := local.Listen(db, dir)
 	if err != nil {
 		return err
@@ -303,8 +375,10 @@ func serve(db *aurex.DB, dir, listen, page string, attached bool, idle time.Dura
 		fmt.Fprintf(os.Stderr, "web page on http://localhost:%d; log in with a token from: CREATE TOKEN FOR user\n", ui.Addr().(*net.TCPAddr).Port)
 	}
 	db.Warm()
-	stop := make(chan os.Signal, 1)
-	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
+	if copies > 0 { // after the server has written what it needs itself
+		db.RequireCopies(copies, confirmTime)
+		fmt.Fprintf(os.Stderr, "each change waits for %d of the copies that follow; without them, changes are refused\n", copies)
+	}
 	if attached {
 		// Whatever started this holds the other end, which closes however it ends.
 		go func() {

@@ -537,7 +537,18 @@ func (p *parser) statement() Statement {
 		}
 		return UseTenant{p.name("a tenant name, or NONE")}
 	case p.word("CREATE", "TENANT"):
-		return CreateTenant{p.name("a tenant name")}
+		s := CreateTenant{Name: p.name("a tenant name")}
+		if p.word("ON") {
+			s.Shard = p.name("a shard name")
+		}
+		return s
+	case p.word("ADD", "SHARD"):
+		s := AddShard{Name: p.name("a shard name")}
+		p.need("AT")
+		s.Address = p.text1("the shard's address in quotes")
+		return s
+	case p.word("DROP", "SHARD"):
+		return DropShard{p.name("a shard name")}
 	case p.word("DROP", "TENANT"):
 		return DropTenant{p.name("a tenant name")}
 	case p.word("LIMIT", "TENANT"):
@@ -549,11 +560,23 @@ func (p *parser) statement() Statement {
 	case p.word("REGISTER", "AGENT"):
 		return Register{p.name("an agent name"), p.word("SANDBOXED")}
 	case p.word("CREATE", "TOKEN"):
+		if p.word("TO", "COPY") {
+			return CreateToken{Copy: true}
+		}
+		if p.word("TO", "HOST", "TENANTS") {
+			return CreateToken{Host: true}
+		}
 		p.need("FOR")
-		return CreateToken{p.name("an agent name")}
+		return CreateToken{Agent: p.name("an agent name")}
 	case p.word("REVOKE", "TOKENS"):
+		if p.word("TO", "COPY") {
+			return RevokeTokens{Copy: true}
+		}
+		if p.word("TO", "HOST", "TENANTS") {
+			return RevokeTokens{Host: true}
+		}
 		p.need("FOR")
-		return RevokeTokens{p.name("an agent name")}
+		return RevokeTokens{Agent: p.name("an agent name")}
 	case p.word("GRANT"):
 		return p.grant(false)
 	case p.word("REVOKE"):
@@ -643,7 +666,7 @@ func (p *parser) statement() Statement {
 			}
 			return s
 		}
-		return Inspect{What: p.oneOf("AGENTS", "BRANCHES", "TASKS", "CONFLICTS", "DECISIONS", "SOURCES", "COLLECTIONS", "DATABASE", "GRAPH", "ENTITIES", "ROUTER", "MODEL", "TENANTS", "VIEWS", "TRIGGERS", "ADVICE")}
+		return Inspect{What: p.oneOf("AGENTS", "BRANCHES", "TASKS", "CONFLICTS", "DECISIONS", "SOURCES", "COLLECTIONS", "DATABASE", "GRAPH", "ENTITIES", "ROUTER", "MODEL", "TENANTS", "SHARDS", "VIEWS", "TRIGGERS", "ADVICE", "COPIES")}
 	case p.word("CONNECT"):
 		return p.connect()
 	case p.word("DISCONNECT"):

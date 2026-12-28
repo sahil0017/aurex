@@ -99,7 +99,7 @@ func TestNetwork(t *testing.T) {
 		strings.Replace(app, "app:", "bot:", 1):                   "login refused", // the token of another agent
 		strings.Replace(app, token, "", 1):                        "looks like",
 		"aurex://" + at:                                           "looks like",
-		"aurex://%zz":                                             "malformed",
+		"aurex://%zz":                                             "looks like",
 	} {
 		if _, err := DialNetwork(bad); err == nil || !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), token[:20]) {
 			t.Fatalf("got %v, want %q without the token", err, want)
