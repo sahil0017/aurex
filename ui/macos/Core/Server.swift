@@ -45,9 +45,12 @@ final class Server: @unchecked Sendable {
         throw Failure(message: reason.isEmpty ? "The database could not be opened." : reason)
     }
 
+    /// Tells the server to stop.
+    func letGo() { try? input.fileHandleForWriting.close() }
+
     /// Stops the server and waits for it to finish.
     func stop() {
-        try? input.fileHandleForWriting.close()
+        letGo()
         if process.isRunning { process.waitUntilExit() }
     }
 }

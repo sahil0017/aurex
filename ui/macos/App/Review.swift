@@ -29,7 +29,7 @@ struct Review: View {
             }
         }
         .animation(.default, value: store.stale.map(\.id) + store.disputed.map(\.id))
-        .task(id: store.revision) { await explain() }
+        .task(id: "\(store.revision) \(store.stale.hashValue)") { await explain() }
         .sheet(item: $revising) { Revise(claim: $0) }
         .sheet(item: $withdrawing) { Withdraw(claim: $0, dependents: nil) }
     }

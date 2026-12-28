@@ -99,7 +99,8 @@ If the app started the server, quitting the app or closing the database stops it
 disconnects the others. To keep agents connected regardless, run `aurex-cli -db DIR serve`
 yourself and open the app afterwards.
 
-Changes by others appear within about a second. The app watches the log files, which
+Changes by others appear within about a second, or up to 30 seconds in a large database that
+is written to all the time, so that reloading does not get in your way. Refresh shows them at once. The app watches the log files, which
 change with every commit, so it runs no queries while nothing happens.
 
 ## Limits

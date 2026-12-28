@@ -64,6 +64,7 @@ struct Editor: NSViewRepresentable {
         static let font = NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular)
         var parent: Editor
         var marked: Int?
+        private var later: Task<Void, Never>?
         init(_ p: Editor) { parent = p }
 
         /// Underlines the word at the error and brings it into view.
@@ -118,7 +119,14 @@ struct Editor: NSViewRepresentable {
         func textDidChange(_ n: Notification) {
             guard let v = n.object as? NSTextView else { return }
             parent.text = v.string
-            colour(v)
+            // Colouring starts from the beginning, so for a long text it waits for a pause.
+            later?.cancel()
+            if v.string.utf16.count < 10_000 { colour(v) } else {
+                later = Task { [weak self, weak v] in
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                    if !Task.isCancelled, let v { self?.colour(v) }
+                }
+            }
             if marked != nil { show(nil, in: v) }
             suggest(v)
         }
@@ -127,9 +135,10 @@ struct Editor: NSViewRepresentable {
             guard let v = n.object as? NSTextView else { return }
             suggest(v)
             v.enclosingScrollView?.verticalRulerView?.needsDisplay = true
-            let before = (v.string as NSString).substring(to: v.selectedRange().location).split(separator: "\n", omittingEmptySubsequences: false)
-            let at = "Ln \(before.count), Col \((before.last?.count ?? 0) + 1)"
-            let s = (v.string as NSString).substring(with: v.selectedRange())
+            let all = v.string as NSString, here = v.selectedRange().location
+            let start = all.lineRange(for: NSRange(location: here, length: 0)).location
+            let at = "Ln \(all.lines(before: start)), Col \(all.substring(with: NSRange(location: start, length: here - start)).count + 1)"
+            let s = all.substring(with: v.selectedRange())
             DispatchQueue.main.async {
                 if self.parent.selected.wrappedValue != s { self.parent.selected.wrappedValue = s }
                 if self.parent.caret.wrappedValue != at { self.parent.caret.wrappedValue = at }
@@ -155,6 +164,13 @@ struct Editor: NSViewRepresentable {
             }
             s.endEditing()
         }
+    }
+}
+
+private extension NSString {
+    /// The number of the line that starts here, counting from 1.
+    func lines(before start: Int) -> Int {
+        substring(to: start).utf8.reduce(1) { $1 == 10 ? $0 + 1 : $0 }
     }
 }
 
@@ -191,7 +207,7 @@ final class LineNumbers: NSRulerView {
             t.draw(at: NSPoint(x: bounds.maxX - size.width - 7, y: top + y + (h - size.height) / 2))
         }
         var at = s.lineRange(for: NSRange(location: min(seen.location, s.length), length: 0)).location
-        var line = s.substring(to: at).reduce(1) { $0 + ($1.isNewline ? 1 : 0) }
+        var line = s.lines(before: at)
         while at < s.length && at <= NSMaxRange(seen) {
             let r = m.lineFragmentRect(forGlyphAt: m.glyphIndexForCharacter(at: at), effectiveRange: nil)
             label(line, r.minY, r.height)

@@ -90,13 +90,14 @@ struct Overview: View {
             }
             facts = [("Records", sizes.reduce(0) { $0 + Int($1[1].number ?? 0) }.formatted()), ("Claims recorded", max(0, sum(r[0], "claims") - decisions).formatted()),
                      ("Decisions", decisions.formatted()), ("Relations", sum(r[3], "edges").formatted()), ("Agents", store.agents.count.formatted()),
-                     ("Open branches", store.openBranches.count.formatted()), ("Size on disk", size)]
+                     ("Open branches", store.openBranches.count.formatted()), ("Size on disk", await Self.size(of: store.directory))]
             (tasks, routes, error) = (r[2], r[4], nil)
         } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
     }
 
-    private var size: String {
-        guard let dir = store.directory else { return "" }
+    /// Not on the main thread, as there may be many files.
+    nonisolated private static func size(of dir: URL?) async -> String {
+        guard let dir else { return "" }
         let files = FileManager.default.enumerator(at: dir, includingPropertiesForKeys: [.fileSizeKey])?.compactMap { $0 as? URL } ?? []
         return files.reduce(Int64(0)) { $0 + Int64((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }.formatted(.byteCount(style: .file))
     }

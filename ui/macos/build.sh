@@ -28,7 +28,7 @@ swift() {
 }
 
 mkdir -p build
-(cd ../.. && go build -trimpath -o ui/macos/build/aurex-cli ./cmd/aurex-cli)
+(cd ../.. && go build -trimpath -ldflags="-s -w" -o ui/macos/build/aurex-cli ./cmd/aurex-cli)
 
 if [ "${1:-}" = test ]; then
 	swift -o build/tests Core/*.swift Tests/main.swift

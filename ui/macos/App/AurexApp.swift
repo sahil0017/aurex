@@ -83,7 +83,7 @@ import UniformTypeIdentifiers
     }
     func applicationDidBecomeActive(_ n: Notification) {
         // Agents may have changed something meanwhile.
-        if let store { Task { await store.refresh() } }
+        if let store { Task { await store.refreshIfChanged() } }
     }
 }
 

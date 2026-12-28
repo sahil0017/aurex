@@ -85,6 +85,12 @@ enum Page: Hashable {
     /// How long the last statements for a page took, in milliseconds.
     private(set) var lastTime = 0.0
     private var pages: Connection?
+    /// For what takes long to work out, so that the pages do not wait for it.
+    private var background: Connection?
+    /// How long the last reload took, in seconds, and when it ended.
+    private var cost = 0.0, reloaded = Date.distantPast
+    /// A server that is stopping, which has the database until then.
+    private var stopping: Task<Void, Never>?
     private var server: Server?
     private var watcher: Task<Void, Never>?
     private var seen: [String] = []
@@ -107,6 +113,7 @@ enum Page: Hashable {
         if case .opening = phase { return }
         close()
         phase = .opening(dir.deletingPathExtension().lastPathComponent)
+        await stopping?.value
         do {
             if creating {
                 try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -127,6 +134,7 @@ enum Page: Hashable {
             watch()
             recent = Array(([dir] + recent.filter { $0.path != dir.path }).prefix(8))
             UserDefaults.standard.set(recent.map(\.path), forKey: "recent")
+            await loadReview()
         } catch {
             close()
             problem = error.localizedDescription
@@ -139,9 +147,14 @@ enum Page: Hashable {
         if phase == .open { remember() }
         if !quitting { UserDefaults.standard.removeObject(forKey: "last") }
         pages?.close()
+        background?.close()
         queries.values.forEach { $0.close() }
-        server?.stop()
-        (pages, server, directory) = (nil, nil, nil)
+        if let server {
+            // It may have much to save. Nothing waits for that here: the window would hang.
+            server.letGo()
+            if !quitting { stopping = Task.detached { server.stop() } }
+        }
+        (pages, background, server, directory, cost) = (nil, nil, nil, nil, 0)
         (branches, agents, collections, queries) = ([], [], [], [:])
         (tabs, preview, page, toast, drafts) = ([.overview], nil, .overview, nil, [])
         (stale, disputed, claim, trail, centre, asOf, form, searching) = ([], [], nil, [], nil, nil, nil, false)
@@ -274,9 +287,15 @@ enum Page: Hashable {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
                 guard let self, !Task.isCancelled else { return }
                 if self.phase == .open { self.remember() }
-                if self.phase == .open && self.fingerprint() != self.seen { await self.refresh() }
+                // Others may write all the time. Most of it is left for the user's own work.
+                let rest = min(max(self.cost * 10, NSApp.occlusionState.contains(.visible) ? 0 : 5), 30)
+                if self.reloaded.timeIntervalSinceNow < -rest { await self.refreshIfChanged() }
             }
         }
+    }
+
+    func refreshIfChanged() async {
+        if phase == .open && fingerprint() != seen { await refresh() }
     }
 
     // MARK: Moving around
@@ -323,7 +342,10 @@ enum Page: Hashable {
         do {
             let r = try await pages.exec(aql, args)
             if let e = r.error { throw Failure(message: e) }
-            (agent, branch, lastTime) = (r.agent, r.branch, r.milliseconds)
+            // Setting them redraws everything, even to what they were.
+            if r.agent != agent { agent = r.agent }
+            if r.branch != branch { branch = r.branch }
+            lastTime = r.milliseconds
             return r.results
         } catch let e as Failure where e.lostConnection {
             if self.pages === pages { phase = .lost(e.message) }
@@ -401,21 +423,38 @@ enum Page: Hashable {
         guard phase == .open else { return }
         // Noted first, so that a change made while loading is noticed afterwards.
         seen = fingerprint()
+        let start = Date()
         do { try await loadShared() } catch {
             if phase == .open { problem = error.localizedDescription }
         }
-        revision += 1
+        revision += 1 // the page need not wait for the rest
+        await loadReview()
+        reloaded = Date()
+        cost = reloaded.timeIntervalSince(start)
     }
 
     private func loadShared() async throws {
-        let r = try await readAll("INSPECT BRANCHES; INSPECT AGENTS; INSPECT COLLECTIONS; INSPECT CONFLICTS; RECALL * WHERE state = \"stale\" INCLUDE STALE LIMIT 200")
-        guard r.count == 5 else { return }
-        disputed = r[3].records.map(Claim.init)
-        stale = r[4].records.map(Claim.init)
+        let r = try await readAll("INSPECT BRANCHES; INSPECT AGENTS; INSPECT COLLECTIONS")
+        guard r.count == 3 else { return }
         branches = r[0].records.map(Branch.init)
         agents = r[1].records.map(Agent.init)
         collections = r[2].records.map(Collection.init)
         for case .collection(let name) in tabs where !collections.contains(where: { $0.name == name }) { close(tab: .collection(name)) }
+    }
+
+    /// Finds the claims that need review, for which every claim has to be looked at.
+    private func loadReview() async {
+        guard phase == .open, let dir = directory else { return }
+        if background == nil { background = (try? await Connection.open(dir))?.0 }
+        guard let c = background else { return }
+        guard let r = try? await c.exec(position + "; INSPECT CONFLICTS; RECALL * WHERE state = \"stale\" INCLUDE STALE LIMIT 200") else {
+            if background === c { background = nil } // to be tried again
+            return
+        }
+        guard dir == directory, r.error == nil, r.results.count == 4 else { return }
+        let d = r.results[2].records.map(Claim.init), s = r.results[3].records.map(Claim.init)
+        if d != disputed { disputed = d }
+        if s != stale { stale = s }
     }
 
     func use(branch: String) async { await move("USE BRANCH \(AQL.name(branch))") }
