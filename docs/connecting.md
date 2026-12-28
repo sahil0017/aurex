@@ -206,9 +206,19 @@ aurex-cli -db ./mydb -web localhost:7879 serve
 aurex-cli -db ./mydb -c 'CREATE TOKEN FOR user'      # in another terminal
 ```
 
-Open <http://localhost:7879> and paste the token. The page runs AQL and SQL, shows tables and
-claims, and settles contradictions and stale claims. The Docker image serves it
-[as well](#in-docker).
+Open <http://localhost:7879> and paste the token. The Docker image serves the page
+[as well](#in-docker). It works like other database tools:
+
+- **The tree at the left** has tables with their columns, views, knowledge and the server. What you
+  open gets a tab.
+- **In a table,** double-click a cell to change it, and add or delete rows. Nothing is saved until
+  you press **Save**, which saves everything together or nothing. **Structure** adds and removes
+  columns and indexes.
+- **In a query,** ⌘↩ or Ctrl+↩ runs AQL or SQL. Results sort by a click on a heading, and can be
+  exported as CSV or JSON.
+- **Under Knowledge** you can see why a claim is believed, and settle what is disputed or stale.
+
+What to know about it:
 
 - **You can do what the token's agent can do.** For someone who should only look, register an
   agent and [limit it](aql.md#access).

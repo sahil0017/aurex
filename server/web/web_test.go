@@ -258,7 +258,7 @@ func TestStrangers(t *testing.T) {
 	if code, _ := p.post("/api/login", map[string]string{"Token": strings.Repeat("x", maxLogin)}); code != 413 {
 		t.Error("a long login gave", code)
 	}
-	for _, f := range []string{"/", "/app.js", "/app.css", "/icon.svg"} {
+	for _, f := range []string{"/", "/app.js", "/core.js", "/parts.js", "/editor.js", "/grid.js", "/app.css", "/icon.svg"} {
 		r, err := http.Get("http://" + s.Addr().String() + f)
 		if err != nil {
 			t.Fatal(err)

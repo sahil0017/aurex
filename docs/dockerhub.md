@@ -59,8 +59,8 @@ Make a token, open <http://localhost:7879> and paste it there:
 docker exec mydb aurex-cli -db /data -c 'CREATE TOKEN FOR user'
 ```
 
-Run AQL and SQL, look through tables, see why a claim is believed, and settle what is disputed or
-stale. The page works only in a browser on the same computer, so keep the `127.0.0.1` in
+Run AQL and SQL, edit tables, see why a claim is believed, and settle what is disputed or stale.
+The page works only in a browser on the same computer, so keep the `127.0.0.1` in
 `-p 127.0.0.1:7879:7879`. Port taken? Use another, such as `-p 127.0.0.1:8080:7879`.
 
 ## Inside AUREX
