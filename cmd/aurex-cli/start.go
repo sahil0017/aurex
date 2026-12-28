@@ -17,7 +17,7 @@ import (
 const (
 	exitInUse   = 3                // how a server says that another process has the database
 	defaultIdle = time.Minute      // for a server started in the background
-	inUsePeriod = 30 * time.Second // to wait for that process to share it, or to finish
+	inUsePeriod = 30 * time.Second // to wait for that process to share it, or to finish, before giving up
 )
 
 // inUse is the error when another process has the database open.
@@ -25,18 +25,21 @@ type inUse struct{ error }
 
 func (e inUse) Unwrap() error { return e.error }
 
+// errStopped means that a server started, and stopped as nobody had connected to it yet.
+var errStopped = errors.New("the server stopped before it was used")
+
 // connect starts a session on the server for the database, starting one in the background if
 // there is none. Any number of processes may do this at once: the lock on the database lets
 // one server have it, and the others find that one.
 func (o options) connect(agent string, locked bool) (*local.Client, error) {
-	var begun time.Time // when the database was first found in use
+	var begun time.Time // when this first had to try again
 	for {
 		k, err := local.DialTenant(o.dir, o.tenant, agent, locked)
 		if !errors.Is(err, local.ErrNoServer) {
 			return k, err
 		}
 		k, err = o.start(agent, locked)
-		if !errors.As(err, new(inUse)) {
+		if !errors.As(err, new(inUse)) && !errors.Is(err, errStopped) {
 			return k, err
 		}
 		if begun.IsZero() {
@@ -81,6 +84,9 @@ func (o options) start(agent string, locked bool) (*local.Client, error) {
 		select {
 		case <-time.After(5 * time.Millisecond): // it may take long to recover a large database
 		case <-ended:
+			if cmd.ProcessState.Success() {
+				return nil, errStopped
+			}
 			b, err := io.ReadAll(io.NewSectionReader(out, 0, 64<<10))
 			if err != nil {
 				return nil, err

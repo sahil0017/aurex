@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/sahil0017/aurex"
+	"github.com/sahil0017/aurex/core/vfs"
 	"github.com/sahil0017/aurex/server/local"
 )
 
@@ -46,12 +47,19 @@ func folder(t *testing.T) string {
 	return filepath.Join(dir, "db")
 }
 
-// gone waits until the server has stopped.
+// gone waits until the server has stopped, and has closed the database after its socket.
 func gone(t *testing.T, db string) {
 	t.Helper()
 	for range 1000 {
 		if _, err := os.Stat(local.Path(db)); errors.Is(err, os.ErrNotExist) {
-			return
+			l, err := vfs.OS{}.Lock(filepath.Join(db, "LOCK"))
+			if err == nil {
+				l.Close()
+				return
+			}
+			if errors.Is(err, os.ErrNotExist) { // there never was a database
+				return
+			}
 		}
 		time.Sleep(10 * time.Millisecond)
 	}

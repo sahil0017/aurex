@@ -469,8 +469,11 @@ with aurex.connect("/data") as db:
     big = db.rows("FIND id, total IN orders WHERE total > $1", 300)   # list of dicts
 ```
 
-Pass values as `$1` parameters, and never join them into the text. For Go and other languages,
-see [Using AUREX in your projects](https://github.com/sahil0017/aurex/blob/main/docs/connecting.md).
+Pass values as `$1` parameters, and never join them into the text.
+
+In any other language, run `docker exec -i mydb aurex-cli -db /data pipe`, which takes and gives
+lines of JSON. For examples, and for Go, see
+[Using AUREX in your projects](https://github.com/sahil0017/aurex/blob/main/docs/connecting.md).
 
 - Your app must run as root or user id 1000.
 - Use a named volume, as above. A folder on a Mac does not work.
@@ -558,6 +561,9 @@ docker start mydb
 **Upgrading from 0.3.0 or earlier:** make a backup first. Once version 0.4.1 has opened a
 database, earlier ones refuse it. Run `compact` afterwards to make an older database smaller.
 
+**Version 0.8.0** adds `pipe`. New addresses name the agent, and need clients of this version.
+Earlier addresses still work. 0.7.2 can open the same databases.
+
 **Version 0.7.2** loads embeddings when it starts, and prepares `NEAR … APPROXIMATE` in the
 background, so the first search after a restart no longer waits for that. It uses the memory for
 embeddings from the start. 0.7.1 can open the same databases.
@@ -595,7 +601,7 @@ two causes needs a database bigger than its cache, 32 MB; the second does not. 0
 
 ## Tags and links
 
-`latest`, and one tag for each version, such as `0.7.2`, for `amd64` and `arm64`. The same images
+`latest`, and one tag for each version, such as `0.8.0`, for `amd64` and `arm64`. The same images
 are at `ghcr.io/sahil0017/aurex`.
 
 [Source](https://github.com/sahil0017/aurex) ·
