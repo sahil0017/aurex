@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	osexec "os/exec"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sahil0017/aurex"
 	"github.com/sahil0017/aurex/server/local"
 )
 
@@ -227,6 +229,91 @@ if (!said.includes("go install")) throw new Error(said);
 			}
 			cmd := osexec.Command(c.program, args...)
 			cmd.Env = append(os.Environ(), "AUREX_CLI="+script)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("%v: %s", err, out)
+			}
+		})
+	}
+}
+
+// The Python and Node clients take an address, AUREX_URL, or the parts of an address.
+func TestClientsLogIn(t *testing.T) {
+	clients, err := filepath.Abs("../../clients")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := folder(t)
+	as, err := pipe(t, db, `{"AQL":"REGISTER AGENT \"a b@c:d\"; REGISTER AGENT bot; CREATE TOKEN FOR \"a b@c:d\""}`)
+	if err != nil || as[0].Error != "" {
+		t.Fatal(as, err)
+	}
+	row := as[0].Results[2].Rows[0]
+	gone(t, db)
+	server := command("-db", db, "-listen", "127.0.0.1:0", "serve")
+	said, err := server.StderrPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := server.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { server.Process.Signal(os.Interrupt); server.Wait() }()
+	b := make([]byte, 200)
+	n, err := said.Read(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at, _, _ := strings.Cut(strings.TrimPrefix(string(b[:n]), "listening on "), ";")
+	go io.Copy(io.Discard, said)
+	address := strings.Replace(row[1].(string), "localhost:"+aurex.DefaultPort, at, 1)
+	for _, c := range []struct{ program, flag, code string }{
+		{"python3", "-c", `
+import os, sys
+sys.path.insert(0, sys.argv[1] + "/python")
+sys.dont_write_bytecode = True
+import aurex
+url, token = os.environ["AUREX_URL"], sys.argv[2]
+host, port = url.split("@")[1].split("?")[0].split(":")
+part = dict(host=host, port=int(port), user="a b@c:d", token=token, cert=url.split("cert=")[1])
+old = "aurex://" + token + "@" + url.split("@")[1]
+for db in aurex.connect(), aurex.connect(url), aurex.connect(old), aurex.connect(**part):
+    with db: db.execute("RECALL *")
+try: aurex.connect(**{**part, "user": "bot"})
+except aurex.AurexError as e: assert "login refused" in str(e), e
+else: raise SystemExit("connected as another")
+for bad in "aurex://bot:@" + url.split("@")[1], "aurex://" + url.split("@")[1]:
+    try: aurex.connect(bad)
+    except ValueError as e: assert "looks like" in str(e), e
+    else: raise SystemExit("connected without a token")
+`},
+		{"node", "--input-type=module", `
+const [clients, token] = process.argv.slice(-2);
+const { connect } = await import(clients + "/node/aurex.mjs");
+const url = process.env.AUREX_URL;
+const rest = url.split("@")[1];
+const [host, port] = rest.split("?")[0].split(":");
+const part = { host, port: Number(port), user: "a b@c:d", token, cert: url.split("cert=")[1] };
+for (const where of [undefined, url, "aurex://" + token + "@" + rest, part]) {
+  const db = await connect(where);
+  await db.execute("RECALL *");
+  db.close();
+}
+for (const [where, want] of [[{ ...part, user: "bot" }, "login refused"], ["aurex://bot:@" + rest, "looks like"], ["aurex://" + rest, "looks like"]]) {
+  const said = await connect(where).then(() => "connected", (err) => err.message);
+  if (!said.includes(want)) throw new Error(said);
+}
+`},
+	} {
+		t.Run(c.program, func(t *testing.T) {
+			if _, err := osexec.LookPath(c.program); err != nil {
+				t.Skip(err)
+			}
+			args := []string{c.flag, c.code, clients, row[0].(string)}
+			if c.program == "node" {
+				args = []string{c.flag, "-e", c.code, "--", clients, row[0].(string)}
+			}
+			cmd := osexec.Command(c.program, args...)
+			cmd.Env = append(os.Environ(), "AUREX_URL="+address)
 			if out, err := cmd.CombinedOutput(); err != nil {
 				t.Fatalf("%v: %s", err, out)
 			}

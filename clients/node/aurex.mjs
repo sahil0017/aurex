@@ -7,9 +7,11 @@
 // Needs the aurex-cli command, and no other packages. If no server is running for the database,
 // this starts one, which stops when nothing has used it for a minute. AUREX_CLI can say where the
 // command is. For a server elsewhere, which needs no command here, use the address that CREATE
-// TOKEN gives in place of the path:
+// TOKEN gives in place of the path, set AUREX_URL to it, or give its parts:
 //
-//   await connect(process.env.AUREX_URL)   // aurex://TOKEN@host:7878?cert=FINGERPRINT
+//   await connect("aurex://AGENT:TOKEN@host:7878?cert=FINGERPRINT")
+//   await connect()   // uses AUREX_URL
+//   await connect({ host: "host", user: "AGENT", token: "TOKEN", cert: "FINGERPRINT" })
 //
 // Whole numbers beyond Number.MAX_SAFE_INTEGER lose precision in JavaScript.
 import { spawn } from "node:child_process";
@@ -91,23 +93,33 @@ class Connection {
   }
 }
 
-/** Connects to a server on a network and returns the socket and the token. */
-async function dial(address) {
+/** Splits an address into what dial takes. */
+function parts(address) {
   const url = new URL(address);
-  const cert = (url.searchParams.get("cert") ?? "").toLowerCase();
-  if (!url.username || !url.hostname || cert.length !== 64)
-    throw new Error("an address looks like aurex://TOKEN@host:7878?cert=FINGERPRINT");
+  const cert = url.searchParams.get("cert") ?? "";
+  let user = decodeURIComponent(url.username);
+  let token = decodeURIComponent(url.password);
+  // An address from an earlier version has only the token.
+  if (!token && !address.slice(0, address.indexOf("@")).includes(":", "aurex://".length)) [user, token] = ["", user];
+  if (!token || !url.hostname || cert.length !== 64)
+    throw new Error("an address looks like aurex://AGENT:TOKEN@host:7878?cert=FINGERPRINT");
+  return { host: url.hostname.replace(/^\[|\]$/g, ""), port: Number(url.port || 7878), user, token, cert };
+}
+
+/** Connects to a server on a network and returns the socket and the login. */
+async function dial({ host, port = 7878, user = "", token, cert }) {
+  if (!host || !token || !cert)
+    throw new Error("a server on a network needs host, token and cert, which CREATE TOKEN gives in its address");
   // The certificate is not signed by an authority. It must be exactly the one expected.
-  const host = url.hostname.replace(/^\[|\]$/g, "");
-  const socket = tls.connect({ host, port: Number(url.port || 7878), rejectUnauthorized: false, minVersion: "TLSv1.3" });
+  const socket = tls.connect({ host, port, rejectUnauthorized: false, minVersion: "TLSv1.3" });
   socket.setTimeout(10_000, () => socket.destroy(new Error("timed out connecting to AUREX")));
   await new Promise((resolve, reject) => socket.once("secureConnect", resolve).once("error", reject));
   socket.setTimeout(0);
-  if (socket.getPeerCertificate().fingerprint256?.replaceAll(":", "").toLowerCase() !== cert) {
+  if (socket.getPeerCertificate().fingerprint256?.replaceAll(":", "").toLowerCase() !== cert.toLowerCase()) {
     socket.destroy();
     throw new Error("this is not the expected server: its certificate has another fingerprint");
   }
-  return { socket, hello: { Token: decodeURIComponent(url.username) } };
+  return { socket, hello: { Agent: user, Token: token } };
 }
 
 /** Starts a server for the database in the background, unless there is one. */
@@ -142,10 +154,14 @@ async function begin(socket, hello) {
   return db;
 }
 
-/** Connects to a database folder, or to an aurex:// address, whose token decides the agent. */
-export async function connect(where, { agent = "user", locked = false } = {}) {
-  if (where.startsWith("aurex://")) {
-    const { socket, hello } = await dial(where);
+/**
+ * Connects to a database folder, or to an aurex:// address or its parts, whose token decides the
+ * agent. Without either, uses AUREX_URL.
+ */
+export async function connect(where = process.env.AUREX_URL, { agent = "user", locked = false } = {}) {
+  if (!where) throw new Error("give the folder or address of a database, or set AUREX_URL");
+  if (typeof where === "object" || where.startsWith("aurex://")) {
+    const { socket, hello } = await dial(typeof where === "object" ? where : parts(where));
     return begin(socket, hello);
   }
   for (let attempt = 1; ; attempt++) {

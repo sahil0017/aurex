@@ -149,15 +149,22 @@ Then, on the server's computer, make a token for each project:
 aurex-cli -db ./mydb -c 'REGISTER AGENT shop; CREATE TOKEN FOR shop'
 ```
 
-This gives an address such as `aurex://aurex_...@localhost:7878?cert=...`. Replace
-`localhost` by the server's name, and use it wherever a folder is expected:
+This gives an address with everything that is needed to connect:
+
+```
+aurex://shop:aurex_...@localhost:7878?cert=...
+        agent  token   server         proves that it is your server
+```
+
+Replace `localhost` by the server's name, and use the address wherever a folder is expected.
+Or keep it in `AUREX_URL`, where the clients find it:
 
 ```python
-db = aurex.connect(os.environ["AUREX_URL"])
+db = aurex.connect()
 ```
 
 ```js
-const db = await connect(process.env.AUREX_URL);
+const db = await connect();
 ```
 
 ```go
@@ -169,6 +176,19 @@ export AUREX_URL='aurex://...'
 aurex-cli -c 'RECALL *'      # or a shell, or mcp for an AI agent
 ```
 
+If your settings are kept separately, Python and Node take the parts instead:
+
+```python
+db = aurex.connect(host="db.example.com", user="shop", token=token, cert=cert)
+```
+
+```js
+const db = await connect({ host: "db.example.com", user: "shop", token, cert });
+```
+
+- **The agent and the token must belong together**, or the login is refused. Addresses from
+  before 0.8, with only the token, still work. Copies of the Python and Node clients from before
+  then cannot read the new ones, so copy the files again.
 - **The address is a password.** It contains the token, so keep it out of your code. It is
   shown only once. `REVOKE TOKENS FOR shop` cancels it.
 - **A session can act only as the token's agent.** Register it as `SANDBOXED` to let it
@@ -177,7 +197,7 @@ aurex-cli -c 'RECALL *'      # or a shell, or mcp for an AI agent
 - Keep the port off the open internet. See [Security](../SECURITY.md).
 
 In another language, use [`pipe`](#any-other-language). To do without it, connect with TLS 1.3, check that the SHA-256 of the server's
-certificate is `cert`, and send `{"Token":"..."}` as the first line. The rest is the same.
+certificate is `cert`, and send `{"Agent":"shop","Token":"..."}` as the first line. The rest is the same.
 
 ## In a browser
 

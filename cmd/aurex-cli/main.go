@@ -289,7 +289,7 @@ func serve(db *aurex.DB, dir, listen, page string, attached bool, idle time.Dura
 		if err != nil {
 			return errors.Join(err, srv.Close())
 		}
-		fmt.Fprintf(os.Stderr, "listening on %s; clients log in with aurex://TOKEN@HOST:%d?cert=%s\n", at, at.(*net.TCPAddr).Port, fingerprint)
+		fmt.Fprintf(os.Stderr, "listening on %s; clients log in with aurex://AGENT:TOKEN@HOST:%d?cert=%s\n", at, at.(*net.TCPAddr).Port, fingerprint)
 	}
 	served := make(chan error, 2)
 	closeWeb := func() error { return nil }

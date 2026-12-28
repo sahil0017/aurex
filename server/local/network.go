@@ -95,16 +95,20 @@ func (c patient) Write(b []byte) (int, error) {
 func IsAddress(s string) bool { return strings.HasPrefix(s, "aurex://") }
 
 // DialNetwork starts a session on a server elsewhere, at an address such as
-// aurex://TOKEN@host:7878?cert=FINGERPRINT, which CREATE TOKEN gives. The session is
-// locked to the token's agent.
+// aurex://AGENT:TOKEN@host:7878?cert=FINGERPRINT, which CREATE TOKEN gives. The session is
+// locked to the token's agent. An address without the agent, as earlier versions gave, works too.
 func DialNetwork(address string) (*Client, error) {
 	u, err := url.Parse(address)
 	if err != nil {
 		return nil, errors.New("malformed address") // the error would show the token
 	}
+	h := hello{Token: u.User.Username()}
+	if token, ok := u.User.Password(); ok {
+		h = hello{Agent: h.Token, Token: token} // the server checks that they belong together
+	}
 	want, err := hex.DecodeString(u.Query().Get("cert"))
-	if u.Scheme != "aurex" || u.User.Username() == "" || u.Hostname() == "" || err != nil || len(want) != sha256.Size {
-		return nil, errors.New("an address looks like aurex://TOKEN@host:7878?cert=FINGERPRINT")
+	if u.Scheme != "aurex" || h.Token == "" || u.Hostname() == "" || err != nil || len(want) != sha256.Size {
+		return nil, errors.New("an address looks like aurex://AGENT:TOKEN@host:7878?cert=FINGERPRINT")
 	}
 	port := u.Port()
 	if port == "" {
@@ -125,5 +129,5 @@ func DialNetwork(address string) (*Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("connect to %s: %w", u.Host, err)
 	}
-	return newClient(c, hello{Token: u.User.Username()})
+	return newClient(c, h)
 }

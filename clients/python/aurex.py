@@ -6,9 +6,11 @@
 Needs the aurex-cli command, and no other packages. If no server is running for the database,
 this starts one, which stops when nothing has used it for a minute. AUREX_CLI can say where the
 command is. For a server elsewhere, which needs no command here, use the address that CREATE
-TOKEN gives in place of the path:
+TOKEN gives in place of the path, set AUREX_URL to it, or give its parts:
 
-    aurex.connect(os.environ["AUREX_URL"])   # aurex://TOKEN@host:7878?cert=FINGERPRINT
+    aurex.connect("aurex://AGENT:TOKEN@host:7878?cert=FINGERPRINT")
+    aurex.connect()   # uses AUREX_URL
+    aurex.connect(host="host", user="AGENT", token="TOKEN", cert="FINGERPRINT")
 """
 import hashlib
 import json
@@ -28,28 +30,38 @@ class AurexError(Exception):
         self.results = list(results)
 
 
-def _dial(address):
-    """Connects to a server on a network and returns the socket and the token."""
+def _parts(address):
+    """Splits an address into the arguments of _dial."""
     url = urllib.parse.urlsplit(address)
-    cert = urllib.parse.parse_qs(url.query).get("cert", [""])[0].lower()
-    if not url.username or not url.hostname or len(cert) != 64:
-        raise ValueError("an address looks like aurex://TOKEN@host:7878?cert=FINGERPRINT")
+    user, token = urllib.parse.unquote(url.username or ""), urllib.parse.unquote(url.password or "")
+    if url.password is None:  # an address from an earlier version has only the token
+        user, token = None, user
+    cert = urllib.parse.parse_qs(url.query).get("cert", [""])[0]
+    if not token or not url.hostname or len(cert) != 64:
+        raise ValueError("an address looks like aurex://AGENT:TOKEN@host:7878?cert=FINGERPRINT")
+    return url.hostname, url.port or 7878, user, token, cert
+
+
+def _dial(host, port, user, token, cert):
+    """Connects to a server on a network and returns the socket and the login."""
+    if not token or not cert:
+        raise ValueError("a server on a network needs host, token and cert, which CREATE TOKEN gives in its address")
     # The certificate is not signed by an authority. It must be exactly the one expected.
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.minimum_version = ssl.TLSVersion.TLSv1_3
     context.check_hostname = False
     context.verify_mode = ssl.CERT_NONE
-    plain = socket.create_connection((url.hostname, url.port or 7878), timeout=10)
+    plain = socket.create_connection((host, port), timeout=10)
     try:
-        sock = context.wrap_socket(plain, server_hostname=url.hostname)
+        sock = context.wrap_socket(plain, server_hostname=host)
     except BaseException:
         plain.close()
         raise
-    if hashlib.sha256(sock.getpeercert(True)).hexdigest() != cert:
+    if hashlib.sha256(sock.getpeercert(True)).hexdigest() != cert.lower():
         sock.close()
         raise ConnectionError("this is not the expected server: its certificate has another fingerprint")
     sock.settimeout(None)
-    return sock, url.username
+    return sock, {"Agent": user or "", "Token": token}
 
 
 def _start(path):
@@ -71,12 +83,22 @@ def _start(path):
 class Connection:
     """One session. Threads take turns; use one connection each for transactions."""
 
-    def __init__(self, path, agent="user", locked=False):
+    def __init__(self, path=None, agent="user", locked=False, *, host=None, port=7878, user=None, token=None, cert=None):
         self._lock = threading.Lock()
+        if host:
+            if path is not None:
+                raise TypeError("give either a path or address, or a host")
+            self._begin(*_dial(host, port, user, token, cert))
+            return
+        if user or token or cert:
+            raise TypeError("user, token and cert need a host")
+        if path is None:
+            path = os.environ.get("AUREX_URL")
+            if not path:
+                raise ValueError("give the folder or address of a database, or set AUREX_URL")
         path = os.fspath(path)
         if path.startswith("aurex://"):  # the token decides the agent
-            sock, token = _dial(path)
-            self._begin(sock, {"Token": token})
+            self._begin(*_dial(*_parts(path)))
             return
         for attempt in range(5):
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

@@ -309,6 +309,10 @@ fingerprint. This needs no domain, certificate authority or renewal, and there i
 connect without encryption by mistake. The certificate is stored in the database, so a
 restored backup is recognised. Tokens are random, so a plain hash of them is safe to store.
 
+The address reads like a user name and password, but the password is always a token that AUREX
+made. One that a person chose could be guessed over the network, and would need a slow hash and a
+limit on attempts. The token alone says who it is for; the name is there for people, and is checked.
+
 Only the socket can manage tokens and limits. A stolen token therefore cannot make others.
 
 **Cost:** clients must check the fingerprint themselves, and ordinary certificates cannot

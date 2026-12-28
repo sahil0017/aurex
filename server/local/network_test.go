@@ -79,14 +79,27 @@ func TestNetwork(t *testing.T) {
 	_, err = b.Exec(`REMEMBER x.y = 1`)
 	wantErr(t, err, "sandboxed")
 
-	token := app[len("aurex://"):strings.Index(app, "@")]
+	token := app[len("aurex://app:"):strings.Index(app, "@")]
+	old, err := DialNetwork(strings.Replace(app, "app:", "", 1)) // as earlier versions gave it
+	if err != nil || old.Agent() != "app" {
+		t.Fatal(err)
+	}
+	old.Close()
+	do(t, owner, `REGISTER AGENT "a b@c:d/é"`)
+	odd, err := DialNetwork(address(`"a b@c:d/é"`))
+	if err != nil || odd.Agent() != "a b@c:d/é" {
+		t.Fatal(err)
+	}
+	odd.Close()
 	cert := app[strings.Index(app, "cert=")+5:]
 	for bad, want := range map[string]string{
 		strings.Replace(app, token, token[:len(token)-2]+"zz", 1): "login refused",
 		strings.Replace(app, cert, strings.Repeat("0", 64), 1):    "not the expected server",
 		strings.Replace(app, "?cert="+cert, "", 1):                "looks like",
-		"aurex://" + at: "looks like",
-		"aurex://%zz":   "malformed",
+		strings.Replace(app, "app:", "bot:", 1):                   "login refused", // the token of another agent
+		strings.Replace(app, token, "", 1):                        "looks like",
+		"aurex://" + at:                                           "looks like",
+		"aurex://%zz":                                             "malformed",
 	} {
 		if _, err := DialNetwork(bad); err == nil || !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), token[:20]) {
 			t.Fatalf("got %v, want %q without the token", err, want)

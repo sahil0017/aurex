@@ -127,11 +127,12 @@ func TestPage(t *testing.T) {
 	if code, g := a.post("/api/run", map[string]string{"AQL": "RECALL *"}); code != 401 || g.Results != nil {
 		t.Fatal("ran without a login:", code, g)
 	}
-	for _, bad := range []string{"", "x", token + "x", "aurex://@localhost"} {
+	for _, bad := range []string{"", "x", token + "x", "aurex://@localhost", strings.Replace(address, "user:", "other:", 1)} {
 		if code, g := a.post("/api/login", map[string]string{"Token": bad}); code != 401 || g.Key != "" {
 			t.Fatalf("%q logged in", bad)
 		}
 	}
+	a.login(strings.Replace(address, "user:", "", 1)) // as earlier versions gave it
 	a.login(address)
 	g := a.run(`CREATE TABLE t (id INT PRIMARY KEY, n TEXT); INSERT INTO t (id, n) VALUES (9007199254740993, $1), (2, 'x'); SELECT * FROM t`, "it's")
 	if g.Error != "" || len(g.Results) != 3 || g.Results[2].Rows[1][0] != "9007199254740993" || g.Results[2].Rows[1][1] != "it's" || g.Results[2].Rows[0][0] != 2.0 {

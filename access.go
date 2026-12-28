@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"net/url"
 	"sync"
 	"time"
 
@@ -127,7 +128,11 @@ func (s *Session) access(tx *engine.Tx, st aql.Statement, now time.Time) (*Resul
 			return nil, err
 		}
 		r := &Result{Columns: []string{"token", "address"}, Message: "created a token for " + aql.Name(st.Agent)}
-		r.row(secret, "aurex://"+secret+"@localhost:"+DefaultPort+"?cert="+id.fingerprint())
+		address := url.URL{
+			Scheme: "aurex", User: url.UserPassword(st.Agent, secret),
+			Host: "localhost:" + DefaultPort, RawQuery: "cert=" + id.fingerprint(),
+		}
+		r.row(secret, address.String())
 		r.note("this is shown only once; whoever has it can act as %s", aql.Name(st.Agent))
 		return r, nil
 	case aql.RevokeTokens:

@@ -220,11 +220,18 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	if !read(w, r, maxLogin, &q) {
 		return
 	}
-	token := strings.TrimSpace(q.Token)
+	name, token := "", strings.TrimSpace(q.Token)
 	if u, err := url.Parse(token); err == nil && u.Scheme == "aurex" { // the whole address
 		token = u.User.Username()
+		if after, ok := u.User.Password(); ok {
+			name, token = token, after
+		}
 	}
 	ses, err := s.db.Login(token)
+	if err == nil && name != "" && name != ses.Agent() {
+		ses.Close()
+		err = agent.ErrLogin
+	}
 	if err != nil {
 		refuse(w, http.StatusUnauthorized, err.Error())
 		return
