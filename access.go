@@ -276,19 +276,11 @@ type usage struct {
 
 // loadLimits puts into effect what was committed about agents and tenants.
 func (db *DB) loadLimits() error {
-	format, err := db.reload()
-	if err != nil {
-		return err
-	}
-	return db.eng.Require(format)
-}
-
-func (db *DB) reload() (format int, err error) {
 	// One at a time, so that nothing older replaces something newer.
 	db.loading.Lock()
 	defer db.loading.Unlock()
 	m := map[string]agent.Agent{}
-	err = db.eng.View(func(tx *engine.Tx) error {
+	err := db.eng.View(func(tx *engine.Tx) error {
 		as, err := agent.List(tx)
 		if err != nil {
 			return err
@@ -297,19 +289,6 @@ func (db *DB) reload() (format int, err error) {
 			if a.Restricted || a.Limits != (agent.Limits{}) {
 				m[a.Name] = a
 			}
-			if a.Restricted || a.Space > 0 {
-				format = 4 // since an earlier AUREX would let it do more
-			}
-		}
-		if on, err := agent.Queued(tx); err != nil {
-			return err
-		} else if on {
-			format = 4
-		}
-		if on, err := record.Later(tx); err != nil {
-			return err
-		} else if on {
-			format = 4
 		}
 		if db.of != nil {
 			return nil
@@ -318,15 +297,12 @@ func (db *DB) reload() (format int, err error) {
 		if err == nil {
 			db.tenants.update(ts)
 		}
-		if len(ts) > 0 {
-			format = 4 // since an earlier AUREX would not see them, and could not compact
-		}
 		return err
 	})
 	if err == nil {
 		db.rules.Store(&m)
 	}
-	return format, err
+	return err
 }
 
 // bound is what holds a session back: its agent's limits, or its tenant's.

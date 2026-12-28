@@ -96,13 +96,9 @@ func (v *Version) String() string {
 	return aql.Name(v.Subject) + "." + aql.Name(v.Attribute) + " " + op + " " + v.Value.String()
 }
 
-// getVersion reads one version, whose key may have been written by an earlier AUREX.
+// getVersion reads one version.
 func getVersion(tx *engine.Tx, id, branch string, seq uint64) (Version, bool, error) {
-	v, ok, err := kv.Get[Version](tx, kv.Claims, kv.VersionKey(id, branch, seq))
-	if ok || err != nil {
-		return v, ok, err
-	}
-	return kv.Get[Version](tx, kv.Claims, kv.Key(id, branch, kv.Seq(seq)))
+	return kv.Get[Version](tx, kv.Claims, kv.StoreKey(id, branch, seq))
 }
 
 // Writer changes knowledge on one branch as one agent.
@@ -161,7 +157,7 @@ func (w *Writer) write(v *Version, fresh bool) error {
 	if err != nil {
 		return err
 	}
-	key := kv.VersionKey(v.ID, v.Branch, v.Seq)
+	key := kv.StoreKey(v.ID, v.Branch, v.Seq)
 	if err := kv.PutLater(w.tx, kv.Claims, key, b); err != nil {
 		return err
 	}
@@ -172,8 +168,7 @@ func (w *Writer) write(v *Version, fresh bool) error {
 	if err := kv.PutLater(w.tx, kv.Headers, key, h); err != nil {
 		return err
 	}
-	// Not later, because every statement reads what is known about its subject.
-	if err := kv.PutBytes(w.tx, kv.BySubject, kv.Key(v.Subject, v.Attribute, v.ID), nil); err != nil {
+	if err := kv.PutSubject(w.tx, v.Subject, v.Attribute, v.ID); err != nil {
 		return err
 	}
 	list := func(coll string, key ...string) {
@@ -456,7 +451,7 @@ func (w *Writer) Revise(s aql.Revise) (*Assessment, error) {
 
 // rewrite replaces the version this statement has just written.
 func (w *Writer) rewrite(v *Version) error {
-	if err := kv.Put(w.tx, kv.Claims, kv.VersionKey(v.ID, v.Branch, v.Seq), v); err != nil {
+	if err := kv.Put(w.tx, kv.Claims, kv.StoreKey(v.ID, v.Branch, v.Seq), v); err != nil {
 		return err
 	}
 	w.reset()

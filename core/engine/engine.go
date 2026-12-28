@@ -39,13 +39,12 @@ const (
 	lockName  = "LOCK"
 	metaMagic = "AUREXDB\x00"
 	// Since format 2, entries of record indexes do not repeat the primary key. Since 3,
-	// relations are not JSON, and claims have no list of where they were made. Earlier
+	// relations are not JSON, and claims have no list of where they were made. Format 4 was for
+	// databases with permissions, tenants or triggers, which an earlier AUREX would ignore.
+	// Since 5, the keys of claims hold numbers, not text. Earlier
 	// formats are still read, and become the present one when opened, so that an earlier
 	// AUREX, which would misread it, refuses the database.
-	metaFormat = 3
-	// Newest is the latest format. Databases get it only from Require, when they begin to
-	// use what an earlier AUREX would ignore: since 4, permissions, space limits and tenants.
-	Newest = 4
+	metaFormat = 5
 
 	// Meta page fields.
 	metaVersion  = page.HeaderSize + 8
@@ -209,7 +208,7 @@ func (db *DB) upgrade() error {
 	if err != nil || le.Uint32(meta[metaVersion:]) >= metaFormat {
 		return err
 	}
-	return db.Require(metaFormat)
+	return db.require(metaFormat)
 }
 
 // Format is the version of the data format.
@@ -221,9 +220,9 @@ func (db *DB) Format() (int, error) {
 	return int(le.Uint32(meta[metaVersion:])), nil
 }
 
-// Require makes the format at least the one given, so that versions of AUREX that do not
+// require makes the format at least the one given, so that versions of AUREX that do not
 // know it refuse the database.
-func (db *DB) Require(format int) error {
+func (db *DB) require(format int) error {
 	if now, err := db.Format(); err != nil || now >= format {
 		return err
 	}
@@ -306,7 +305,7 @@ func readPageSize(f vfs.File) (int, error) {
 	if string(b[page.HeaderSize:][:8]) != metaMagic {
 		return 0, fmt.Errorf("%w: not an AUREX data file", ErrCorrupt)
 	}
-	if v := le.Uint32(b[metaVersion:]); v < 1 || v > Newest {
+	if v := le.Uint32(b[metaVersion:]); v < 1 || v > metaFormat {
 		return 0, fmt.Errorf("unsupported data format version %d", v)
 	}
 	size := int(le.Uint32(b[metaPageSize:]))

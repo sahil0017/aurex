@@ -8,6 +8,8 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+
+	"github.com/sahil0017/aurex/internal/kv"
 )
 
 // Embeddings in memory can be sorted into groups of similar ones, so that a search
@@ -210,6 +212,6 @@ func (e *Embeddings) Nearest(to []float32, look int) (found []Like, compared, of
 			}
 		}
 	}
-	slices.SortFunc(found, func(a, b Like) int { return cmp.Or(cmp.Compare(b.Like, a.Like), cmp.Compare(a.ID, b.ID)) })
+	slices.SortFunc(found, func(a, b Like) int { return cmp.Or(cmp.Compare(b.Like, a.Like), kv.CompareClaims(a.ID, b.ID)) })
 	return found, compared, len(all) + len(e.extra), true
 }

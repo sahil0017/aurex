@@ -187,17 +187,6 @@ func (r *rules) mentions(field string) (text string, ok bool) {
 	return text, ok
 }
 
-// Later reports whether any collection has something that an earlier AUREX would ignore.
-func Later(tx *engine.Tx) (bool, error) {
-	if vs, err := Views(tx); err != nil || len(vs) > 0 {
-		return len(vs) > 0, err
-	}
-	all, err := List(tx)
-	return slices.ContainsFunc(all, func(s Schema) bool {
-		return s.Checks != nil || s.Key != nil || s.Triggers != nil || slices.ContainsFunc(s.Fields, func(f aql.Field) bool { return f.Default != "" })
-	}), err
-}
-
 // InsertQuery adds records whose values are calculated, or found by a query.
 func InsertQuery(env Env, q aql.InsertQuery) (int, error) {
 	var rows [][]any

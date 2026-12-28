@@ -4,9 +4,9 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
-	"maps"
 	"math"
 	"slices"
+	"strings"
 
 	"github.com/sahil0017/aurex/core/index/btree"
 )
@@ -34,6 +34,22 @@ func appendNumber(b []byte, n uint64) []byte {
 	}
 	x[i-1] = byte(9 - i)
 	return append(b, x[i-1:]...)
+}
+
+// AppendNumber writes a number so that the bytes sort as the numbers do, starting with one
+// from 1 to 8, which says how many follow.
+func AppendNumber(b []byte, n uint64) []byte { return appendNumber(b, n) }
+
+// CutNumber reads a number from AppendNumber at the front of b, and returns what follows it.
+func CutNumber(b []byte) (n uint64, rest []byte, ok bool) {
+	if len(b) == 0 || int(b[0]) >= len(b) {
+		return 0, b, false
+	}
+	end := 1 + int(b[0])
+	if n, ok = parseNumber(b[:end]); !ok {
+		return 0, b, false
+	}
+	return n, b[end:], true
 }
 
 func parseNumber(b []byte) (uint64, bool) {
@@ -76,24 +92,42 @@ func (c *Collection) AddLater(list []byte, n uint64) error {
 	if err != nil {
 		return err
 	}
-	if l.lists == nil {
-		l.lists = map[string]*[]uint64{}
+	i, ok := l.lists[string(list)]
+	if !ok {
+		if l.lists == nil {
+			l.lists = map[string]int{}
+		}
+		i = len(l.names)
+		l.names = append(l.names, string(list))
+		l.lists[l.names[i]] = i
 	}
-	ns := l.lists[string(list)]
-	if ns == nil {
-		ns = new([]uint64)
-		l.lists[string(list)] = ns
-	}
-	*ns = append(*ns, n)
-	l.numbers++
+	l.adds = append(l.adds, addition{i, n})
 	return l.limit()
 }
 
 func (l *later) writeLists(t *btree.Tree) error {
 	var old []uint64
 	var key, val, was []byte
-	for _, name := range slices.Sorted(maps.Keys(l.lists)) {
-		add := *l.lists[name]
+	// Bring the numbers of each list together. They mostly arrive in order.
+	ends := make([]int, len(l.names)+1)
+	for _, a := range l.adds {
+		ends[a.list+1]++
+	}
+	for i := range l.names {
+		ends[i+1] += ends[i]
+	}
+	numbers, at := make([]uint64, len(l.adds)), slices.Clone(ends)
+	for _, a := range l.adds {
+		numbers[at[a.list]] = a.n
+		at[a.list]++
+	}
+	order := make([]int, len(l.names))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortFunc(order, func(a, b int) int { return strings.Compare(l.names[a], l.names[b]) })
+	for _, i := range order {
+		name, add := l.names[i], numbers[ends[i]:ends[i+1]:ends[i+1]]
 		slices.Sort(add)
 		add = slices.Compact(add)
 		block := func(k []byte) ([]byte, bool) {

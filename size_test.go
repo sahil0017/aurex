@@ -292,7 +292,7 @@ func TestCompactKeepsEverything(t *testing.T) {
 	for i := range 500 {
 		fmt.Fprintf(&fill, `INSERT INTO p {id: %d, name: "name %d"}; REMEMBER s%d.a HAS "thing %d";`, i*7919%500, i%50, i%20, i)
 	}
-	run(fill.String() + `BRANCH x; UPDATE p SET name = "x" WHERE id < 100; REMEMBER s1.b = 2`)
+	run(fill.String() + `CREATE TABLE gone (id INT PRIMARY KEY, t TEXT); INSERT INTO gone (id, t) VALUES (1, "` + strings.Repeat("x", 50000) + `"); DROP TABLE gone; BRANCH x; UPDATE p SET name = "x" WHERE id < 100; REMEMBER s1.b = 2`)
 	all := `RECALL * INCLUDE ALL LIMIT 1000; FIND RECORDS IN p; FIND RECORDS IN p WHERE name = "name 7"; INSPECT BRANCHES; USE BRANCH x; RECALL s1; FIND RECORDS IN p WHERE name = "x"; INSPECT MERGE x`
 	want := run(all)
 	before, after, err := Compact("/db", o)

@@ -212,17 +212,11 @@ func TestQueueBegins(t *testing.T) {
 	}
 	db, s := open()
 	do(t, s, `ASSIGN TASK "old" TO user; RESUME t1; CHECKPOINT t1 STATE "1"; ASSIGN TASK "older" TO user; RESUME t2; COMPLETE t2; ASSIGN TASK "new" TO user`)
-	if f, _ := db.eng.Format(); f == 4 {
-		t.Fatal("plain tasks need format 4")
-	}
 	db.Close()
 	db, s = open()
 	defer db.Close()
 	if got := took(t, s); got != "new" {
 		t.Fatal(got)
-	}
-	if f, _ := db.eng.Format(); f != 4 {
-		t.Fatal("format is", f)
 	}
 	contains(t, "", do(t, s, `BEGIN CONCURRENT; ASSIGN TASK "c" TO ANYONE PRIORITY 3; NEXT TASK; COMMIT`), []string{"took t4", "committed"})
 	do(t, s, `BEGIN; ASSIGN TASK "d" TO ANYONE; NEXT TASK; ROLLBACK`)

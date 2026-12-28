@@ -155,7 +155,7 @@ func (v *View) ValidAt(t *time.Time) *View {
 // History returns every visible version of a claim, oldest first.
 func (v *View) History(id string) ([]*Version, error) {
 	var out []*Version
-	err := kv.Scan(v.tx, kv.Claims, id+"\x00", func(_ string, x Version) error {
+	err := kv.Scan(v.tx, kv.Claims, kv.ClaimKey(id), func(_ string, x Version) error {
 		for _, b := range v.chain {
 			if x.Branch == b.branch && x.Seq <= b.seq && (v.known == nil || !x.At.After(*v.known)) {
 				out = append(out, &x)
@@ -295,11 +295,7 @@ func contradicts(a, b *Version) bool {
 
 // about returns the ids of claims with a subject and, optionally, an attribute.
 func (v *View) about(subject, attribute string) ([]string, error) {
-	prefix := kv.Key(subject, "")
-	if attribute != "" {
-		prefix = kv.Key(subject, attribute, "")
-	}
-	return v.ids(kv.BySubject, prefix)
+	return kv.Subject(v.tx, subject, attribute)
 }
 
 func (v *View) ids(coll, prefix string) ([]string, error) {
@@ -375,8 +371,11 @@ func (w *Writer) assessNew(c *Version) (*Assessment, error) {
 		}
 		memo(w.tx, unchecked, true)
 	}
-	now := *c
-	a := &Assessment{Version: &now, State: Active, Confidence: c.Conf}
+	now := w.cache[c.ID] // a copy, as c may be changed and written again
+	if now == nil {
+		return w.Assess(c.ID)
+	}
+	a := &Assessment{Version: now, State: Active, Confidence: c.Conf}
 	return a, w.dispute(a)
 }
 
@@ -453,11 +452,11 @@ func (v *View) Trust(source string) (trust float64, right, wrong int, err error)
 func (v *View) all() ([]string, error) {
 	var out []string
 	err := kv.ScanKeys(v.tx, kv.Headers, "", func(k, _ []byte) error {
-		id := k[:max(0, bytes.IndexByte(k, 0))]
-		if n := len(out); n == 0 || out[n-1] != string(id) {
-			out = append(out, string(id))
+		id, _, _, err := kv.ParseStoreKey(k)
+		if n := len(out); n == 0 || out[n-1] != id {
+			out = append(out, id)
 		}
-		return nil
+		return err
 	})
 	return out, err
 }
@@ -469,11 +468,10 @@ type origin struct {
 }
 
 func (v *View) origin(id string) (o origin, ok bool, err error) {
-	err = kv.ScanKeys(v.tx, kv.Headers, kv.Key(id, ""), func(k, _ []byte) error {
-		branch, last, _ := strings.Cut(string(k[len(id)+1:]), "\x00")
-		seq, err := kv.VersionSeq(last)
+	err = kv.ScanKeys(v.tx, kv.Headers, kv.ClaimKey(id), func(k, _ []byte) error {
+		_, branch, seq, err := kv.ParseStoreKey(k)
 		if err != nil {
-			return fmt.Errorf("%w: claim header key", engine.ErrCorrupt)
+			return err
 		}
 		if !ok || seq < o.Seq {
 			o, ok = origin{branch, seq}, true

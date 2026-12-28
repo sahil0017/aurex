@@ -130,6 +130,6 @@ func (v *View) containing(query string) ([]string, error) {
 		}
 		out = append(out, ids...)
 	}
-	slices.Sort(out)
+	slices.SortFunc(out, kv.CompareClaims)
 	return slices.Compact(out), nil
 }

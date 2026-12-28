@@ -31,12 +31,13 @@ type Branch struct {
 	At           time.Time
 }
 
-// Init creates the main branch, the word index and claim headers if they are missing.
+// Init creates the main branch and the word index if they are missing, and gives the claims
+// of an earlier version their present keys.
 func Init(tx *engine.Tx, now time.Time) error {
-	if err := initWords(tx); err != nil {
+	if err := renumber(tx); err != nil {
 		return err
 	}
-	if err := initHeaders(tx); err != nil {
+	if err := initWords(tx); err != nil {
 		return err
 	}
 	_, ok, err := kv.Get[Branch](tx, kv.Branches, Main)
@@ -183,7 +184,7 @@ func newMerge(tx *engine.Tx, name string, now time.Time) (*merge, error) {
 	if err != nil {
 		return nil, err
 	}
-	slices.Sort(ids)
+	slices.SortFunc(ids, kv.CompareClaims)
 	ids = slices.Compact(ids)
 	for _, id := range ids {
 		s, t, o, err := m.versions(id)

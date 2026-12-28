@@ -43,9 +43,6 @@ func TestTenants(t *testing.T) {
 	db := open()
 	root := sessionOf(t, db, "user", false)
 	do(t, root, `CREATE TENANT acme; CREATE TENANT "Big Co"`)
-	if f, err := db.eng.Format(); err != nil || f != 4 {
-		t.Error("format", f, err)
-	}
 	fails(t, root, `CREATE TENANT acme`, "already exists")
 	fails(t, root, `USE TENANT nobody`, "does not exist")
 	fails(t, root, `BEGIN; USE TENANT acme`, "inside BEGIN")

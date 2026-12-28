@@ -435,16 +435,14 @@ func TestRecallMatchesFullRead(t *testing.T) {
 
 		// A database from before the index existed gets one when opened.
 		update(func(tx *engine.Tx) error {
-			for _, n := range []string{kv.Words, kv.Headers} {
-				if err := tx.DropCollection(n); err != nil {
-					return err
-				}
+			if err := tx.DropCollection(kv.Words); err != nil {
+				return err
 			}
 			c, err := tx.Collection(kv.Meta)
 			if err != nil {
 				return err
 			}
-			return errors.Join(c.Delete([]byte("words indexed")), c.Delete([]byte("headers written")))
+			return c.Delete([]byte("words indexed"))
 		})
 		update(setup)
 		compare()

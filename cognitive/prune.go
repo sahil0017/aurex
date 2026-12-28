@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"math"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/sahil0017/aurex/core/engine"
@@ -124,11 +123,9 @@ func Prune(tx *engine.Tx, at, now time.Time) (versions, claims int, err error) {
 		}
 	}
 	err = kv.ScanBytes(tx, kv.Headers, "", func(k string, b []byte) error {
-		this, rest, _ := strings.Cut(k, "\x00")
-		branch, last, ok := strings.Cut(rest, "\x00")
-		seq, bad := kv.VersionSeq(last)
-		if !ok || bad != nil {
-			return fmt.Errorf("%w: claim header key", engine.ErrCorrupt)
+		this, branch, seq, err := kv.ParseStoreKey([]byte(k))
+		if err != nil {
+			return err
 		}
 		h, err := parseHeader(b)
 		if err != nil {
@@ -158,14 +155,9 @@ func Prune(tx *engine.Tx, at, now time.Time) (versions, claims int, err error) {
 		if err := headers.Delete([]byte(k)); err != nil {
 			return 0, 0, err
 		}
-		err := stored.Delete([]byte(k))
-		if errors.Is(err, engine.ErrNotFound) { // written by an earlier AUREX
-			i := strings.LastIndexByte(k, 0) + 1
-			seq, _ := kv.VersionSeq(k[i:])
-			err = stored.Delete([]byte(k[:i] + kv.Seq(seq)))
-		}
-		if err != nil {
-			return 0, 0, fmt.Errorf("version %s: %w", aql.Name(strings.ReplaceAll(k, "\x00", " ")), err)
+		if err := stored.Delete([]byte(k)); err != nil {
+			id, branch, seq, _ := kv.ParseStoreKey([]byte(k))
+			return 0, 0, fmt.Errorf("version %d of %s on %s: %w", seq, id, aql.Name(branch), err)
 		}
 	}
 	err = router.DropVectors(tx, func(id string, text uint64) bool { return lost[id] && !used[content{id, text}] })

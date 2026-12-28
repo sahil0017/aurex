@@ -17,8 +17,15 @@ type later struct {
 	data []byte // keys and values, one after another
 	at   []pending
 
-	lists   map[string]*[]uint64 // numbers to add, by list
-	numbers int
+	lists map[string]int // position in names
+	names []string
+	adds  []addition
+}
+
+// addition is a number to add to a list.
+type addition struct {
+	list int
+	n    uint64
 }
 
 type pending struct {
@@ -73,7 +80,7 @@ func (c *Collection) waiting(key, val []byte, grow int) (*later, error) {
 
 // limit writes what waits if it has become too much.
 func (l *later) limit() error {
-	if len(l.at)+l.numbers < most {
+	if len(l.at)+len(l.adds) < most {
 		return nil
 	}
 	_, err := l.c.tree()

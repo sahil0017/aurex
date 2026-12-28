@@ -4,8 +4,6 @@ import (
 	"fmt"
 	"strings"
 	"testing"
-
-	"github.com/sahil0017/aurex/core/engine"
 )
 
 func TestPermissions(t *testing.T) {
@@ -115,9 +113,6 @@ func TestPermissions(t *testing.T) {
 	e.has(`GRANT READ ON secrets TO bot; DROP COLLECTION secrets; CREATE COLLECTION secrets WITH SCHEMA { id: INT PRIMARY KEY }`)
 	refused(`FIND RECORDS IN secrets`)
 
-	if f, _ := e.db.eng.Format(); f != engine.Newest {
-		t.Errorf("format %d, so an earlier version would open it and let bot do everything", f)
-	}
 	e.has(`GRANT ALL TO bot`, "do everything")
 	do(t, bot, `FIND RECORDS IN secrets; INSPECT DATABASE`)
 }
@@ -125,9 +120,6 @@ func TestPermissions(t *testing.T) {
 func TestSpaceLimit(t *testing.T) {
 	e := setup(t)
 	e.has(`CREATE COLLECTION c WITH SCHEMA { id: INT PRIMARY KEY, t: TEXT }; REGISTER AGENT bot; REGISTER AGENT free`)
-	if f, _ := e.db.eng.Format(); f == engine.Newest {
-		t.Error("the format is raised before anything needs it")
-	}
 	e.has(`LIMIT AGENT bot TO 1 MB, 1000000 STATEMENTS PER MINUTE`, "1 MB")
 	bot, free := e.session("bot", true), e.session("free", true)
 	big := strings.Repeat("x", 1000)

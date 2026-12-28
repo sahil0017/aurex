@@ -75,7 +75,7 @@ func (db *DB) compactInto(temp string) (int64, error) {
 	if err == nil {
 		var format int
 		if format, err = db.Format(); err == nil {
-			err = to.Require(format)
+			err = to.require(format)
 		}
 	}
 	return size, errors.Join(err, to.Close())

@@ -89,10 +89,13 @@ func ageStore(tx *engine.Tx) error {
 			drop[coll] = append(drop[coll], k)
 			b = slices.Clone(b)
 			if coll == kv.Claims || coll == kv.Headers {
-				p := strings.SplitN(k, "\x00", 3)
-				seq, err := kv.VersionSeq(p[2])
+				id, branch, seq, err := kv.ParseStoreKey([]byte(k))
 				if err != nil {
 					return err
+				}
+				old := kv.OldHeaders
+				if coll == kv.Claims {
+					old = kv.OldClaims
 				}
 				if coll == kv.Claims {
 					var v Version
@@ -103,11 +106,13 @@ func ageStore(tx *engine.Tx) error {
 						return err
 					}
 				}
-				add = append(add, entry{coll, kv.Key(p[0], p[1], kv.Seq(seq)), b})
+				add = append(add, entry{old, kv.Key(id, branch, kv.Seq(seq)), b})
 				return nil
 			}
 			if coll == kv.BySubject {
-				add = append(add, entry{coll, k, []byte("true")})
+				p := strings.SplitN(k, "\x00", 3)
+				n, _, _ := engine.CutNumber([]byte(p[2]))
+				add = append(add, entry{kv.OldBySubject, kv.Key(p[0], p[1], kv.ClaimID(n)), []byte("true")})
 				return nil
 			}
 			name := k[:strings.IndexByte(k, 0)+1]
@@ -129,6 +134,11 @@ func ageStore(tx *engine.Tx) error {
 			if err := c.Delete([]byte(k)); err != nil {
 				return err
 			}
+		}
+	}
+	for _, name := range []string{kv.OldClaims, kv.OldHeaders, kv.OldBySubject} {
+		if _, err := tx.CreateCollection(name); err != nil {
+			return err
 		}
 	}
 	for _, e := range add {
@@ -236,6 +246,9 @@ func TestEarlierStore(t *testing.T) {
 		change("b")
 		if aged == 1 {
 			update(ageStore)
+			for range 2 { // the second time there is nothing left to do
+				update(func(tx *engine.Tx) error { return errors.Join(kv.Init(tx), Init(tx, now)) })
+			}
 		}
 		ask()
 		change(Main)

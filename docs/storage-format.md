@@ -1,14 +1,27 @@
-# Storage format, version 3
+# Storage format, version 5
 
 Integers are little-endian. Checksums are CRC-32C. The format may change without a
 migration path until a first release.
 
 Since version 2, the entries of record indexes hold no value. Since version 3, a relation's
 value leaves out its ends and name, which are its key, and there is no list of where claims
-were first made, which their first versions show. Earlier versions are read, and marked as 3
-when they are opened, so that earlier programs, which would misread new entries, refuse them.
-Version 4 is the same, and is given to a database once it uses permissions, space limits,
-tenants, the task queue, views, triggers, `DEFAULT`, `CHECK` or a primary key of several fields, which earlier programs would ignore.
+were first made, which their first versions show. Version 4 was given to databases that used
+permissions, space limits, tenants, the task queue, views, triggers, `DEFAULT`, `CHECK` or a
+primary key of several fields. Since version 5, the keys of claims hold numbers instead of text.
+Earlier versions are read, and become version 5 when they are opened, so that earlier programs,
+which would misread them, refuse them.
+
+Claims are in three collections. A number in their keys is a byte from 1 to 8, then that many
+bytes, most significant first, so byte order is the order of the numbers.
+
+| Collection | Key | Value |
+|---|---|---|
+| `sys/versions` | The claim's number, then nothing for a version on `main` whose sequence number is the claim's own, as the first mostly is. Otherwise the branch (empty for `main`), NUL, and the sequence number in base 36 | The version |
+| `sys/heads` | The same | The version's header |
+| `sys/subjects` | Subject, NUL, attribute, NUL, the claim's number | Empty |
+
+Until version 4 these were `sys/claims`, `sys/headers` and `sys/bysubject`, with ids such as
+`k12` as text. Opening such a database moves them in one transaction.
 
 A primary key of several fields is their values one after the other: an `INT` in the short form,
 and others as text followed by a zero byte. So byte order is the order of the fields. Triggers
@@ -92,7 +105,7 @@ body less one slot.
 | Offset in page | Size | Field |
 |---|---|---|
 | 40 | 8 | `AUREXDB\0` |
-| 48 | 4 | Format version, 3 |
+| 48 | 4 | Format version, 5 |
 | 52 | 4 | Page size |
 | 56 | 8 | Pages allocated |
 | 64 | 8 | First free page, or 0 |

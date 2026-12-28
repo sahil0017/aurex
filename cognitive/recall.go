@@ -153,7 +153,7 @@ func (v *View) approximate(q aql.Recall, compare *comparison, start time.Time) (
 			for _, x := range part {
 				ids = append(ids, x.ID)
 			}
-			slices.Sort(ids)
+			slices.SortFunc(ids, kv.CompareClaims)
 			out, last, err := v.recall(q, compare, slices.Compact(ids), true, start)
 			if err != nil {
 				return nil, err
@@ -360,7 +360,7 @@ func (v *View) reach(q aql.Recall) (ids []string, listed bool, err error) {
 			return nil, false, err
 		}
 		ids = slices.DeleteFunc(ids, func(id string) bool {
-			_, ok := slices.BinarySearch(with, id)
+			_, ok := slices.BinarySearchFunc(with, id, kv.CompareClaims)
 			return !ok
 		})
 	case words:

@@ -4,6 +4,7 @@ package kv
 
 import (
 	"bytes"
+	"cmp"
 	"encoding"
 	"encoding/binary"
 	"encoding/json"
@@ -22,10 +23,10 @@ import (
 // System collections. Record collections use the "rec/" prefix instead.
 const (
 	Meta       = "sys/meta"
-	Claims     = "sys/claims"     // claim, branch, seq -> version
-	Headers    = "sys/headers"    // claim, branch, seq -> binary summary of the version
+	Claims     = "sys/versions"   // StoreKey -> version of a claim
+	Headers    = "sys/heads"      // StoreKey -> binary summary of the version
 	Origins    = "sys/origins"    // where each claim was first made, which only earlier versions kept
-	BySubject  = "sys/bysubject"  // subject, attribute, claim
+	BySubject  = "sys/subjects"   // subject, attribute, number of the claim; see PutSubject
 	Words      = "sys/words"      // word, claim
 	Dependents = "sys/dependents" // premise, claim
 	ByBranch   = "sys/bybranch"   // branch, claim
@@ -43,6 +44,13 @@ const (
 	Edges      = "sys/edges"
 	Vectors    = "sys/vectors"    // seq -> embedding of a claim's text
 	Unembedded = "sys/unembedded" // claim, branch, seq -> text that waits for an embedding
+)
+
+// Collections of earlier versions, whose keys held numbers as text.
+const (
+	OldClaims    = "sys/claims"    // VersionKey -> version
+	OldHeaders   = "sys/headers"   // VersionKey -> summary
+	OldBySubject = "sys/bysubject" // subject, attribute, claim
 )
 
 var system = []string{Meta, Claims, Headers, BySubject, Words, Dependents, ByBranch, Outcomes, Branches, Forks, Agents, Tasks, Actions, Events, Tokens, Schemas, Edges, Vectors, Unembedded}
@@ -84,8 +92,90 @@ func Seq(n uint64) string {
 
 func ParseSeq(s string) (uint64, error) { return strconv.ParseUint(s, 16, 64) }
 
-// VersionKey is the key of a claim's version, and of its header. Versions of a claim are
-// not in order of age.
+// ClaimKey starts the keys of a claim's versions, and of no other's. Claims are in order of
+// their numbers, so new ones go after all others, which is quick and leaves no page half full.
+func ClaimKey(id string) string {
+	if n, ok := ClaimNumber(id); ok {
+		return string(engine.AppendNumber(nil, n))
+	}
+	return id + "\x00" // never made, but may be asked for
+}
+
+// StoreKey is the key of a claim's version, and of its header. The first version of a claim
+// made on main mostly has the claim's number, and then its key is only that. Versions of a
+// claim are not in order of age.
+func StoreKey(id, branch string, seq uint64) string {
+	n, ok := ClaimNumber(id)
+	if branch == mainBranch {
+		if ok && n == seq {
+			return ClaimKey(id)
+		}
+		branch = ""
+	}
+	return ClaimKey(id) + branch + "\x00" + strconv.FormatUint(seq, 36)
+}
+
+const mainBranch = "main"
+
+// ParseStoreKey reverses StoreKey.
+func ParseStoreKey(k []byte) (id, branch string, seq uint64, err error) {
+	n, rest, ok := engine.CutNumber(k)
+	if ok {
+		id = ClaimID(n)
+		if len(rest) == 0 {
+			return id, mainBranch, n, nil
+		}
+	} else {
+		var name []byte
+		name, rest, _ = bytes.Cut(k, []byte{0})
+		id = string(name)
+	}
+	name, last, ok := bytes.Cut(rest, []byte{0})
+	if ok {
+		seq, err = strconv.ParseUint(string(last), 36, 64)
+	}
+	if !ok || err != nil {
+		return "", "", 0, fmt.Errorf("%w: key of a claim", engine.ErrCorrupt)
+	}
+	if branch = string(name); branch == "" {
+		branch = mainBranch
+	}
+	return id, branch, seq, nil
+}
+
+// SubjectKey is the key that lists a claim under its subject and attribute.
+func SubjectKey(subject, attribute, id string) string { return Key(subject, attribute, ClaimKey(id)) }
+
+// PutSubject lists a claim under its subject and attribute. It does not wait, because every
+// statement reads what is known about its subject.
+func PutSubject(tx *engine.Tx, subject, attribute, id string) error {
+	return PutBytes(tx, BySubject, SubjectKey(subject, attribute, id), nil)
+}
+
+// Subject returns the claims about a subject, and an attribute unless that is empty.
+func Subject(tx *engine.Tx, subject, attribute string) ([]string, error) {
+	prefix := Key(subject, "")
+	if attribute != "" {
+		prefix = Key(subject, attribute, "")
+	}
+	var out []string
+	err := ScanKeys(tx, BySubject, prefix, func(k, _ []byte) error {
+		k = k[len(prefix):]
+		if attribute == "" {
+			k = k[bytes.IndexByte(k, 0)+1:]
+		}
+		if n, _, ok := engine.CutNumber(k); ok {
+			out = append(out, ClaimID(n))
+		} else {
+			out = append(out, string(bytes.TrimSuffix(k, []byte{0})))
+		}
+		return nil
+	})
+	return out, err
+}
+
+// VersionKey is the key of a claim's version where it waits for an embedding, and was that
+// of the version itself.
 func VersionKey(id, branch string, seq uint64) string {
 	return Key(id, branch, strconv.FormatUint(seq, 36))
 }
@@ -220,6 +310,11 @@ func Added(tx *engine.Tx, coll, name string) ([]string, error) {
 
 // ClaimID names the claim made at a sequence number.
 func ClaimID(n uint64) string { return "k" + strconv.FormatUint(n, 10) }
+
+// CompareClaims puts claim ids in the order of their numbers, which is that of ClaimKey.
+func CompareClaims(a, b string) int {
+	return cmp.Or(cmp.Compare(len(a), len(b)), strings.Compare(a, b))
+}
 
 // ClaimNumber reverses ClaimID. It reports false for anything ClaimID never gives.
 func ClaimNumber(id string) (uint64, bool) {

@@ -6,9 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sahil0017/aurex/core/engine"
 	"github.com/sahil0017/aurex/query/aql"
-	"github.com/sahil0017/aurex/record"
 )
 
 func TestKeysOfSeveralFields(t *testing.T) {
@@ -47,9 +45,6 @@ func TestKeysOfSeveralFields(t *testing.T) {
 	e.has(`CREATE COLLECTION pair WITH SCHEMA { a: UUID, b: TIMESTAMP, c: INT, PRIMARY KEY (b, a) }; INSERT INTO pair { a: "6BA7B810-9DAD-11D1-80B4-00C04FD430C8", b: "2026-01-02", c: 1 };
 		REMEMBER p.q = 1 DERIVED FROM pair("2026-01-02", "6BA7B810-9dad-11d1-80b4-00c04fd430c8"); IMPACT pair("2026-01-02", "6ba7b810-9dad-11d1-80b4-00c04fd430c8")`, "p.q")
 	e.has(`INSPECT DATABASE`, "intact")
-	if f, _ := e.db.eng.Format(); f != 4 {
-		t.Error("an earlier AUREX would misread the keys")
-	}
 }
 
 // Queries on a key of several fields give what they do without it.
@@ -169,12 +164,6 @@ func TestTriggersMeetTheRest(t *testing.T) {
 	e.fails(`UPDATE total SET n = 0 WHERE id = 1`, "set each other off 32 times")
 	e.has(`CREATE OR REPLACE TRIGGER forever AFTER UPDATE ON total WHEN (NEW.n < 20) BEGIN UPDATE total SET n = n + 1 WHERE id = NEW.id; END; UPDATE total SET n = 5 WHERE id = 1; SELECT n FROM total`, "20\n")
 	e.has(`INSPECT DATABASE`, "intact")
-	_ = e.db.eng.View(func(tx *engine.Tx) error {
-		if on, err := record.Later(tx); !on || err != nil {
-			t.Error("an earlier AUREX would ignore the triggers")
-		}
-		return nil
-	})
 	for text, want := range map[string]bool{
 		"CREATE TRIGGER a AFTER INSERT ON t BEGIN DELETE FROM t ALL;":                                            true,
 		"CREATE TRIGGER a AFTER INSERT ON t BEGIN DELETE FROM t ALL; END;":                                       false,

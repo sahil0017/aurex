@@ -202,8 +202,8 @@ func TestEarlierFormatIsUpgraded(t *testing.T) {
 	if !sameAll(want, contents(t, db)) {
 		t.Error("the contents changed")
 	}
-	version(Newest + 1)
-	if _, err := Open("/db", Options{FS: fs}); err == nil || !strings.Contains(err.Error(), "version 5") {
+	version(metaFormat + 1)
+	if _, err := Open("/db", Options{FS: fs}); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("version %d", metaFormat+1)) {
 		t.Error("opened a later format:", err)
 	}
 }

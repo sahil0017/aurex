@@ -2,6 +2,7 @@ package cognitive
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -171,20 +172,39 @@ func putHeader(tx *engine.Tx, v *Version) error {
 	if err != nil {
 		return err
 	}
-	return kv.PutLater(tx, kv.Headers, kv.VersionKey(v.ID, v.Branch, v.Seq), b)
+	return kv.PutLater(tx, kv.Headers, kv.StoreKey(v.ID, v.Branch, v.Seq), b)
 }
 
-// initHeaders gives headers to the claims of a database made before they existed.
-func initHeaders(tx *engine.Tx) error {
-	const flag = "headers written"
-	if _, ok, err := kv.Get[bool](tx, kv.Meta, flag); err != nil || ok {
+// renumber moves the claims of a database made by an earlier version to where they are kept
+// now, in the present form. That version may not have had headers or a binary form.
+func renumber(tx *engine.Tx) error {
+	if _, err := tx.Collection(kv.OldClaims); errors.Is(err, engine.ErrNoCollection) {
+		return nil
+	} else if err != nil {
 		return err
 	}
-	err := kv.Scan(tx, kv.Claims, "", func(_ string, v Version) error { return putHeader(tx, &v) })
+	err := kv.Scan(tx, kv.OldClaims, "", func(_ string, v Version) error {
+		if err := kv.PutLater(tx, kv.BySubject, kv.SubjectKey(v.Subject, v.Attribute, v.ID), nil); err != nil {
+			return err
+		}
+		b, err := v.MarshalBinary()
+		if err != nil {
+			return err
+		}
+		if err := kv.PutLater(tx, kv.Claims, kv.StoreKey(v.ID, v.Branch, v.Seq), b); err != nil {
+			return err
+		}
+		return putHeader(tx, &v)
+	})
 	if err != nil {
 		return err
 	}
-	return kv.Put(tx, kv.Meta, flag, true)
+	for _, name := range []string{kv.OldClaims, kv.OldHeaders, kv.OldBySubject} {
+		if err := tx.DropCollection(name); err != nil && !errors.Is(err, engine.ErrNoCollection) {
+			return err
+		}
+	}
+	return nil
 }
 
 // headers visits the current header of each visible claim whose key starts with
@@ -200,24 +220,21 @@ func (v *View) headers(prefix string, fn func(id string, h *header)) error {
 			fn(id, best)
 		}
 	}
-	err := kv.ScanBytes(v.tx, kv.Headers, prefix, func(k string, b []byte) error {
-		this, rest, _ := strings.Cut(k, "\x00")
-		branch, seq, ok := strings.Cut(rest, "\x00")
-		if !ok {
-			return fmt.Errorf("%w: claim header key", engine.ErrCorrupt)
+	err := kv.ScanKeys(v.tx, kv.Headers, prefix, func(k, b []byte) error {
+		this, branch, seq, err := kv.ParseStoreKey(k)
+		if err != nil {
+			return err
 		}
 		h, err := parseHeader(b)
 		if err != nil {
 			return err
 		}
+		h.seq = seq
 		if this != id {
 			flush()
 			id, best, rev, mixed = this, nil, h.rev, false
 		}
 		mixed = mixed || h.rev != rev
-		if h.seq, err = kv.VersionSeq(seq); err != nil {
-			return fmt.Errorf("%w: claim header key", engine.ErrCorrupt)
-		}
 		for _, c := range v.chain {
 			if branch == c.branch && h.seq <= c.seq && (v.known == nil || !h.at.After(*v.known)) &&
 				(best == nil || h.seq > best.seq) {
@@ -239,7 +256,7 @@ func (v *View) head(id string) (*header, error) {
 		return h, nil
 	}
 	var out *header
-	err := v.headers(id+"\x00", func(_ string, h *header) { out = h })
+	err := v.headers(kv.ClaimKey(id), func(_ string, h *header) { out = h })
 	if err == nil {
 		keep(&v.heads, id, out)
 	}

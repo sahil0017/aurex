@@ -183,9 +183,6 @@ func TestViews(t *testing.T) {
 		t.Error("a view kept a parameter")
 	}
 	e.has(`DROP VIEW best; DROP VIEW IF EXISTS best`, "dropped view", "there is no view")
-	if f, _ := e.db.eng.Format(); f != 4 {
-		t.Error("an earlier AUREX would not see the views")
-	}
 }
 
 func TestDefaultsAndChecks(t *testing.T) {
