@@ -7,6 +7,9 @@ struct Query: View {
     @State private var suggestions: [String] = []
     @State private var caret = "Ln 1, Col 1"
     @State private var focus: Cell?
+    @State private var place = 0
+    /// How the rows shown are sorted. Nil leaves them as the query has them.
+    @State private var order: (field: String, ascending: Bool)?
     @AppStorage("planAsTable") private var planAsTable = false
 
     var body: some View {
@@ -14,7 +17,7 @@ struct Query: View {
             VStack(spacing: 0) {
                 toolbar
                 Divider()
-                Editor(text: $tab.text, selected: $selected, names: names, mark: tab.mark, suggestions: $suggestions, caret: $caret)
+                Editor(text: $tab.text, selected: $selected, names: names, mark: tab.mark, suggestions: $suggestions, caret: $caret, place: $place)
                 if let first = suggestions.first {
                     HStack(spacing: 8) {
                         Text("Tab").font(.caption2).padding(.horizontal, 5).overlay(RoundedRectangle(cornerRadius: 3).strokeBorder(.secondary))
@@ -32,13 +35,17 @@ struct Query: View {
 
     private var toolbar: some View {
         HStack(spacing: 6) {
-            Button { run() } label: { Label(selected.isEmpty ? "Execute" : "Execute Selection", systemImage: "play.fill") }
-                .keyboardShortcut(.return).disabled(!ready).help("Execute (F5 or ⌘↩)")
+            // Before ⌘↩, which would otherwise take this too.
+            Button("") { runCurrent() }.keyboardShortcut(.return, modifiers: [.command, .shift]).disabled(!ready).frame(width: 0).opacity(0).accessibilityHidden(true)
+            Button { run() } label: { Label(selected.isEmpty ? "Run" : "Run Selection", systemImage: "play.fill") }
+                .keyboardShortcut(.return).disabled(!ready).buttonStyle(.borderedProminent).help("Run everything, or what is selected (F5 or ⌘↩)")
+            Button("Run Current") { runCurrent() }
+                .disabled(!ready || !selected.isEmpty).help("Run only the statement the cursor is in (⇧⌘↩)")
             Button { tab.stop() } label: { Label(tab.stopping ? "Stopping…" : "Stop", systemImage: "stop.fill") }
                 .keyboardShortcut(".").disabled(!tab.running || tab.stopping).help("Stop what is running (⌘.)")
             Menu {
                 Button("Explain") { explain("EXPLAIN ") }
-                Button("Explain and Run") { explain("EXPLAIN ANALYZE ") }
+                Button("Explain with Counts and Times") { explain("EXPLAIN ANALYZE ") }
             } label: { Label("Explain", systemImage: "list.bullet.indent") } primaryAction: { explain("EXPLAIN ") }
                 .fixedSize().disabled(!ready).help("Show how it would run")
             Divider().frame(height: 14)
@@ -75,6 +82,10 @@ struct Query: View {
 
     private func begin(_ how: String) { Task { await tab.run(how) } }
     private func run() { Task { await tab.run(target) } }
+    private func runCurrent() {
+        guard let r = AQL.statement(in: tab.text, at: place) else { return }
+        Task { await tab.run((tab.text as NSString).substring(with: r), from: r.location) }
+    }
     private func explain(_ how: String) { Task { await tab.run(target, explain: how) } }
 
     /// Collections and their fields, where they can be written without quotes.
@@ -109,7 +120,12 @@ struct Query: View {
                         }
                         .labelsHidden().fixedSize()
                     }
-                    Button { store.export(r, named: tab.name ?? "query-\(tab.number)") } label: { Label("Export CSV…", systemImage: "square.and.arrow.up") }.padding(.horizontal, 8)
+                    Menu {
+                        Button("Copy") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(sorted(r).csv, forType: .string) }
+                        Divider()
+                        Button("CSV…") { store.export(sorted(r), named: tab.name ?? "query-\(tab.number)") }
+                        Button("JSON…") { store.export(sorted(r), named: tab.name ?? "query-\(tab.number)", json: true) }
+                    } label: { Text("Export") }.fixedSize().padding(.horizontal, 8)
                     ValueToggle().padding(.trailing, 8)
                 }
                 if tab.panel == .plan, tab.plan != nil {
@@ -122,8 +138,8 @@ struct Query: View {
             panel.frame(maxWidth: .infinity, maxHeight: .infinity)
             Divider()
             HStack(spacing: 16) {
-                if tab.panel == .data, let r = shown { Text("Total rows: \(r.rows.count)") }
-                if let t = tab.time { Text(String(format: "Query complete in %.1f ms", t)) }
+                if tab.panel == .data, let r = shown { Text("\(r.rows.count.formatted()) \(r.rows.count == 1 ? "row" : "rows")") }
+                if let t = tab.time { Text(String(format: "%.1f ms", t)) }
                 Spacer()
                 Text(caret)
             }
@@ -134,12 +150,13 @@ struct Query: View {
     @ViewBuilder private var panel: some View {
         switch tab.panel {
         case .data:
-            if let r = shown {
+            if let r = shown.map(sorted) {
                 WithValue(columns: r.columns, rows: r.rows, focus: focus) {
-                    Grid(columns: r.columns, rows: r.rows, focus: $focus, onInspect: { store.viewingValue.toggle() })
+                    Grid(columns: r.columns, rows: r.rows, sortable: Set(r.columns), onSort: { (order, focus) = (($0, $1), nil) }, focus: $focus,
+                         sorted: order, onInspect: { store.viewingValue.toggle() })
                 }
-                .onChange(of: r.id) { focus = nil }
-            } else { empty("No data output. Execute a query to get output.") }
+                .onChange(of: r.id) { (focus, order) = (nil, nil) }
+            } else { empty("Run a query to see its rows here (⌘↩).") }
         case .messages:
             if tab.messages.isEmpty { empty("No messages yet.") } else {
                 ScrollView {
@@ -175,6 +192,21 @@ struct Query: View {
             }
             .listStyle(.plain)
         }
+    }
+
+    /// Only the rows shown are put in order, so the query need not run again.
+    private func sorted(_ r: ResultSet) -> ResultSet {
+        guard let order, let c = r.columns.firstIndex(of: order.field) else { return r }
+        var out = r
+        out.rows.sort { a, b in
+            let (x, y) = (a[c], b[c])
+            // What has no value comes last either way.
+            if x == .null || y == .null { return x != .null }
+            if let i = x.number, let j = y.number { return order.ascending ? i < j : i > j }
+            let by = x.display.localizedStandardCompare(y.display)
+            return order.ascending ? by == .orderedAscending : by == .orderedDescending
+        }
+        return out
     }
 
     private func empty(_ s: String) -> some View {

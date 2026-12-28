@@ -27,6 +27,15 @@ struct Grid: NSViewRepresentable {
     var editable: Set<String> = []
     /// Cells with changes that are not saved yet, as "row column".
     var changed: Set<String> = []
+    /// Rows that are not saved yet, and rows that saving will delete.
+    var added: Set<Int> = []
+    var removed: Set<Int> = []
+    /// What identifies each row, if not its primary key.
+    var ids: [[Value]]?
+    /// A cell to start editing at once.
+    var begin: Binding<Cell?>?
+    /// The Delete key.
+    var onDelete: (() -> Void)?
     /// Receives what was typed, or nil to leave the cell without a value.
     var onEdit: ((Int, Int, String?) -> Void)?
     /// The cell last clicked or reached with the arrow keys.
@@ -42,18 +51,19 @@ struct Grid: NSViewRepresentable {
     var onPaste: ((String) -> Void)?
     /// The space bar.
     var onInspect: (() -> Void)?
-    static let font = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
+    static let font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeNSView(context: Context) -> NSScrollView {
         let table = CopyingTable(), c = context.coordinator
         table.style = .plain
-        table.gridStyleMask = [.solidVerticalGridLineMask, .solidHorizontalGridLineMask]
-        table.gridColor = .gray.withAlphaComponent(0.22)
-        table.intercellSpacing = NSSize(width: 0, height: 1)
+        table.gridStyleMask = [.solidVerticalGridLineMask]
+        table.gridColor = .gray.withAlphaComponent(0.2)
+        table.intercellSpacing = .zero
+        table.usesAlternatingRowBackgroundColors = true
         table.columnAutoresizingStyle = .noColumnAutoresizing
-        table.rowHeight = 20
+        table.rowHeight = 22
         table.allowsMultipleSelection = true
         table.dataSource = c
         table.delegate = c
@@ -92,7 +102,9 @@ struct Grid: NSViewRepresentable {
             for (i, name) in columns.enumerated() {
                 let x = NSTableColumn(identifier: .init(String(i)))
                 x.title = name
-                x.headerCell.attributedStringValue = heading(i)
+                let cell = Heading(textCell: name)
+                (cell.attributedStringValue, cell.alignment) = (heading(i), isNumber(i) ? .right : .left)
+                x.headerCell = cell
                 x.headerToolTip = i < types.count ? "\(name): \(types[i])" : name
                 (x.minWidth, x.maxWidth) = (40, 2000)
                 if sortable.contains(name) { x.sortDescriptorPrototype = NSSortDescriptor(key: name, ascending: true) }
@@ -100,7 +112,12 @@ struct Grid: NSViewRepresentable {
             }
         }
         if rebuilt || old?.rows.isEmpty == true && !rows.isEmpty {
-            for x in table.tableColumns { if let i = Int(x.identifier.rawValue) { x.width = widths[columns[i]].map { CGFloat($0) } ?? width(i) } }
+            for x in table.tableColumns {
+                guard let i = Int(x.identifier.rawValue) else { continue }
+                x.width = widths[columns[i]].map { CGFloat($0) } ?? width(i)
+                x.headerCell.alignment = isNumber(i) ? .right : .left
+                c.given[i] = x.width
+            }
         }
         if let sorted, sortable.contains(sorted.field) {
             let want = NSSortDescriptor(key: sorted.field, ascending: sorted.ascending)
@@ -108,13 +125,29 @@ struct Grid: NSViewRepresentable {
         } else if onSort != nil, !table.sortDescriptors.isEmpty { table.sortDescriptors = [] }
         (table as? CopyingTable)?.mayPaste = onPaste != nil
         // Reloading would throw away what is being typed.
-        if rebuilt || old?.rows != rows || old?.changed != changed || old?.numbersFrom != numbersFrom {
+        if rebuilt || old?.rows != rows || old?.changed != changed || old?.added != added || old?.removed != removed || old?.numbersFrom != numbersFrom {
             if c.isEditing && !rebuilt { c.reloadLater = true } else { table.reloadData() }
         }
         c.showFocus(focus?.wrappedValue)
         if let want = selection?.wrappedValue, table.selectedRowIndexes != want {
             table.selectRowIndexes(want.filteredIndexSet { $0 < rows.count }, byExtendingSelection: false)
         }
+        if begin?.wrappedValue == nil { c.begun = nil }
+        // Once, though this may be called again before the request is withdrawn.
+        if let at = begin?.wrappedValue, at.row < rows.count, c.begun != at {
+            c.begun = at
+            DispatchQueue.main.async {
+                begin?.wrappedValue = nil
+                table.scrollRowToVisible(at.row)
+                c.edit(at.row, at.column)
+            }
+        }
+    }
+
+    /// Whether a column's values, and so its heading, are at the right.
+    private func isNumber(_ i: Int) -> Bool {
+        if i < types.count { return types[i] == "INT" || types[i] == "FLOAT" }
+        return rows.first { i < $0.count && $0[i] != .null }?[i].isNumber ?? false
     }
 
     private func heading(_ i: Int) -> NSAttributedString {
@@ -133,24 +166,35 @@ struct Grid: NSViewRepresentable {
         return out
     }
 
+    /// Every cell of a new row can be edited, even its key.
+    func mayEdit(_ row: Int, _ column: Int) -> Bool {
+        onEdit != nil && !removed.contains(row) && (added.contains(row) || editable.contains(columns[column]))
+    }
+
     /// Wide enough for the first rows, within reason.
     private func width(_ i: Int) -> CGFloat {
         let longest = rows.prefix(60).map { i < $0.count ? $0[i].display.shortTimes.prefix(130).count : 0 }.max() ?? 0
-        return min(max(CGFloat(longest) * 7 + 18, heading(i).size().width + 30, 56) + (links.contains(columns[i]) ? 18 : 0), columns[i] == "step" ? 900 : 400)
+        return min(max(ceil(CGFloat(longest) * Self.font.maximumAdvancement.width) + 20, heading(i).size().width + 32, 56) + (links.contains(columns[i]) ? 18 : 0), columns[i] == "step" ? 900 : 400)
     }
 
     @MainActor final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate, NSMenuDelegate {
         var grid: Grid?
         var updating = false
+        /// The widths columns were given here. The table reports these too, once it has
+        /// rounded them to the pixels of the screen, but they are not the user's choice.
+        var given: [Int: CGFloat] = [:]
         weak var table: CopyingTable?
         private var editing: (row: Int, column: Int, before: String, key: [Value])?
         var isEditing: Bool { editing != nil }
         /// New rows arrived while a cell was being edited.
         var reloadLater = false
+        /// The cell that editing was last asked to begin in.
+        var begun: Cell?
 
         /// What identifies a row, however far others move it.
         private func key(_ row: Int) -> [Value] {
             guard let grid, row < grid.rows.count else { return [] }
+            if let ids = grid.ids { return row < ids.count ? ids[row] : [] }
             return grid.columns.indices.filter { grid.keys.contains(grid.columns[$0]) }.map { grid.rows[row][$0] }
         }
 
@@ -190,15 +234,23 @@ struct Grid: NSViewRepresentable {
                 f.stringValue = String((grid.numbersFrom ?? 0) + row + 1)
                 (f.font, f.textColor, f.alignment, f.toolTip) = (.monospacedDigitSystemFont(ofSize: 10, weight: .regular), .tertiaryLabelColor, .right, nil)
                 cell.layer?.backgroundColor = NSColor.quaternaryLabelColor.withAlphaComponent(0.06).cgColor
+                if grid.added.contains(row) { (f.stringValue, f.textColor) = ("+", .systemGreen) }
+                if grid.removed.contains(row) { (f.stringValue, f.textColor) = ("−", .systemRed) }
                 return cell
             }
             guard i < grid.rows[row].count else { return nil }
             let value = grid.rows[row][i]
             // Line breaks would show only the first line.
-            f.stringValue = value == .null ? "[null]" : String(value.display.prefix(500)).shortTimes.replacingOccurrences(of: "\n", with: " ⏎ ")
+            f.stringValue = value == .null ? "NULL" : String(value.display.prefix(500)).shortTimes.replacingOccurrences(of: "\n", with: " ⏎ ")
             f.textColor = value == .null ? .tertiaryLabelColor : colour(grid.columns[i], value)
             f.alignment = value.isNumber ? .right : .left
-            f.font = Grid.font
+            f.font = value == .null ? .systemFont(ofSize: 10) : Grid.font
+            if grid.removed.contains(row) {
+                let side = NSMutableParagraphStyle()
+                side.alignment = f.alignment
+                f.attributedStringValue = NSAttributedString(string: f.stringValue, attributes: [.strikethroughStyle: NSUnderlineStyle.single.rawValue, .paragraphStyle: side, .font: f.font!, .foregroundColor: NSColor.secondaryLabelColor])
+                cell.layer?.backgroundColor = NSColor.systemRed.withAlphaComponent(0.16).cgColor
+            } else if grid.added.contains(row) { cell.layer?.backgroundColor = NSColor.systemGreen.withAlphaComponent(0.14).cgColor }
             f.toolTip = value.display.count > 40 ? String(value.display.prefix(2000)) : nil
             cell.link = value != .null && grid.links.contains(grid.columns[i])
             if focus == Cell(row: row, column: i) { ring(cell) }
@@ -211,9 +263,8 @@ struct Grid: NSViewRepresentable {
         private var focus: Cell?
 
         private func ring(_ v: NSView) {
-            v.layer?.borderWidth = 1.5
-            // Unlike the accent colour, this shows on a selected row too.
-            v.effectiveAppearance.performAsCurrentDrawingAppearance { v.layer?.borderColor = NSColor.labelColor.cgColor }
+            v.layer?.borderWidth = 2
+            v.effectiveAppearance.performAsCurrentDrawingAppearance { v.layer?.borderColor = NSColor.controlAccentColor.cgColor }
         }
 
         /// Only the borders change, so that a cell being edited is left alone.
@@ -241,6 +292,7 @@ struct Grid: NSViewRepresentable {
 
         /// Whether the key was used.
         func key(_ code: UInt16) -> Bool {
+            if code == 51 || code == 117, let delete = grid?.onDelete { delete(); return true }
             guard let grid, grid.focus != nil else { return false }
             let at = grid.focus?.wrappedValue ?? table.flatMap { $0.selectedRow >= 0 ? Cell(row: $0.selectedRow, column: 0) : nil }
             guard let at, at.row < grid.rows.count, at.column < grid.columns.count else { return false }
@@ -261,7 +313,8 @@ struct Grid: NSViewRepresentable {
         }
 
         func tableViewColumnDidResize(_ n: Notification) {
-            guard !updating, let grid, let x = n.userInfo?["NSTableColumn"] as? NSTableColumn, let i = Int(x.identifier.rawValue), i < grid.columns.count else { return }
+            guard !updating, let grid, let x = n.userInfo?["NSTableColumn"] as? NSTableColumn, let i = Int(x.identifier.rawValue), i < grid.columns.count, abs((given[i] ?? 0) - x.width) >= 1 else { return }
+            given[i] = x.width
             grid.onWidth?(grid.columns[i], Double(x.width))
         }
 
@@ -295,15 +348,18 @@ struct Grid: NSViewRepresentable {
         /// Starts editing a cell with its whole value, not the shortened one shown.
         @discardableResult
         func edit(_ row: Int, _ i: Int) -> Bool {
-            guard let grid, let table, grid.editable.contains(grid.columns[i]), row < grid.rows.count,
+            guard let table, grid?.mayEdit(row, i) == true else { return false }
+            // Finish with any other cell first, or its text would be taken for this one's.
+            // That may load the rows again, so the cell is looked for afterwards.
+            if editing != nil { table.window?.makeFirstResponder(table) }
+            guard let grid, row < grid.rows.count,
                   let at = table.tableColumns.firstIndex(where: { $0.identifier.rawValue == String(i) }),
                   let f = (table.view(atColumn: at, row: row, makeIfNecessary: true) as? NSTableCellView)?.textField else { return false }
-            // Finish with any other cell first, or its text would be taken for this one's.
-            if editing != nil { table.window?.makeFirstResponder(table) }
             let value = grid.rows[row][i].display
             editing = (row, i, value, key(row))
             f.stringValue = value
             f.textColor = .labelColor
+            f.font = Grid.font
             f.isEditable = true
             table.window?.makeFirstResponder(f)
             return true
@@ -326,7 +382,7 @@ struct Grid: NSViewRepresentable {
                 table.reloadData(forRowIndexes: [e.row], columnIndexes: [column])
             }
             // Tab goes on to the next cell that can be edited.
-            if movement == NSTextMovement.tab.rawValue, let grid, let next = grid.columns.indices.first(where: { $0 > e.column && grid.editable.contains(grid.columns[$0]) }) {
+            if movement == NSTextMovement.tab.rawValue, let grid, let next = grid.columns.indices.first(where: { $0 > e.column && grid.mayEdit(e.row, $0) }) {
                 DispatchQueue.main.async { self.edit(e.row, next) }
             } else { DispatchQueue.main.async { if self.editing == nil, table.window?.firstResponder is NSWindow { table.window?.makeFirstResponder(table) } } }
         }
@@ -350,7 +406,7 @@ struct Grid: NSViewRepresentable {
                 x.representedObject = [table.clickedRow, i]
             }
             add("Copy Cell", #selector(copyCell))
-            if grid.editable.contains(grid.columns[i]) {
+            if grid.mayEdit(table.clickedRow, i) {
                 menu.addItem(.separator())
                 add("Edit Cell", #selector(editCell))
                 add("Set to Null", #selector(clearCell))
@@ -380,15 +436,32 @@ struct Grid: NSViewRepresentable {
 final class GridCell: NSTableCellView {
     var room = NSLayoutConstraint()
     let arrow: NSButton = {
-        let b = NSButton(image: NSImage(systemSymbolName: "arrow.up.right.square", accessibilityDescription: "Go to the record it refers to")!, target: nil, action: nil)
+        let b = NSButton(image: NSImage(systemSymbolName: "arrow.up.right.square", accessibilityDescription: "Go to the row it refers to")!, target: nil, action: nil)
         b.isBordered = false
         b.contentTintColor = .controlAccentColor
-        b.toolTip = "Go to the record it refers to"
+        b.toolTip = "Go to the row it refers to"
         b.refusesFirstResponder = true
         b.translatesAutoresizingMaskIntoConstraints = false
         return b
     }()
     var link = false { didSet { arrow.isHidden = !link; room.constant = link ? -19 : -5 } }
+}
+
+/// A heading with room around it, over its values, and an arrow if it is sorted by.
+final class Heading: NSTableHeaderCell {
+    override func drawInterior(withFrame f: NSRect, in v: NSView) {
+        var sorted: NSSortDescriptor?
+        if let t = (v as? NSTableHeaderView)?.tableView, let s = t.sortDescriptors.first, let at = t.tableColumns.first(where: { $0.headerCell === self }), at.sortDescriptorPrototype?.key == s.key { sorted = s }
+        let text = attributedStringValue, size = text.size(), mark: CGFloat = sorted == nil ? 0 : 12
+        let x = alignment == .right ? max(f.minX + 6, f.maxX - 6 - mark - size.width) : f.minX + 6
+        text.draw(with: NSRect(x: x, y: f.midY - size.height / 2, width: max(0, f.maxX - x - 4 - mark), height: size.height), options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+        if let sorted, let i = NSImage(systemSymbolName: sorted.ascending ? "chevron.up" : "chevron.down", accessibilityDescription: sorted.ascending ? "ascending" : "descending")?
+            .withSymbolConfiguration(.init(pointSize: 8, weight: .bold).applying(.init(paletteColors: [.secondaryLabelColor]))) {
+            i.draw(in: NSRect(x: min(x + size.width + 4, f.maxX - 14), y: f.midY - i.size.height / 2, width: i.size.width, height: i.size.height), from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+        }
+    }
+
+    override func drawSortIndicator(withFrame f: NSRect, in v: NSView, ascending: Bool, priority: Int) {}
 }
 
 final class ActionItem: NSMenuItem {
@@ -431,7 +504,11 @@ final class CopyingTable: NSTableView {
         guard numberOfRows > 0 else { return }
         let end = rect(ofRow: numberOfRows - 1).maxY, wide = tableColumns.indices.last.map { rect(ofColumn: $0).maxX } ?? 0
         let used = r.intersection(NSRect(x: 0, y: 0, width: wide, height: end))
-        if !used.isEmpty { super.drawGrid(inClipRect: used) }
+        guard !used.isEmpty else { return }
+        NSGraphicsContext.saveGraphicsState()
+        used.clip()
+        super.drawGrid(inClipRect: used)
+        NSGraphicsContext.restoreGraphicsState()
     }
 
     @objc func copy(_ sender: Any?) {

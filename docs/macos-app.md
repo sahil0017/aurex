@@ -13,21 +13,25 @@ makes a small database with something in every page.
 
 ## The window
 
-It is laid out like other database tools: the objects in a tree at the left, open ones in
-tabs, and a status bar with the connection, agent and branch.
+It is laid out like other database tools: the objects in a sidebar at the left, open ones in
+tabs, and a status bar with the connection, branch and agent. The sidebar shows how many rows each
+table has. Open a table there to see its columns, types, keys and indexes, or type in the field at
+the top to find a table by its name or a column's.
 
 | Object | What it shows |
 |---|---|
-| Dashboard | Totals, what needs review, the size of each collection, tasks and query activity |
+| Dashboard | Totals, what needs review, the size of each table, tasks and query activity |
 | Review | Everything stale or contradicted, with what changed and the actions to settle it |
-| Collections | Data, Structure and DDL. The tree also lists fields, types, keys and indexes |
+| Tables | Data, Structure and DDL. These are what AQL calls collections. Structure adds and removes columns and indexes |
+| Views | Their rows, which are read only, and their definition |
 | Claims, Decisions | Search them; see what each rests on, what rests on it, and its history; confirm, revise or withdraw it |
 | Relations | A picture of what is connected. Click something to centre on it |
 | Tasks and Agents, Branches | Assign tasks, add agents; create, switch, preview, merge and discard branches |
 | Health | Verify storage, trust in each source, how queries were answered, and indexes that would have helped them |
 
 A tab with its name in italics is replaced by the next object you open. Double-click the
-tab, or edit something in it, to keep it. The branch and agent in the toolbar apply to
+tab, or edit something in it, to keep it. An orange dot marks one with something not saved. ⇧⌘[ and
+⇧⌘] go through the tabs. The branch and agent in the toolbar apply to
 every tab.
 
 The tabs, the text in query editors, filters and column widths are kept, and open again with
@@ -36,39 +40,49 @@ to cells that were not saved are not kept, so the app asks before losing them.
 
 ## Editing data
 
-Double-click a cell to edit it, or right-click it to set it to null. Changed cells are
-highlighted until you save (⌘S), which saves all of them in one transaction, or discard
-them. Click **unsaved** to see the statements that saving will run. **Add Row** and **Form** edit a whole record. Selected rows are deleted together, after
-showing whether any knowledge rests on them.
+Nothing you change is saved until you say so:
 
-The WHERE field takes any AQL condition. Click a heading to sort. Right-click a cell to
-filter by its value; each filter appears above the records until you remove it.
+- **Change a cell:** double-click it, or press Return on it. Right-click it to set it to null.
+  Changed cells turn yellow.
+- **Add a row:** press ⌘I or **Add Row**, and type into the green row. Tab goes to the next cell.
+  What you leave empty gets its default.
+- **Delete rows:** select them and press ⌫. They turn red, and ⌫ again takes that back.
 
-- **Following references:** the arrow in a cell goes to the record it refers to. Right-click
-  a record to list those that refer to it. A button above the records goes back.
+**Save** (⌘S) runs all of it in one transaction, so either everything is saved or nothing is.
+**Review** shows the statements first, and **Discard** forgets the changes. If rows will be deleted,
+the app asks, and says whether any knowledge rests on them. The ⋯ menu edits a row in a form.
+
+To filter, choose a column and a comparison above the rows, or **AQL condition** to write any
+condition yourself. Right-clicking a cell filters by its value. Each filter stays above the rows
+until you remove it. Click a heading to sort.
+
+- **Following references:** the arrow in a cell goes to the row it refers to. Right-click
+  a row to list those that refer to it. A button above the rows goes back.
 - **Long values:** press Space, or the button at the right of the toolbar, to see the whole
-  value of the chosen cell beside the records and edit it there. JSON can be set out in lines.
+  value of the chosen cell beside the rows and edit it there. JSON can be set out in lines.
 - **Importing:** choose **Import CSV** in the ⋯ menu, or copy rows in a spreadsheet and paste
-  them on the records. Columns are matched to fields by name, and rows that do not fit are
+  them on the table. Columns are matched by name, and rows that do not fit are
   pointed out. All rows are added in one transaction; if the database refuses one, such as
   for a key that exists, none are added.
-- **Exporting:** the same menu writes all the records that match the filters to a CSV file.
+- **Exporting:** the same menu writes all the rows that match the filters to a CSV or JSON file.
 
-## The query tool
+## Queries
 
-⌘T opens an editor, and F5 or ⌘↩ executes everything in it, or the selection. Right-click
-a collection for ready-made scripts. **Stop** (⌘.) ends a query that takes too long; the
+⌘T opens an editor. ⌘↩ or F5 runs everything in it, or the selection, and ⇧⌘↩ only the statement
+the cursor is in. Right-click a table for ready-made scripts. **Stop** (⌘.) ends a query that takes too long; the
 statement that was running changes nothing. A page that is slow to load can be stopped from
 the status bar.
 
 **Save** (⌘S) keeps a query under a name in the sidebar, for that database on this Mac. Its
 menu saves to an `.aql` file instead, or opens one.
 
-- **Data Output** has a table for each result, and exports CSV.
+- **Results** has a table for each result. Click a heading to sort it, which does not run the query
+  again. **Export** copies it, or writes CSV or JSON.
 - **Messages** has what each statement reported, and errors. A syntax error is also marked
   where it is.
 - **Explain** draws the plan step by step, marks the slowest step and any that reads every
-  record, and suggests indexes. **Explain and Run** adds counts and times.
+  record, and suggests indexes. **Explain with Counts and Times**
+  also runs it.
 - **History** keeps the last 100 queries. Double-click one to use it again.
 - **Tab** completes the first word suggested.
 
@@ -79,7 +93,7 @@ write; it is rolled back after 30 seconds without activity. **Begin Concurrent**
 
 ## Working with knowledge
 
-- **⌘K goes to anything:** a page, claim, collection, entity, branch or action. Type part
+- **⌘K goes to anything:** a page, claim, table, entity, branch or action. Type part
   of its name, or an id such as `k12`.
 - **Review** puts contradicting claims side by side. For a stale claim it shows what its
   basis was and what it became. A claim that rests on another stale one waits until that
@@ -108,8 +122,10 @@ change with every commit, so it runs no queries while nothing happens.
 - It shows one database at a time.
 - Lists of claims show the best 500, and relations the nearest 80. Searching reaches the rest.
 - If two people edit the same cell, the last to save wins. Other cells are left alone.
-- A record's primary key cannot be edited. To change a collection's fields, use `ALTER
-  COLLECTION` in a query.
+- The primary key of a saved row cannot be edited. To rename a column, use `ALTER COLLECTION` in a
+  query.
+- It opens databases on this Mac. For one on a server or in Docker, use the page
+  [in a browser](connecting.md#in-a-browser).
 - An agent is chosen, not signed in. See the [roadmap](roadmap.md).
 - The app is not signed by an Apple developer account, so another Mac will refuse to open
   a copy until it is allowed in System Settings.
@@ -130,7 +146,8 @@ editor therefore cannot pick up changes made elsewhere, or be rolled back by the
 
 ```sh
 ui/macos/build.sh test              # Core, against a real database
-ui/macos/build.sh snapshot DB OUT   # makes changes in DB, and saves a picture of every page
+ui/macos/build.sh snapshot DB OUT   # uses the app as a person would, and saves pictures of it
 ```
 
-The second changes the database, so give it a copy.
+The second changes the database, so give it a copy. It works out of sight, in two halves at once;
+the second half uses `DB.second`.

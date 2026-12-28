@@ -14,6 +14,18 @@ struct Filter: Hashable, Codable {
         v == .null ? Filter(field: field, op: "IS NOT NULL") : Filter(field: field, op: "!=", literal: v.literal)
     }
 
+    /// What can be asked of a column, with the words for it.
+    static func choices(_ type: String) -> [(op: String, name: String)] {
+        let null = [("IS NULL", "is null"), ("IS NOT NULL", "is not null")]
+        let same = [("=", "equals"), ("!=", "does not equal")]
+        let order = [("<", "is less than"), ("<=", "is at most"), (">", "is more than"), (">=", "is at least")]
+        switch type {
+        case "TEXT": return [("CONTAINS", "contains"), ("STARTS WITH", "starts with"), ("ENDS WITH", "ends with")] + same + null
+        case "BOOL", "UUID": return same + null
+        default: return same + order + null
+        }
+    }
+
     /// For people. AQL accepts it too.
     var text: String { [AQL.short(field), op, literal].filter { !$0.isEmpty }.joined(separator: " ") }
 }

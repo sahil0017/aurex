@@ -13,6 +13,8 @@ struct Editor: NSViewRepresentable {
     var suggestions: Binding<[String]> = .constant([])
     /// The line and column of the cursor, for people.
     var caret: Binding<String> = .constant("")
+    /// Where the cursor is, in UTF-16 units.
+    var place: Binding<Int> = .constant(0)
     var editable = true
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -37,15 +39,15 @@ struct Editor: NSViewRepresentable {
         scroll.verticalRulerView = LineNumbers(v)
         scroll.hasVerticalRuler = true
         scroll.rulersVisible = true
-        if editable { Self.focus(v) }
+        if editable { Self.focus(v, context.coordinator) }
         return scroll
     }
 
     /// Gives an editor the keyboard once it is in a window, which can take a moment.
-    private static func focus(_ v: NSTextView, tries: Int = 40) {
+    private static func focus(_ v: NSTextView, _ c: Coordinator, tries: Int = 40) {
         DispatchQueue.main.asyncAfter(deadline: .now() + (tries == 40 ? 0 : 0.05)) { [weak v] in
-            guard let v else { return }
-            if let w = v.window { w.makeFirstResponder(v) } else if tries > 0 { focus(v, tries: tries - 1) }
+            guard let v, c.shown != false else { return }
+            if let w = v.window { w.makeFirstResponder(v) } else if tries > 0 { focus(v, c, tries: tries - 1) }
         }
     }
 
@@ -57,6 +59,12 @@ struct Editor: NSViewRepresentable {
             context.coordinator.colour(v)
             scroll.verticalRulerView?.needsDisplay = true
         }
+        // An editor in a tab that is not shown must not take what is typed.
+        let c = context.coordinator, shown = context.environment.tabActive
+        if editable, let was = c.shown, was != shown {
+            if shown { Self.focus(v, c) } else if v.window?.firstResponder === v { DispatchQueue.main.async { if v.window?.firstResponder === v { v.window?.makeFirstResponder(nil) } } }
+        }
+        c.shown = shown
         if context.coordinator.marked != mark { context.coordinator.show(mark, in: v) }
     }
 
@@ -64,6 +72,7 @@ struct Editor: NSViewRepresentable {
         static let font = NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular)
         var parent: Editor
         var marked: Int?
+        var shown: Bool?
         private var later: Task<Void, Never>?
         init(_ p: Editor) { parent = p }
 
@@ -141,6 +150,7 @@ struct Editor: NSViewRepresentable {
             let s = all.substring(with: v.selectedRange())
             DispatchQueue.main.async {
                 if self.parent.selected.wrappedValue != s { self.parent.selected.wrappedValue = s }
+                if self.parent.place.wrappedValue != here { self.parent.place.wrappedValue = here }
                 if self.parent.caret.wrappedValue != at { self.parent.caret.wrappedValue = at }
             }
         }

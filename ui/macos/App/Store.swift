@@ -3,6 +3,7 @@ import SwiftUI
 enum Page: Hashable {
     case overview, review, claims, decisions, relations, branches, tasks, health
     case collection(String)
+    case view(String)
     case query(Int)
 }
 
@@ -40,6 +41,9 @@ enum Page: Hashable {
     @Published private(set) var branches: [Branch] = []
     @Published private(set) var agents: [Agent] = []
     @Published private(set) var collections: [Collection] = []
+    @Published private(set) var views: [Shown] = []
+    /// How many rows each table has, once counted.
+    @Published private(set) var counts: [String: Int] = [:]
     /// Rises whenever the data may have changed. Pages reload when it does.
     @Published private(set) var revision = 0
     @Published var problem: String?
@@ -71,7 +75,7 @@ enum Page: Hashable {
 
     /// Forms that can be opened from anywhere.
     enum Form: String, Identifiable, CaseIterable {
-        case claim = "New Claim", decision = "Record Decision", branch = "New Branch", collection = "New Collection"
+        case claim = "New Claim", decision = "Record Decision", branch = "New Branch", collection = "New Table"
         case task = "Assign Task", agent = "Add Agent", connect = "Connect Two Things"
         var id: String { rawValue }
     }
@@ -101,7 +105,7 @@ enum Page: Hashable {
     var openBranches: [Branch] { branches.filter(\.isOpen) }
 
     init() {
-        recent = (UserDefaults.standard.stringArray(forKey: "recent") ?? []).map { URL(fileURLWithPath: $0) }
+        recent = (UserDefaults.standard.stringArray(forKey: "recent") ?? []).map { URL(fileURLWithPath: $0) }.filter(Server.isDatabase)
         history = UserDefaults.standard.stringArray(forKey: "history") ?? []
     }
 
@@ -155,7 +159,7 @@ enum Page: Hashable {
             if !quitting { stopping = Task.detached { server.stop() } }
         }
         (pages, background, server, directory, cost) = (nil, nil, nil, nil, 0)
-        (branches, agents, collections, queries) = ([], [], [], [:])
+        (branches, agents, collections, queries, views, counts) = ([], [], [], [:], [], [:])
         (tabs, preview, page, toast, drafts) = ([.overview], nil, .overview, nil, [])
         (stale, disputed, claim, trail, centre, asOf, form, searching) = ([], [], nil, [], nil, nil, nil, false)
         (looks, cameFrom, widths, saved, remembered) = ([:], [], [:], [], nil)
@@ -170,12 +174,14 @@ enum Page: Hashable {
     private static func encode(_ p: Page) -> String {
         switch p {
         case .collection(let n): return "collection:" + n
+        case .view(let n): return "view:" + n
         case .query(let n): return "query:\(n)"
         default: return "\(p)"
         }
     }
     private static func decode(_ s: String) -> Page? {
         if s.hasPrefix("collection:") { return .collection(String(s.dropFirst(11))) }
+        if s.hasPrefix("view:") { return .view(String(s.dropFirst(5))) }
         if s.hasPrefix("query:") { return Int(s.dropFirst(6)).map(Page.query) }
         return [.overview, .review, .claims, .decisions, .relations, .branches, .tasks, .health].first { "\($0)" == s }
     }
@@ -208,6 +214,7 @@ enum Page: Hashable {
         let open = s.tabs.compactMap(Self.decode).filter { p in
             switch p {
             case .collection(let n): return collections.contains { $0.name == n }
+            case .view(let n): return views.contains { $0.name == n }
             case .query(let n): return queries[n] != nil
             default: return true
             }
@@ -390,7 +397,7 @@ enum Page: Hashable {
             }
             try await run("COMMIT")
             await refresh()
-            toast = Toast(text: "\(rows.count) \(rows.count == 1 ? "record" : "records") added to \(collection)", notes: [])
+            toast = Toast(text: "\(rows.count) \(rows.count == 1 ? "row" : "rows") added to \(collection)", notes: [])
             return nil
         } catch { return error.localizedDescription.capitalizedFirst }
     }
@@ -434,11 +441,13 @@ enum Page: Hashable {
     }
 
     private func loadShared() async throws {
-        let r = try await readAll("INSPECT BRANCHES; INSPECT AGENTS; INSPECT COLLECTIONS")
-        guard r.count == 3 else { return }
+        let r = try await readAll("INSPECT BRANCHES; INSPECT AGENTS; INSPECT COLLECTIONS; INSPECT VIEWS")
+        guard r.count == 4 else { return }
         branches = r[0].records.map(Branch.init)
         agents = r[1].records.map(Agent.init)
         collections = r[2].records.map(Collection.init)
+        views = r[3].records.map(Shown.init)
+        for case .view(let name) in tabs where !views.contains(where: { $0.name == name }) { close(tab: .view(name)) }
         for case .collection(let name) in tabs where !collections.contains(where: { $0.name == name }) { close(tab: .collection(name)) }
     }
 
@@ -447,11 +456,15 @@ enum Page: Hashable {
         guard phase == .open, let dir = directory else { return }
         if background == nil { background = (try? await Connection.open(dir))?.0 }
         guard let c = background else { return }
-        guard let r = try? await c.exec(position + "; INSPECT CONFLICTS; RECALL * WHERE state = \"stale\" INCLUDE STALE LIMIT 200") else {
+        let counted = collections.prefix(200).map(\.name)
+        guard let r = try? await c.exec(position + "; INSPECT CONFLICTS; RECALL * WHERE state = \"stale\" INCLUDE STALE LIMIT 200"
+            + counted.map { "; FIND COUNT(*) IN \(AQL.name($0))" }.joined()) else {
             if background === c { background = nil } // to be tried again
             return
         }
-        guard dir == directory, r.error == nil, r.results.count == 4 else { return }
+        guard dir == directory, r.error == nil, r.results.count == 4 + counted.count else { return }
+        let n = Dictionary(uniqueKeysWithValues: zip(counted, r.results[4...]).map { ($0, Int($1.rows.first?.first?.number ?? 0)) })
+        if n != counts { counts = n }
         let d = r.results[2].records.map(Claim.init), s = r.results[3].records.map(Claim.init)
         if d != disputed { disputed = d }
         if s != stale { stale = s }
@@ -501,6 +514,20 @@ enum Page: Hashable {
         if page == tab || page == nil { page = tabs[min(i, tabs.count - 1)] }
     }
 
+    func closeOthers(than tab: Page) { for t in tabs where t != tab { askToClose(t) } }
+
+    /// Goes to the tab after this one, or before it, and round at the ends.
+    func step(_ by: Int) {
+        guard let page, let i = tabs.firstIndex(of: page) else { return }
+        self.page = tabs[(i + by + tabs.count) % tabs.count]
+    }
+
+    /// Whether a tab has something that is not saved.
+    func unsaved(_ t: Page) -> Bool {
+        if case .query(let n) = t { return queries[n].map { q in q.inTransaction || q.stored.map { $0 != q.text } ?? false } ?? false }
+        return drafts.contains(t)
+    }
+
     @discardableResult
     func newQuery(_ text: String = "") -> QueryTab {
         lastQuery += 1
@@ -526,7 +553,7 @@ enum Page: Hashable {
         case .branches: return "Branches"
         case .tasks: return "Tasks and Agents"
         case .health: return "Health"
-        case .collection(let n): return n
+        case .collection(let n), .view(let n): return n
         case .query(let n): return queries[n]?.title ?? "Query \(n)"
         }
     }
@@ -542,6 +569,7 @@ enum Page: Hashable {
         case .tasks: return "person.2"
         case .health: return "stethoscope"
         case .collection: return "tablecells"
+        case .view: return "eye"
         case .query: return "terminal"
         }
     }

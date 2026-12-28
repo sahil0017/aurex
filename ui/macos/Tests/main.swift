@@ -26,6 +26,31 @@ func parsing() {
 func exporting() {
     let r = ResultSet(json: ["columns": ["a", "b,c"], "rows": [["x\"y", NSNull()], ["two\nlines", 3]]])
     same(r.csv, "a,\"b,c\"\r\n\"x\"\"y\",\r\n\"two\nlines\",3\r\n")
+    same(r.jsonText, "[\n  {\"a\": \"x\\\"y\", \"b,c\": null},\n  {\"a\": \"two\\nlines\", \"b,c\": 3}\n]\n")
+}
+
+func statements() {
+    let t = "-- a; b\nFIND id IN x WHERE n = \"p;\"\"q\";\n\n /* ; */ RECALL *;SELECT 1 -- é;\n"
+    func at(_ s: String, _ after: Int = 0) -> String? {
+        AQL.statement(in: t, at: (t as NSString).range(of: s).location + after).map { (t as NSString).substring(with: $0) }
+    }
+    let find = "FIND id IN x WHERE n = \"p;\"\"q\""
+    same(at("a; b"), find); same(at("id IN"), find); same(at("q\""), find); same(at(";\n\n"), find)
+    same(at("RECALL"), "RECALL *"); same(at("CALL"), "RECALL *"); same(at("LECT"), "SELECT 1"); same(at("é", 2), "SELECT 1")
+    same(at("SELECT"), "SELECT 1"); same(at(";SELECT"), "RECALL *")
+    check(AQL.statement(in: " ;; -- x", at: 3) == nil, "nothing to run"); check(AQL.statement(in: "", at: 0) == nil, "no text")
+    same(AQL.statement(in: "HELP", at: 4), NSRange(location: 0, length: 4)); same(AQL.statement(in: "HELP \"x", at: 7), NSRange(location: 0, length: 7))
+}
+
+func pending() {
+    let c = Collection(Row(index: ["collection": 0, "fields": 1, "indexes": 2], cells: [.text("my t"), .text("a: INT, b: TEXT, c: BOOL, PRIMARY KEY (a, b)"), .text("")]))
+    var p = Pending()
+    p.edits[[.int(10), .text("x")]] = ["c": .null]; p.edits[[.int(9), .text("x")]] = ["c": .bool(true)]
+    p.edits[[.int(1), .text("gone")]] = ["c": .bool(true)]; p.removed = [[.int(1), .text("gone")]]
+    p.added = [Pending.New(values: ["a": .int(3), "b": .text("q\"")])]
+    same(p.count, 4)
+    same(p.statements(c) { $0.literal }, ["REMOVE FROM \"my t\" WHERE a = 1 AND b = \"gone\"", "UPDATE \"my t\" SET c = TRUE WHERE a = 9 AND b = \"x\"",
+                                          "UPDATE \"my t\" SET c = NULL WHERE a = 10 AND b = \"x\"", "INSERT INTO \"my t\" { a: 3, b: \"q\"\"\" }"])
 }
 
 func positions() {
@@ -212,6 +237,8 @@ func database(_ cli: URL) async throws {
 }
 
 parsing()
+statements()
+pending()
 positions()
 exporting()
 importing()

@@ -41,6 +41,9 @@ import UniformTypeIdentifiers
             }
             CommandMenu("Database") {
                 Button("New Query") { store.newQuery() }.keyboardShortcut("t").disabled(store.phase != .open)
+                Button("Next Tab") { store.step(1) }.keyboardShortcut("]", modifiers: [.command, .shift]).disabled(store.phase != .open)
+                Button("Previous Tab") { store.step(-1) }.keyboardShortcut("[", modifiers: [.command, .shift]).disabled(store.phase != .open)
+                Divider()
                 Button("Go to Anything…") { store.searching.toggle() }.keyboardShortcut("k").disabled(store.phase != .open)
                 Button("New Claim…") { store.form = .claim }.keyboardShortcut("n", modifiers: [.command, .shift])
                     .disabled(store.phase != .open || !store.canWrite)
@@ -161,11 +164,11 @@ extension Store {
         if p.runModal() == .OK { p.urls.forEach(open(file:)) }
     }
 
-    func export(_ r: ResultSet, named name: String) {
+    func export(_ r: ResultSet, named name: String, json: Bool = false) {
         let p = NSSavePanel()
-        p.nameFieldStringValue = name + ".csv"
+        p.nameFieldStringValue = name + (json ? ".json" : ".csv")
         guard p.runModal() == .OK, let url = p.url else { return }
-        do { try r.csv.write(to: url, atomically: true, encoding: .utf8) } catch { problem = error.localizedDescription }
+        do { try (json ? r.jsonText : r.csv).write(to: url, atomically: true, encoding: .utf8) } catch { problem = error.localizedDescription }
     }
 
     /// Closes a tab, asking first if something in it would be lost.
@@ -249,45 +252,79 @@ struct RootView: View {
 
 struct Welcome: View {
     @EnvironmentObject var store: Store
+    @State private var chosen: URL?
 
     var body: some View {
         HStack(spacing: 0) {
-            VStack(spacing: 14) {
-                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 112, height: 112).accessibilityHidden(true)
-                Text("AUREX").font(.largeTitle.weight(.semibold))
+            VStack(alignment: .leading, spacing: 0) {
+                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 72, height: 72).padding(.leading, -6).accessibilityHidden(true)
+                Text("AUREX").font(.title.weight(.semibold)).padding(.top, 8)
                 Text("Knowledge, and the reasons for it").foregroundStyle(.secondary)
-                VStack(spacing: 8) {
-                    Button { store.chooseExisting() } label: { Text("Open Database…").frame(width: 190) }
-                        .buttonStyle(.borderedProminent)
-                    Button { store.chooseNew() } label: { Text("New Database…").frame(width: 190) }
-                    Button { store.openSample() } label: { Text("Explore a Sample").frame(width: 190) }
+                VStack(spacing: 2) {
+                    action("Open Database…", "A folder on this Mac", "folder", "o") { store.chooseExisting() }
+                    action("New Database…", "Start with an empty one", "plus.square", "n") { store.chooseNew() }
+                    action("Explore a Sample", "Customers, orders and what is known of them", "sparkles.rectangle.stack", nil) { store.openSample() }
                 }
-                .controlSize(.large)
-                .padding(.top, 10)
+                .padding(.top, 24).padding(.horizontal, -8)
+                Spacer()
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            if !store.recent.isEmpty {
-                Divider()
-                List {
-                    Section("Recent") {
-                        ForEach(store.recent, id: \.path) { dir in
-                            Button { Task { await store.open(dir) } } label: {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(dir.deletingPathExtension().lastPathComponent)
-                                    Text(dir.deletingLastPathComponent().path).font(.caption).foregroundStyle(.secondary)
-                                        .lineLimit(1).truncationMode(.head)
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+            .padding(28).frame(width: 330).frame(maxHeight: .infinity)
+            .background(.quaternary.opacity(0.3))
+            Divider()
+            VStack(alignment: .leading, spacing: 0) {
+                Text("Recent databases").font(.callout.weight(.semibold)).foregroundStyle(.secondary).padding(.horizontal, 20).padding(.top, 28).padding(.bottom, 8)
+                if store.recent.isEmpty {
+                    Text("Databases you open are listed here.").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    List(store.recent, id: \.path, selection: $chosen) { dir in
+                        HStack(spacing: 10) {
+                            Image(systemName: "cylinder.split.1x2").font(.title3).foregroundStyle(.secondary).frame(width: 24)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(dir.deletingPathExtension().lastPathComponent)
+                                Text((dir.deletingLastPathComponent().path as NSString).abbreviatingWithTildeInPath).font(.caption).foregroundStyle(.secondary)
+                                    .lineLimit(1).truncationMode(.head)
                             }
-                            .buttonStyle(.plain)
-                            .padding(.vertical, 3)
-                            .contextMenu { Button("Remove from List") { store.forget(dir) } }
+                            Spacer()
                         }
+                        .padding(.vertical, 4).contentShape(Rectangle()).tag(dir)
                     }
+                    .listStyle(.inset)
+                    .contextMenu(forSelectionType: URL.self) { some in
+                        if let dir = some.first {
+                            Button("Open") { Task { await store.open(dir) } }
+                            Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([dir]) }
+                            Button("Remove from List") { store.forget(dir) }
+                        }
+                    } primaryAction: { some in if let dir = some.first { Task { await store.open(dir) } } }
+                    Text("Double-click to open").font(.caption).foregroundStyle(.secondary).padding(.horizontal, 20).padding(.vertical, 10)
                 }
-                .frame(width: 320)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
+    }
+
+    private func action(_ title: String, _ detail: String, _ symbol: String, _ key: String?, _ run: @escaping () -> Void) -> some View {
+        Button(action: run) {
+            HStack(spacing: 12) {
+                Image(systemName: symbol).font(.title3).foregroundStyle(Color.accentColor).frame(width: 26)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title)
+                    Text(detail).font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                if let key { Text("⌘" + key.uppercased()).font(.caption).foregroundStyle(.tertiary) }
+            }
+            .padding(.horizontal, 8).padding(.vertical, 7).contentShape(Rectangle())
+        }
+        .buttonStyle(RowButton())
+    }
+}
+
+/// A button that is a row, and lights up under the pointer.
+struct RowButton: ButtonStyle {
+    @State private var over = false
+    func makeBody(configuration c: Configuration) -> some View {
+        c.label.background(.quaternary.opacity(c.isPressed ? 1 : over ? 0.6 : 0), in: RoundedRectangle(cornerRadius: 6)).onHover { over = $0 }
     }
 }
 
@@ -295,102 +332,139 @@ struct Welcome: View {
 struct Sidebar: View {
     @EnvironmentObject var store: Store
     @State private var filter = ""
-    @State private var opened: Set<String> = ["collections", "saved", "knowledge", "agents"]
-    @State private var dropping: Collection?
+    @State private var closed: Set<String> = []
+    @State private var opened: Set<String> = []
+    @State private var dropping: Drop?
+    struct Drop { var name: String, isView: Bool }
 
     var body: some View {
         VStack(spacing: 0) {
-            List(selection: $store.page) {
-                row(.overview)
-                row(.review, badge: store.stale.count + store.disputed.count)
-                branch("collections", "Collections (\(store.collections.count))", "cylinder.split.1x2") {
-                    ForEach(store.collections.filter { filter.isEmpty || $0.name.localizedCaseInsensitiveContains(filter) }) { collection($0) }
-                }
-                .contextMenu { Button("New Collection…") { store.form = .collection } }
-                if !store.saved.isEmpty {
-                    branch("saved", "Saved Queries (\(store.saved.count))", "bookmark") {
-                        ForEach(store.saved) { x in
-                            Label(x.name, systemImage: "terminal").lineLimit(1).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-                                .onTapGesture { store.open(saved: x) }
-                                .accessibilityAddTraits(.isButton)
-                                .contextMenu {
-                                    Button("Open") { store.open(saved: x) }
-                                    Button("Rename…") { store.askToRename(x) }
-                                    Button("Delete", role: .destructive) { store.remove(saved: x.name) }
-                                }
-                        }
-                    }
-                }
-                branch("knowledge", "Knowledge", "brain") {
-                    row(.claims); row(.decisions); row(.relations)
-                }
-                branch("agents", "Agents and Branches", "person.2") {
-                    row(.tasks)
-                    row(.branches, badge: store.openBranches.count)
-                }
-                row(.health)
-            }
-            .environment(\.defaultMinListRowHeight, 22)
-            Divider()
             HStack(spacing: 6) {
-                Image(systemName: "line.3.horizontal.decrease").foregroundStyle(.secondary)
-                TextField("Filter", text: $filter, prompt: Text("Filter collections")).textFieldStyle(.plain)
-                Menu {
-                    ForEach(Store.Form.allCases) { f in Button(f.rawValue + "…") { store.form = f } }
-                } label: { Image(systemName: "plus") }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("Create")
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary).font(.caption)
+                TextField("Filter", text: $filter, prompt: Text("Filter tables and columns")).textFieldStyle(.plain)
+                if !filter.isEmpty {
+                    Button { filter = "" } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("Clear the filter")
+                }
             }
-            .font(.callout).padding(.horizontal, 10).frame(height: 28)
+            .font(.callout).padding(.horizontal, 8).frame(height: 24)
+            .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 6)).padding(.horizontal, 10).padding(.vertical, 6)
+            List(selection: $store.page) {
+                if filter.isEmpty {
+                    row(.overview)
+                    row(.review, badge: store.stale.count + store.disputed.count)
+                }
+                let tables = store.collections.filter { c in matches(c.name) || c.fields.contains { matches($0.name) } }
+                section("Tables", tables.count, add: .collection) { ForEach(tables) { table($0) } }
+                let views = store.views.filter { matches($0.name) }
+                if !views.isEmpty { section("Views", views.count) { ForEach(views) { view($0) } } }
+                let saved = store.saved.filter { matches($0.name) }
+                if !saved.isEmpty { section("Saved Queries", saved.count) { ForEach(saved) { query($0) } } }
+                if filter.isEmpty {
+                    section("Knowledge", add: .claim) { row(.claims); row(.decisions); row(.relations) }
+                    section("Server") { row(.branches, badge: store.openBranches.count); row(.tasks); row(.health) }
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .environment(\.defaultMinListRowHeight, 24)
         }
-        .confirmationDialog("Delete the collection \(dropping?.name ?? "") and all its records?", isPresented: Binding(get: { dropping != nil }, set: { if !$0 { dropping = nil } }), presenting: dropping) { c in
-            Button("Delete Collection", role: .destructive) { Task { await store.change("DROP COLLECTION \(AQL.name(c.name))") } }
-        } message: { _ in Text("This cannot be undone.") }
+        .background(Color(nsColor: .windowBackgroundColor))
+        .confirmationDialog(dropping?.isView == true ? "Delete the view \(dropping?.name ?? "")?" : "Delete the table \(dropping?.name ?? "") and all its rows?",
+                            isPresented: Binding(get: { dropping != nil }, set: { if !$0 { dropping = nil } }), presenting: dropping) { d in
+            Button(d.isView ? "Delete View" : "Delete Table", role: .destructive) { Task { await store.change("DROP \(d.isView ? "VIEW" : "COLLECTION") \(AQL.name(d.name))") } }
+        } message: { Text($0.isView ? "The tables it reads stay as they are." : "This cannot be undone.") }
     }
+
+    private func matches(_ name: String) -> Bool { filter.isEmpty || name.localizedCaseInsensitiveContains(filter) }
+
+    private func icon(_ name: String, _ colour: Color = .secondary) -> some View { Image(systemName: name).font(.system(size: 12)).foregroundStyle(colour).frame(width: 18) }
 
     /// The tag must come last, or the row cannot be chosen.
-    private func row(_ p: Page, badge: Int = 0) -> some View { Label(store.title(p), systemImage: store.symbol(p)).lineLimit(1).badge(badge).tag(p) }
+    private func row(_ p: Page, badge: Int = 0) -> some View {
+        HStack(spacing: 5) { icon(store.symbol(p)); Text(store.title(p)).lineLimit(1) }.badge(badge).tag(p)
+    }
 
-    private func branch<V: View>(_ id: String, _ title: String, _ symbol: String, page: Page? = nil, @ViewBuilder _ content: @escaping () -> V) -> some View {
-        DisclosureGroup(isExpanded: Binding(get: { opened.contains(id) }, set: { if $0 { opened.insert(id) } else { opened.remove(id) } }), content: content) {
-            // The heading is a row of its own, so it is what can be chosen.
-            if let page { Label(title, systemImage: symbol).lineLimit(1).tag(page) } else { Label(title, systemImage: symbol).lineLimit(1) }
+    private func section<V: View>(_ title: String, _ count: Int? = nil, add: Store.Form? = nil, @ViewBuilder _ content: () -> V) -> some View {
+        Section(isExpanded: Binding(get: { !closed.contains(title) }, set: { if $0 { closed.remove(title) } else { closed.insert(title) } }), content: content) {
+            HStack(spacing: 5) {
+                Text(title)
+                if let count { Text(count.formatted()).monospacedDigit().foregroundStyle(.tertiary) }
+                Spacer()
+                if let add {
+                    Button { store.form = add } label: { Image(systemName: "plus").frame(width: 18, height: 16).contentShape(Rectangle()) }
+                        .buttonStyle(.plain).help(add.rawValue + "…").accessibilityLabel(add.rawValue)
+                }
+            }
         }
     }
 
-    private func collection(_ c: Collection) -> some View {
-        branch("c " + c.name, c.name, "tablecells", page: .collection(c.name)) {
-            branch("f " + c.name, "Fields (\(c.fields.count))", "list.bullet") {
-                ForEach(c.fields) { f in
-                    HStack(spacing: 5) {
-                        Image(systemName: f.primaryKey ? "key.fill" : f.references.isEmpty ? "minus" : "link").font(.caption2)
-                            .foregroundStyle(f.primaryKey ? Color.orange : .secondary).frame(width: 14)
-                        Text(f.name)
-                        Text(f.type.lowercased()).font(.caption).foregroundStyle(.secondary)
-                    }
-                    .lineLimit(1).help(f.references.isEmpty ? f.name : "\(f.name) refers to \(f.references)")
+    private func table(_ c: Collection) -> some View {
+        // A table found by one of its columns opens, to show which.
+        DisclosureGroup(isExpanded: Binding(get: { opened.contains(c.name) || !matches(c.name) }, set: { if $0 { opened.insert(c.name) } else { opened.remove(c.name) } })) {
+            ForEach(c.fields.filter { matches(c.name) || matches($0.name) }) { f in
+                HStack(spacing: 5) {
+                    icon(f.primaryKey ? "key.fill" : f.references.isEmpty ? "circle.fill" : "link", f.primaryKey ? .orange : .secondary.opacity(f.references.isEmpty ? 0.4 : 1))
+                        .imageScale(f.primaryKey || !f.references.isEmpty ? .small : .small).scaleEffect(f.primaryKey || !f.references.isEmpty ? 0.8 : 0.4)
+                    Text(f.name)
+                    Spacer(minLength: 4)
+                    Text(f.type.lowercased()).font(.caption).foregroundStyle(.tertiary)
                 }
+                .lineLimit(1).help(f.references.isEmpty ? "\(f.name): \(f.type)" : "\(f.name): \(f.type), refers to \(f.references)")
             }
-            if !c.indexes.isEmpty {
-                branch("i " + c.name, "Indexes (\(c.indexes.count))", "bolt") {
-                    ForEach(c.indexes) { x in
-                        HStack(spacing: 5) { Text(x.name); Text(x.fields).font(.caption).foregroundStyle(.secondary) }.lineLimit(1)
-                    }
-                }
+            ForEach(c.indexes.filter { _ in matches(c.name) }) { x in
+                HStack(spacing: 5) { icon("bolt").scaleEffect(0.8); Text(x.name); Spacer(minLength: 4); Text(x.fields).font(.caption).foregroundStyle(.tertiary) }
+                    .lineLimit(1).help("\(x.unique ? "Unique index" : "Index") on \(x.fields)")
             }
+        } label: {
+            HStack(spacing: 5) {
+                icon("tablecells", .accentColor)
+                Text(c.name).lineLimit(1)
+                Spacer(minLength: 4)
+                if let n = store.counts[c.name] { Text(n.formatted(.number.notation(.compactName))).font(.caption).monospacedDigit().foregroundStyle(.tertiary).help("\(n.formatted()) rows") }
+            }
+            .contextMenu { tableMenu(c) }
+            .tag(Page.collection(c.name))
         }
-        .contextMenu {
-            let n = AQL.short(c.name), fields = c.fields.map { AQL.short($0.name) }
-            Button("View Data") { store.page = .collection(c.name) }
-            Button("Query Tool") { store.newQuery("FIND RECORDS IN \(n) LIMIT 100;") }
-            Menu("Scripts") {
-                Button("Create") { store.newQuery(c.definition) }
-                Button("Find") { store.newQuery("FIND \(fields.joined(separator: ", "))\n  IN \(n)\n  WHERE \(fields[0]) = ?;") }
-                Button("Insert") { store.newQuery("INSERT INTO \(n) {\n  " + fields.map { $0 + ": ?" }.joined(separator: ",\n  ") + "\n};") }
-                Button("Update") { store.newQuery("UPDATE \(n)\n  SET \(fields.last ?? "") = ?\n  WHERE \(fields[0]) = ?;") }
-                Button("Remove") { store.newQuery("REMOVE FROM \(n)\n  WHERE \(fields[0]) = ?;") }
-            }
-            Divider()
-            Button("Delete Collection…") { dropping = c }.disabled(store.branch != "main")
+    }
+
+    @ViewBuilder private func tableMenu(_ c: Collection) -> some View {
+        let n = AQL.short(c.name), fields = c.fields.map { AQL.short($0.name) }
+        Button("Open") { store.page = .collection(c.name) }
+        Button("Open in New Tab") { store.page = .collection(c.name); store.keep(tab: .collection(c.name)) }
+        Button("Query This Table") { store.newQuery("FIND RECORDS IN \(n) LIMIT 100;") }
+        Divider()
+        Button("Copy Name") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(c.name, forType: .string) }
+        Menu("New Script") {
+            Button("Create") { store.newQuery(c.definition) }
+            Button("Find") { store.newQuery("FIND \(fields.joined(separator: ", "))\n  IN \(n)\n  WHERE \(fields[0]) = ?;") }
+            Button("Insert") { store.newQuery("INSERT INTO \(n) {\n  " + fields.map { $0 + ": ?" }.joined(separator: ",\n  ") + "\n};") }
+            Button("Update") { store.newQuery("UPDATE \(n)\n  SET \(fields.last ?? "") = ?\n  WHERE \(fields[0]) = ?;") }
+            Button("Delete") { store.newQuery("REMOVE FROM \(n)\n  WHERE \(fields[0]) = ?;") }
         }
+        Divider()
+        Button("Delete Table…") { dropping = Drop(name: c.name, isView: false) }.disabled(store.branch != "main")
+    }
+
+    private func view(_ v: Shown) -> some View {
+        HStack(spacing: 5) { icon("eye", .accentColor); Text(v.name).lineLimit(1) }.help(v.query)
+            .contextMenu {
+                Button("Open") { store.page = .view(v.name) }
+                Button("Query This View") { store.newQuery("SELECT * FROM \(AQL.short(v.name)) LIMIT 100;") }
+                Button("Show Definition") { store.newQuery(v.definition) }
+                Divider()
+                Button("Delete View…") { dropping = Drop(name: v.name, isView: true) }.disabled(store.branch != "main")
+            }
+            .tag(Page.view(v.name))
+    }
+
+    private func query(_ x: SavedQuery) -> some View {
+        HStack(spacing: 5) { icon("terminal"); Text(x.name).lineLimit(1) }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+            .onTapGesture { store.open(saved: x) }
+            .accessibilityAddTraits(.isButton)
+            .contextMenu {
+                Button("Open") { store.open(saved: x) }
+                Button("Rename…") { store.askToRename(x) }
+                Button("Delete", role: .destructive) { store.remove(saved: x.name) }
+            }
     }
 }
 
@@ -411,16 +485,22 @@ struct TabStrip: View {
                         HStack(spacing: 6) {
                             Image(systemName: store.symbol(t)).font(.caption).foregroundStyle(.secondary)
                             Text(store.title(t)).font(.callout).italic(store.preview == t).lineLimit(1)
+                            if store.unsaved(t) { Circle().fill(.orange).frame(width: 6, height: 6).help("Not saved").accessibilityLabel("Not saved") }
                             Button { store.askToClose(t) } label: { Image(systemName: "xmark").font(.system(size: 8, weight: .bold)).frame(width: 14, height: 14).contentShape(Rectangle()) }
                                 .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("Close \(store.title(t))")
                         }
-                        .padding(.horizontal, 10).frame(height: 28)
+                        .padding(.horizontal, 10).frame(height: 30)
                         .background(on ? Color(nsColor: .textBackgroundColor) : .clear, ignoresSafeAreaEdges: [])
                         .overlay(alignment: .top) { if on { Rectangle().fill(Color.accentColor).frame(height: 2) } }
                         .overlay(alignment: .trailing) { Divider() }
                         .contentShape(Rectangle())
                         .simultaneousGesture(TapGesture(count: 2).onEnded { store.keep(tab: t) })
                         .onTapGesture { store.page = t }
+                        .contextMenu {
+                            if store.preview == t { Button("Keep Open") { store.keep(tab: t) } }
+                            Button("Close") { store.askToClose(t) }
+                            Button("Close Others") { store.closeOthers(than: t) }.disabled(store.tabs.count < 2)
+                        }
                         .accessibilityAddTraits(on ? [.isButton, .isSelected] : .isButton)
                     }
                 }
@@ -436,8 +516,9 @@ struct StatusBar: View {
     @EnvironmentObject var store: Store
     var body: some View {
         HStack(spacing: 14) {
-            HStack(spacing: 5) { Circle().fill(.green).frame(width: 6, height: 6); Text(store.sharesServer ? "Connected to a running server" : "Connected, serving this database") }
-            Text("\(store.agent)@\(store.branch)").font(.caption.monospaced())
+            HStack(spacing: 5) { Circle().fill(.green).frame(width: 6, height: 6); Text(store.sharesServer ? "Connected to a running server" : "Connected") }
+            Text("Branch \(store.branch)")
+            Text("Acting as \(store.agent)")
             if !store.canWrite { Text("read-only branch").foregroundStyle(.orange) }
             if store.queries.values.contains(where: \.inTransaction) { Text("transaction open").foregroundStyle(.orange) }
             if store.slow {
@@ -448,7 +529,7 @@ struct StatusBar: View {
                 }
             }
             Spacer()
-            Text(store.directory?.path ?? "").truncationMode(.head).textSelection(.enabled)
+            Text(((store.directory?.path ?? "") as NSString).abbreviatingWithTildeInPath).truncationMode(.head).textSelection(.enabled)
         }
         .font(.caption).foregroundStyle(.secondary).lineLimit(1).padding(.horizontal, 10).frame(height: 22)
         .background(.quaternary.opacity(0.35))
@@ -460,7 +541,7 @@ struct Workspace: View {
 
     var body: some View {
         NavigationSplitView {
-            Sidebar().navigationSplitViewColumnWidth(min: 190, ideal: 230, max: 380)
+            Sidebar().navigationSplitViewColumnWidth(min: 200, ideal: 250, max: 420)
         } detail: {
             VStack(spacing: 0) {
                 TabStrip()
@@ -481,7 +562,8 @@ struct Workspace: View {
         .navigationTitle(store.name)
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
-                Button { store.newQuery() } label: { Label("Query Tool", systemImage: "terminal").labelStyle(.titleAndIcon) }.help("New query (⌘T)")
+                Button { store.newQuery() } label: { Label("New Query", systemImage: "terminal").labelStyle(.titleAndIcon) }.help("New query (⌘T)")
+                Button { Task { await store.refresh() } } label: { Label("Refresh", systemImage: "arrow.clockwise") }.help("Read everything again (⌘R)")
                 Menu {
                     Section("Work on a branch") {
                         ForEach(store.openBranches) { b in
@@ -500,7 +582,7 @@ struct Workspace: View {
                 } label: { Label(store.agent, systemImage: "person.crop.circle").labelStyle(.titleAndIcon) }
                     .help("The agent that changes are recorded under")
                 Button { store.searching = true } label: { Label("Go to Anything", systemImage: "magnifyingglass") }
-                    .help("Go to any page, claim, collection or action (⌘K)")
+                    .help("Go to any page, claim, table or action (⌘K)")
             }
         }
         .sheet(item: $store.form) { f in
@@ -535,6 +617,7 @@ struct Workspace: View {
         case .tasks: Tasks()
         case .health: Health()
         case .query(let n): if let q = store.queries[n] { Query(tab: q) }
+        case .view(let name): if let v = store.views.first(where: { $0.name == name }) { ViewRows(view: v) }
         case .collection(let name): if let c = store.collections.first(where: { $0.name == name }) { Records(collection: c) }
         }
     }

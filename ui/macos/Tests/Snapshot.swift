@@ -11,6 +11,9 @@ import SwiftUI
         guard let db = env["AUREX_DB"], let out = env["AUREX_OUT"] else { return }
         // Nothing left from the last run may open again.
         if let id = Bundle.main.bundleIdentifier { UserDefaults.standard.removePersistentDomain(forName: id) }
+        // AppKit would bring windows back into sight.
+        let free: @convention(block) (NSWindow, NSRect, NSScreen?) -> NSRect = { _, r, _ in r }
+        method_setImplementation(class_getInstanceMethod(NSWindow.self, #selector(NSWindow.constrainFrameRect(_:to:)))!, imp_implementationWithBlock(free))
         // In the background, macOS would stretch every pause.
         awake = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical], reason: "checks")
         // The checks send their events to the window itself. Real ones, from whoever is using
@@ -26,6 +29,13 @@ import SwiftUI
         }
     }
 
+    /// Out of sight, and deaf to clicks wherever it ends up.
+    static func away(_ w: NSWindow) {
+        w.ignoresMouseEvents = true
+        w.setFrameOrigin(NSPoint(x: -6000, y: 200))
+        if w.frame.minX > -5000 { print("the window stays in sight at \(w.frame.origin)") }
+    }
+
     static func pause(_ ms: UInt64 = 400) async { try? await Task.sleep(nanoseconds: ms * 1_000_000) }
 
     static func run(_ store: Store, _ db: URL, _ out: URL) async throws {
@@ -33,9 +43,20 @@ import SwiftUI
         try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
         let window = NSApp.windows.first { $0.contentView != nil && $0.frame.width > 400 }!
         window.setContentSize(NSSize(width: 1180, height: 760))
+        // Out of the way of whoever is using the Mac.
+        NSApp.setActivationPolicy(.accessory)
+        away(window)
         func shoot(_ name: String, _ w: NSWindow) throws {
             let v = w.contentView!.superview ?? w.contentView!
             v.layoutSubtreeIfNeeded()
+            // As it is on the screen, with what lies under the translucent parts. An app may
+            // look at its own windows, but Swift no longer offers the function.
+            typealias Look = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
+            if let f = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImage"),
+               let image = unsafeBitCast(f, to: Look.self)(.null, 1 << 3, UInt32(w.windowNumber), 1)?.takeRetainedValue(), image.width >= Int(v.bounds.width) {
+                try NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])!.write(to: out.appendingPathComponent(name + ".png"))
+                return
+            }
             let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds)!
             v.cacheDisplay(in: v.bounds, to: rep)
             try rep.representation(using: .png, properties: [:])!.write(to: out.appendingPathComponent(name + ".png"))
@@ -43,6 +64,7 @@ import SwiftUI
         func form<V: View>(_ name: String, _ v: V) async throws {
             let w = NSWindow(contentViewController: NSHostingController(rootView: v.environmentObject(store)))
             w.orderFront(nil)
+            away(w)
             await pause()
             try shoot(name, w)
             w.close()
@@ -52,13 +74,22 @@ import SwiftUI
         await store.open(db)
         guard store.phase == .open else { throw Failure(message: store.problem ?? "not open") }
         let sales = store.newQuery("-- Sales by region\nFIND customer.region.name AS region, COUNT(*) AS orders, SUM(total) AS sales\n  IN orders GROUP BY customer.region.name ORDER BY sales DESC;\nRECALL acme WHERE confidence > 0.5 LIMIT 3;\n")
+        // The other half of the checks, which runs beside the first on a copy of the database.
+        if ProcessInfo.processInfo.environment["AUREX_PART"] == "2" {
+            await sales.run(sales.text)
+            try await rows(store, window, shoot)
+            try await branching(store, window, shoot)
+            try await actions(store, sales, window, shoot)
+            print("done")
+            return
+        }
         let pages: [(String, Page)] = [("01-overview", .overview), ("02-claims", .claims), ("03-decisions", .decisions), ("04-review", .review),
                                        ("05-relations", .relations), ("06-tasks", .tasks), ("07-branches", .branches),
                                        ("08-records", .collection("customers")), ("10-health", .health), ("11-aql", .query(1))]
         for (name, page) in pages {
             store.page = page
             if page == .query(1) { await sales.run(sales.text) }
-            await pause()
+            await pause(700)
             try shoot(name, window)
         }
         let customers = store.collections.first { $0.name == "customers" }!
@@ -93,8 +124,6 @@ import SwiftUI
         try await form("41-import", ImportSheet(collection: store.collections.first { $0.name == "customers" }!,
                                                 text: "Name;id;tier;since\nVandelay;20;2;2025-01-01\n\"Stark; Sons\";21;many;\nWayne;22;1;\n", from: "customers.csv"))
         try await form("42-changes", Changes(statements: ["UPDATE customers SET name = \"Globex Ltd\", tier = 2 WHERE id = 2", "UPDATE customers SET since = NULL WHERE id = 5"], discard: {}, save: {}))
-        try await branching(store, window, shoot)
-        try await actions(store, sales, window, shoot)
         try await again(store, db)
         store.page = .overview
         await pause()
@@ -135,6 +164,7 @@ import SwiftUI
             }
         }
         window.makeKeyAndOrderFront(nil)
+        away(window)
         store.page = .overview
         store.searching = true
         await pause()
@@ -306,7 +336,7 @@ import SwiftUI
         if arrows().count > 2 { arrows()[2].performClick(nil) }
         await pause()
         await expect(store.page == .collection("customers") && grid("tier")?.grid?.rows.map { $0[0] } == [.int(2)], "an arrow opens the record it refers to: \(store.looks["customers"]?.clause ?? "")")
-        let back = grid("tier")?.grid?.actions?(0, 0).first { $0.title.hasPrefix("Records That Refer") }?.children
+        let back = grid("tier")?.grid?.actions?(0, 0).first { $0.title.hasPrefix("Rows That Refer") }?.children
         check(back?.map(\.title) == ["orders by customer"], "a record offers what refers to it: \(back?.map(\.title) ?? [])")
         back?.first?.run()
         await pause()
@@ -387,6 +417,109 @@ import SwiftUI
         check(failed == nil && now == .int(Int64(was + 20_000)), String(format: "20,000 rows are added in %.1f s", spent))
         await store.change("REMOVE FROM regions WHERE id >= 100", quiet: true)
         store.looks["customers"] = nil
+    }
+
+    /// Adding and deleting rows, reading views, and what the query editor offers.
+    static func rows(_ store: Store, _ window: NSWindow, _ shoot: (String, NSWindow) throws -> Void) async throws {
+        func find<V: NSView>(_ type: V.Type, in v: NSView?) -> [V] {
+            guard let v, !v.isHiddenOrHasHiddenAncestor else { return [] }
+            return ((v as? V).map { [$0] } ?? []) + v.subviews.flatMap { find(type, in: $0) }
+        }
+        func table(_ column: String) -> CopyingTable? {
+            find(CopyingTable.self, in: window.contentView).first { ($0.delegate as? Grid.Coordinator)?.grid.map { column == "name" ? $0.columns == ["id", "name"] : $0.columns.contains(column) } == true }
+        }
+        func grid(_ column: String) -> Grid? { (table(column)?.delegate as? Grid.Coordinator)?.grid }
+        func key(_ s: String, _ code: UInt16 = 0) {
+            window.sendEvent(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                                              characters: s, charactersIgnoringModifiers: s, isARepeat: false, keyCode: code)!)
+        }
+        func stored() async throws -> [String] { try await store.read("FIND name IN regions ORDER BY id").rows.map { $0[0].display } }
+
+        await store.change("REMOVE FROM regions WHERE id = 8", quiet: true)
+        store.newQuery("FIND")
+        await pause()
+        await until(typing(window))
+        store.page = .collection("regions")
+        await until(grid("name")?.columns.count == 2 && grid("name")?.rows.count == 3)
+        await expect(!typing(window), "an editor that is not shown lets go of the keyboard")
+        store.widths["regions"] = nil
+        let before = try await stored()
+        await shortcut(window, "i", 34, .command)
+        await until(typing(window))
+        key("5"); key("\t", 48)
+        await pause(300)
+        for c in "Coast" { key(String(c)) }
+        key("\r", 36)
+        await expect(grid("name")?.rows.last == [.int(5), .text("Coast")] && grid("name")?.added == [3], "a new row is typed into the grid: \(grid("name")?.rows.last.map { $0.map(\.display) } ?? [])")
+        table("name")?.selectRowIndexes([2], byExtendingSelection: false)
+        await pause(200)
+        window.makeFirstResponder(table("name"))
+        key("\u{7F}", 51)
+        await expect(grid("name")?.removed == [2], "Delete marks a row")
+        await pause(200)
+        try shoot("45-pending", window)
+        check(try await stored() == before && store.drafts == [.collection("regions")], "nothing is saved yet")
+        key("\u{7F}", 51)
+        await expect(grid("name")?.removed == [], "and again takes that back")
+        await pause(200)
+        // Row 3 has customers, so deleting it is refused, and then nothing at all is saved.
+        key("\u{7F}", 51)
+        await until(grid("name")?.removed == [2])
+        func confirm() async {
+            await shortcut(window, "s", 1, .command)
+            await until(window.attachedSheet != nil)
+            find(NSButton.self, in: window.attachedSheet?.contentView).first { $0.title == "Save and Delete" }?.performClick(nil)
+            await until(window.attachedSheet == nil || store.problem != nil)
+        }
+        await confirm()
+        await expect(store.problem != nil, "a refused deletion is reported: \(store.problem ?? "nothing")")
+        store.problem = nil
+        await until(window.attachedSheet == nil)
+        check(try await stored() == before && grid("name")?.rows.count == 4, "saving is all or nothing, and the changes stay")
+        await until(grid("name")?.removed == [2])
+        window.makeFirstResponder(table("name"))
+        key("\u{7F}", 51)
+        await until(grid("name")?.removed == [])
+        await shortcut(window, "s", 1, .command)
+        try await expect(try await stored() == before + ["Coast"] && store.drafts.isEmpty, "the new row is saved")
+        await until(grid("name")?.added == [] && grid("name")?.rows.count == 4)
+        table("name")?.selectRowIndexes([3], byExtendingSelection: false)
+        await pause(200)
+        window.makeFirstResponder(table("name"))
+        key("\u{7F}", 51)
+        await until(grid("name")?.removed == [3])
+        await confirm()
+        try await expect(try await stored() == before && store.drafts.isEmpty, "and deleted again, once confirmed")
+        await until(window.attachedSheet == nil)
+        await expect(store.counts["regions"] == 3 && store.counts["orders"] == 6, "the sidebar counts rows: \(store.counts)")
+
+        check(await store.change("CREATE VIEW paid AS SELECT id, total FROM orders WHERE paid = TRUE"), "a view is made: \(store.problem ?? "")")
+        store.page = .view("paid")
+        await expect(grid("total")?.rows.count == 4, "a view shows its rows (\(grid("total")?.rows.count ?? -1))")
+        grid("total")?.onSort?("total", false)
+        await expect(grid("total")?.rows.first?.last == .int(120000) && grid("total")?.rows.last?.last == .int(8000), "and sorts them: \(grid("total")?.rows.map { $0[1].display } ?? [])")
+        await pause(200)
+        try shoot("46-view", window)
+        await store.change("DROP VIEW paid", quiet: true)
+        await expect(!store.tabs.contains(.view("paid")) && store.views.isEmpty, "its tab closes with it")
+
+        let q = store.newQuery("FIND id IN customers;\nFIND id, total IN orders ORDER BY id;\n")
+        await until(typing(window))
+        (window.firstResponder as? NSTextView)?.setSelectedRange(NSRange(location: 30, length: 0))
+        await pause(300)
+        await shortcut(window, "\r", 36, [.command, .shift])
+        await expect(q.tables.count == 1 && q.tables[0].columns == ["id", "total"], "⇧⌘↩ runs the statement the cursor is in: \(q.tables.map(\.columns))")
+        await until(grid("total") != nil)
+        grid("total")?.onSort?("total", true)
+        await expect(grid("total")?.rows.first?.last == .int(8000) && q.tables[0].rows[0][0] == .int(1), "results sort without running again")
+        try shoot("47-sorted", window)
+        store.keep(tab: .collection("regions"))
+        let from = store.page, all = store.tabs.count
+        for _ in 0..<all { store.step(1) }
+        check(store.page == from, "stepping through the tabs comes round again")
+        store.close(tab: .query(q.number))
+        store.close(tab: .collection("regions"))
+        await store.change("INSERT INTO regions {id: 8, name: \"South\"}", quiet: true)
     }
 
     /// Editing records on a branch, by typing into the grid, and merging it.

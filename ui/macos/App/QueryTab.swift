@@ -3,7 +3,7 @@ import SwiftUI
 /// One query editor. Each has a session of its own, so a transaction typed into one never
 /// picks up, or is undone by, what the pages or other editors do.
 @MainActor final class QueryTab: ObservableObject {
-    enum Panel: String, CaseIterable { case data = "Data Output", messages = "Messages", plan = "Explain", history = "History" }
+    enum Panel: String, CaseIterable { case data = "Results", messages = "Messages", plan = "Explain", history = "History" }
     struct Line: Identifiable { let id = UUID(); var text: String; var failed = false }
 
     let number: Int
@@ -59,7 +59,8 @@ import SwiftUI
         _ = try? await connection.exec(store.position)
     }
 
-    func run(_ statements: String, explain: String? = nil) async {
+    /// Runs statements, which are at a place in the text if it is given.
+    func run(_ statements: String, explain: String? = nil, from: Int? = nil) async {
         let typed = statements.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !running, !closed, !typed.isEmpty else { return }
         idle?.cancel()
@@ -79,7 +80,7 @@ import SwiftUI
             error = r.error
             // An added word moves the first line along.
             mark = r.error.flatMap { AQL.position(of: $0, in: (explain ?? "") + typed) }.flatMap { at in
-                let start = (text as NSString).range(of: typed).location, within = at - (explain ?? "").utf16.count
+                let start = from ?? (text as NSString).range(of: typed).location, within = at - (explain ?? "").utf16.count
                 return start == NSNotFound || within < 0 ? nil : start + within
             }
             var said: [Line] = []

@@ -19,7 +19,7 @@ struct Palette: View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                KeyField(text: $text, placeholder: "Go to a page, claim, collection or action") { key in
+                KeyField(text: $text, placeholder: "Go to a page, claim, table or action") { key in
                     switch key {
                     case .up: chosen = max(0, chosen - 1)
                     case .down: chosen = min(items.count - 1, chosen + 1)
@@ -88,7 +88,8 @@ struct Palette: View {
         }
         all.append(Item(title: "New Query", detail: "Action", symbol: "terminal") { store.newQuery() })
         for p in store.tabs { if case .query = p { all.append(Item(title: store.title(p), detail: "Tab", symbol: "terminal") { store.page = p }) } }
-        for c in store.collections { all.append(Item(title: c.name, detail: "Collection", symbol: "tablecells") { store.page = .collection(c.name) }) }
+        for c in store.collections { all.append(Item(title: c.name, detail: "Table", symbol: "tablecells") { store.page = .collection(c.name) }) }
+        for v in store.views { all.append(Item(title: v.name, detail: "View", symbol: "eye") { store.page = .view(v.name) }) }
         for x in store.saved { all.append(Item(title: x.name, detail: "Saved query", symbol: "bookmark") { store.open(saved: x) }) }
         for f in Store.Form.allCases where store.canWrite || ![.claim, .decision].contains(f) {
             all.append(Item(title: f.rawValue + "…", detail: "Action", symbol: "plus") { store.form = f })

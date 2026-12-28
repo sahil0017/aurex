@@ -115,6 +115,51 @@ struct Collection: Identifiable, Hashable {
     }
 }
 
+/// A saved SELECT that is read like a table.
+struct Shown: Identifiable, Hashable {
+    var name: String
+    var query: String
+    var id: String { name }
+
+    init(_ r: Row) { (name, query) = (r.text("view"), r.text("query")) }
+
+    var definition: String { "CREATE VIEW \(AQL.short(name)) AS\n\(query);\n" }
+}
+
+/// What was changed in a table and is not saved yet.
+struct Pending: Equatable {
+    /// By primary key and then column.
+    var edits: [[Value]: [String: Value]] = [:]
+    var added: [New] = []
+    var removed: Set<[Value]> = []
+    struct New: Equatable { var id = UUID(); var values: [String: Value] = [:] }
+
+    /// Changed values, new rows and rows to delete.
+    var count: Int { edits.reduce(0) { $0 + (removed.contains($1.key) ? 0 : $1.value.count) } + added.count + removed.count }
+    var isEmpty: Bool { edits.isEmpty && added.isEmpty && removed.isEmpty }
+
+    /// The statements that save it, with their values written by add. Rows are deleted
+    /// first, so that a new one can take the place of one.
+    func statements(_ c: Collection, _ add: (Value) -> String) -> [String] {
+        let before = { (a: [Value], b: [Value]) -> Bool in
+            for (x, y) in zip(a, b) where x != y { return (x.number ?? 0, x.display) < (y.number ?? 0, y.display) }
+            return false
+        }
+        let n = AQL.short(c.name)
+        var out = removed.sorted(by: before).map { "REMOVE FROM \(n) WHERE \(c.isRecord($0, add))" }
+        for (key, fields) in edits.sorted(by: { before($0.key, $1.key) }) where !removed.contains(key) {
+            let set = fields.sorted { $0.key < $1.key }.map { "\(AQL.short($0)) = \(add($1))" }.joined(separator: ", ")
+            out.append("UPDATE \(n) SET \(set) WHERE \(c.isRecord(key, add))")
+        }
+        for r in added {
+            // What was left empty gets its default.
+            let given = c.fields.filter { r.values[$0.name, default: .null] != .null }
+            out.append("INSERT INTO \(n) { " + given.map { "\(AQL.short($0.name)): \(add(r.values[$0.name]!))" }.joined(separator: ", ") + " }")
+        }
+        return out
+    }
+}
+
 struct Claim: Identifiable, Hashable {
     var id: String
     var depth: Int

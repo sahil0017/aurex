@@ -110,6 +110,49 @@ enum AQL {
         return before + lines[line - 1].unicodeScalars.prefix(column - 1).reduce(0) { $0 + ($1.value > 0xFFFF ? 2 : 1) }
     }
 
+    /// The statement that a place in the text is in, without the semicolon that ends it.
+    /// After the last one, or between two, it is the one before. In UTF-16 units.
+    static func statement(in text: String, at place: Int) -> NSRange? {
+        let s = Array(text.utf16), at = min(max(place, 0), s.count)
+        let (quote, apostrophe, dash, slash, star, line, end) = (34, 39, 45, 47, 42, 10, 59) as (UInt16, UInt16, UInt16, UInt16, UInt16, UInt16, UInt16)
+        var i = 0, first = -1, last = -1, found: NSRange?
+        /// Whether to look no further.
+        func close(_ stop: Int) -> Bool {
+            defer { first = -1 }
+            guard first >= 0 else { return false }
+            if found == nil || first <= at { found = NSRange(location: first, length: last - first) }
+            return at <= stop
+        }
+        while i < s.count {
+            let c = s[i], next = i + 1 < s.count ? s[i + 1] : 0
+            var j = i + 1
+            if c == dash && next == dash {
+                while j < s.count && s[j] != line { j += 1 }
+                i = j
+                continue
+            } else if c == slash && next == star {
+                j = i + 2
+                while j < s.count && !(s[j] == star && j + 1 < s.count && s[j + 1] == slash) { j += 1 }
+                i = min(j + 2, s.count)
+                continue
+            } else if c == quote || c == apostrophe {
+                while j < s.count && s[j] != c { j += 1 } // a doubled quote starts another text at once
+                j = min(j + 1, s.count)
+            } else if c == end {
+                if close(i) { return found }
+                i = j
+                continue
+            }
+            if c > 32 {
+                if first < 0 { first = i }
+                last = j
+            }
+            i = j
+        }
+        _ = close(s.count)
+        return found
+    }
+
     /// Splits at a separator that is outside quotes and brackets.
     static func split(_ s: String, at separator: Character) -> [String] {
         var parts = [""], quote: Character?, depth = 0
@@ -172,6 +215,19 @@ struct ResultSet: Identifiable {
     var csv: String {
         let cell = { (s: String) in s.contains { ",\"\n\r".contains($0) } ? AQL.quote(s) : s }
         return ([columns.map(cell)] + rows.map { $0.map { cell($0.display) } }).map { $0.joined(separator: ",") + "\r\n" }.joined()
+    }
+
+    /// A list of objects, with numbers and yes or no kept as such.
+    var jsonText: String {
+        let word = { (s: String) in String(decoding: (try? JSONSerialization.data(withJSONObject: s, options: [.fragmentsAllowed, .withoutEscapingSlashes])) ?? Data(), as: UTF8.self) }
+        let names = columns.map(word)
+        let lines = rows.map { r in
+            "  {" + zip(names, r).map { n, v in
+                if case .text(let s) = v { return "\(n): \(word(s))" }
+                return "\(n): \(v == .null ? "null" : v.display)"
+            }.joined(separator: ", ") + "}"
+        }
+        return lines.isEmpty ? "[]\n" : "[\n" + lines.joined(separator: ",\n") + "\n]\n"
     }
 
     /// Rows whose cells are found by column name.

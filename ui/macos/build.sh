@@ -70,5 +70,11 @@ rm -rf "build/$NAME.app"
 ditto "$APP" "build/$NAME.app"
 echo "built $PWD/build/$NAME.app"
 if [ "${1:-}" = snapshot ]; then
-	AUREX_DB=$2 AUREX_OUT=$3 "build/$NAME.app/Contents/MacOS/AUREX"
+	# In two halves at once, the second on a copy.
+	rm -rf "$2.second"
+	cp -R "$2" "$2.second"
+	AUREX_DB=$2 AUREX_OUT=$3 "build/$NAME.app/Contents/MacOS/AUREX" &
+	first=$!
+	AUREX_PART=2 AUREX_DB=$2.second AUREX_OUT=$3 "build/$NAME.app/Contents/MacOS/AUREX"
+	wait "$first"
 fi

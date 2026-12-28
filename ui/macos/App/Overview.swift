@@ -34,9 +34,9 @@ struct Overview: View {
                         }
                     }
                 }
-                panel("Collections", count: store.collections.count, action: ("New…", { store.form = .collection })) {
-                    if sizes.isEmpty { note("No collections yet.") } else {
-                        table(["collection", "records", "fields", "indexes", "refers to"], sizes) { store.page = .collection(store.collections[$0].name) }
+                panel("Tables", count: store.collections.count, action: ("New…", { store.form = .collection })) {
+                    if sizes.isEmpty { note("No tables yet.") } else {
+                        table(["table", "rows", "columns", "indexes", "refers to"], sizes) { store.page = .collection(store.collections[$0].name) }
                     }
                 }
                 HStack(alignment: .top, spacing: 14) {
@@ -58,7 +58,7 @@ struct Overview: View {
     private func note(_ s: String) -> some View { Text(s).font(.callout).foregroundStyle(.secondary).padding(10) }
 
     private func table(_ columns: [String], _ rows: [[Value]], open: @escaping (Int) -> Void) -> some View {
-        Grid(columns: columns, rows: rows, numbersFrom: nil, onOpen: open).frame(height: CGFloat(min(rows.count, 12)) * 21 + 32)
+        Grid(columns: columns, rows: rows, numbersFrom: nil, onOpen: open).frame(height: CGFloat(min(rows.count, 12)) * 22 + 32)
     }
 
     private func panel<V: View>(_ title: String, count: Int?, action: (String, () -> Void), @ViewBuilder _ content: () -> V) -> some View {
@@ -88,7 +88,7 @@ struct Overview: View {
                 [.text(c.name), n.rows.first?.first ?? .null, .int(Int64(c.fields.count)), .int(Int64(c.indexes.count)),
                  .text(c.fields.map(\.references).filter { !$0.isEmpty }.joined(separator: ", "))]
             }
-            facts = [("Records", sizes.reduce(0) { $0 + Int($1[1].number ?? 0) }.formatted()), ("Claims recorded", max(0, sum(r[0], "claims") - decisions).formatted()),
+            facts = [("Rows", sizes.reduce(0) { $0 + Int($1[1].number ?? 0) }.formatted()), ("Claims recorded", max(0, sum(r[0], "claims") - decisions).formatted()),
                      ("Decisions", decisions.formatted()), ("Relations", sum(r[3], "edges").formatted()), ("Agents", store.agents.count.formatted()),
                      ("Open branches", store.openBranches.count.formatted()), ("Size on disk", await Self.size(of: store.directory))]
             (tasks, routes, error) = (r[2], r[4], nil)
