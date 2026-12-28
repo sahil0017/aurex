@@ -6,6 +6,7 @@ import (
 	"math/rand"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,12 +18,21 @@ type env struct {
 	t   testing.TB
 	db  *DB
 	s   *Session
+	mu  sync.Mutex // embeddings are saved in the background
 	now time.Time
+}
+
+// tick is a clock that moves on by a second each time.
+func (e *env) tick() time.Time {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.now = e.now.Add(time.Second)
+	return e.now
 }
 
 func setup(t testing.TB) *env {
 	e := &env{t: t, now: time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)}
-	db, err := Open("/db", Options{Engine: engine.Options{FS: vfs.NewMem()}, Now: func() time.Time { e.now = e.now.Add(time.Second); return e.now }})
+	db, err := Open("/db", Options{Engine: engine.Options{FS: vfs.NewMem()}, Now: e.tick})
 	if err != nil {
 		t.Fatal(err)
 	}
