@@ -570,7 +570,6 @@ Earlier addresses still work. 0.7.2 can open the same databases.
 
 **Version 0.7.2** loads embeddings when it starts, and prepares `NEAR … APPROXIMATE` in the
 background, so the first search after a restart no longer waits for that.
-0.7.1 can open the same databases.
 
 **Upgrading from 0.6.0 or earlier to 0.7:** make a backup first. It converts the database when it first opens it, and
 0.6.0 and earlier then refuse it. Claims take less space; run `compact` afterwards to make the file
