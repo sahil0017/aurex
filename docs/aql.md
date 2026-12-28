@@ -182,8 +182,10 @@ kept in groups, and only the groups most like the search are looked in.
   of hidden claims then count only those looked at, and claims without an embedding are not
   counted.
 - With fewer than 10,000 embeddings, or a subject, every one is compared as usual.
-- Groups are held in memory and not saved. The first such search after opening the database
-  makes them, so it takes longer, as does a later one once there are twice as many embeddings.
+- Groups are held in memory and not saved. `aurex-cli serve` makes them in the background when it
+  starts, which takes about a second for 50,000 embeddings of 384 numbers. A program that opens the
+  database itself can call `db.Warm()`; otherwise the first such search has them made. Until they
+  are ready, every embedding is compared.
 - Embeddings beyond the memory set aside for them are still all read and compared.
 
 ## Branches

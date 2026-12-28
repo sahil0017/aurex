@@ -14,15 +14,16 @@ import (
 
 // Embeddings in memory can be sorted into groups of similar ones, so that a search
 // that may miss some looks only in the groups most like what it wants. Like the
-// embeddings, the groups are a copy: they are made when first asked for, and lost when
-// the database is closed.
+// embeddings, the groups are a copy: they are made by Load or when first asked for, and
+// lost when the database is closed. No search waits for them. Until they are ready it
+// compares every embedding, which takes a fraction of the time that making them does.
 
 // GroupFrom is how many embeddings there must be before a router groups them. Fewer are
 // quick to compare one by one.
 const GroupFrom = 10_000
 
 const (
-	groupTail   = 256 // entries that may wait to be put in a group; until then all are compared
+	groupTail   = 256 // entries that may wait to be put in a group; those waiting are all compared
 	groupRounds = 4   // of improving the centres
 	groupSample = 20  // entries for each group that the centres are worked out from
 )
@@ -52,10 +53,11 @@ func closest(centers [][]float32, v []float32) int {
 	return best
 }
 
-// assign finds the group of each entry, using every processor.
+// assign finds the group of each entry. It leaves a quarter of the processors to
+// others, as it runs while they search and write.
 func assign(centers [][]float32, all []vector) []int32 {
 	out := make([]int32, len(all))
-	workers := runtime.GOMAXPROCS(0)
+	workers := max(1, runtime.GOMAXPROCS(0)*3/4)
 	var next atomic.Int64
 	var wg sync.WaitGroup
 	for range workers {
@@ -121,23 +123,44 @@ func (g *groups) with(all []vector) *groups {
 	return &out
 }
 
-// groups returns groups that hold nearly every entry, or nil if there are none to use.
+// groups returns the groups there are now, or nil. If they lack many entries, or there are
+// none, it has that put right in the background.
 func (m *vectors) groups(all []vector) *groups {
 	g := m.grouped.now.Load()
 	if g != nil && len(all)-g.done <= groupTail && len(all) < 2*g.made {
 		return g
 	}
 	if !m.grouped.making.TryLock() {
-		return g // someone else is at it
+		return g // already being done
 	}
-	defer m.grouped.making.Unlock()
-	if g = m.grouped.now.Load(); g == nil || len(all) >= 2*g.made {
-		g = makeGroups(all)
-	} else if len(all) > g.done {
-		g = g.with(all)
-	}
-	m.grouped.now.Store(g)
+	go func() {
+		defer m.grouped.making.Unlock()
+		if g := m.grouped.now.Load(); g == nil || len(all) >= 2*g.made {
+			m.grouped.now.Store(makeGroups(all))
+		} else if len(all) > g.done {
+			m.grouped.now.Store(g.with(all))
+		}
+	}()
 	return g
+}
+
+// Grouped is how many embeddings are in groups.
+func (r *Router) Grouped() int {
+	r.fill.Lock()
+	defer r.fill.Unlock()
+	if g := r.vectors.grouped.now.Load(); g != nil {
+		return g.done
+	}
+	return 0
+}
+
+// WaitForGroups returns once no groups are being made, for tests.
+func (r *Router) WaitForGroups() {
+	r.fill.Lock()
+	m := r.vectors
+	r.fill.Unlock()
+	m.grouped.making.Lock()
+	defer m.grouped.making.Unlock()
 }
 
 // InMemory is how many embeddings are held in memory for this transaction to use.
@@ -159,7 +182,7 @@ type Like struct {
 // Nearest looks through at least this many embeddings, those in the groups most like the
 // one given first, and returns the claims they belong to, most alike first. A claim may be
 // listed more than once, for embeddings of its other texts. It also returns how many
-// embeddings it compared and how many there are. ok is false if there are no groups.
+// embeddings it compared and how many there are. ok is false if there are no groups yet.
 func (e *Embeddings) Nearest(to []float32, look int) (found []Like, compared, of int, ok bool) {
 	if e.m == nil {
 		return nil, 0, 0, false

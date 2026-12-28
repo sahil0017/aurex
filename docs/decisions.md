@@ -211,7 +211,11 @@ read. What it holds in memory can be thrown away at any time.
   search are compared: 5,000 embeddings or a tenth of them, whichever is more, and further
   groups while too few claims qualify. Embeddings that are in no group yet, and those the
   transaction itself wrote, are always compared. An experimental HNSW index was quicker, but
-  took 25 s to build for 20,000 and found only 45% of the true ten nearest.
+  took 25 s to build for 20,000 and found only 45% of the true ten nearest. The groups are made in
+  the background, and searches compare every embedding until then: that takes a small part of the
+  time. They are not saved, so that no write has to keep a second copy right. Sorting the centres
+  into sets too made them up to three times as fast to make, but found 76% of the ten nearest
+  instead of 85% in a hard case, so every centre is compared.
 - **LSM, hash and Epistemic PAX** are not used. Each would need a second home for the
   data, and no measured query needs them.
 

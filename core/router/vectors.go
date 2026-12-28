@@ -210,6 +210,25 @@ type Embeddings struct {
 
 // Embeddings returns the embeddings a transaction sees.
 func (r *Router) Embeddings(tx *engine.Tx) (*Embeddings, error) {
+	return r.embeddings(tx, nil)
+}
+
+// Load reads into memory the embeddings that fit, before anyone asks for them, until stop
+// returns true. What was read by then is kept. If there are enough, it then has them grouped
+// in the background. tx must be read-only.
+func (r *Router) Load(tx *engine.Tx, stop func() bool) error {
+	e, err := r.embeddings(tx, stop)
+	if err == nil && e.m != nil && e.InMemory() >= r.GroupFrom && !stop() {
+		r.mu.Lock()
+		all := e.m.all
+		r.mu.Unlock()
+		e.m.groups(all)
+	}
+	return err
+}
+
+// embeddings reads those not in memory yet. With stop, it reads only what is to stay there.
+func (r *Router) embeddings(tx *engine.Tx, stop func() bool) (*Embeddings, error) {
 	size, _, err := kv.Get[int](tx, kv.Meta, vectorSize)
 	if err != nil {
 		return nil, err
@@ -238,6 +257,9 @@ func (r *Router) Embeddings(tx *engine.Tx) (*Embeddings, error) {
 		return nil, err
 	}
 	err = c.Scan([]byte(kv.Seq(m.last+1)), nil, func(k, b []byte) error {
+		if stop != nil && (m.full || stop()) {
+			return engine.ErrStop
+		}
 		seq, at, v, err := parseVector(string(k), b)
 		if err != nil {
 			return err
@@ -245,7 +267,9 @@ func (r *Router) Embeddings(tx *engine.Tx) (*Embeddings, error) {
 		e.Loaded++
 		if tx.Writable() || m.full || !m.room.take(4*len(v)) {
 			m.full = m.full || !tx.Writable()
-			e.extra[at] = v
+			if stop == nil {
+				e.extra[at] = v
+			}
 			return nil
 		}
 		r.mu.Lock()
@@ -260,7 +284,7 @@ func (r *Router) Embeddings(tx *engine.Tx) (*Embeddings, error) {
 		m.last = seq
 		return nil
 	})
-	if err != nil {
+	if err != nil && !errors.Is(err, engine.ErrStop) {
 		return nil, err
 	}
 	return e, nil

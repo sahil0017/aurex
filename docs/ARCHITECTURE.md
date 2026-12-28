@@ -78,7 +78,7 @@ The storage engine holds the only copy of the data that counts. `core/router` ke
 the graph and the embeddings in memory as well, and checks them against the
 transaction that is reading: the graph by a version number that changes in the same
 transaction as the graph, with notes of what each commit changed, and embeddings by reading the entries added since. A copy
-that does not match is updated or bypassed. After a restart they load on first use.
+that does not match is updated or bypassed. After a restart they load on first use; a server loads the embeddings when it starts.
 
 `core/index/hash` and `core/page/epax` are separate experiments that the database does
 not use. [decisions.md](decisions.md) section 21 explains why.

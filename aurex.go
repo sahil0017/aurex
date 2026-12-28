@@ -48,6 +48,7 @@ type DB struct {
 
 	tenants tenants
 	of      *tenancy // or nil if this is not a tenant
+	closing atomic.Bool
 }
 
 func Open(dir string, o Options) (*DB, error) {
@@ -101,12 +102,23 @@ func (db *DB) start() error {
 	return err
 }
 
+// Warm starts reading embeddings into memory and returns at once, so that the first search
+// by meaning need not wait for all of them, and groups them for APPROXIMATE if there are
+// enough. Use it in a program that stays open. It reads no more than
+// Options.EmbeddingMemory, and not those of tenants. Close stops it.
+func (db *DB) Warm() {
+	go db.eng.View(func(tx *engine.Tx) error { // if this fails, so will the search, which says why
+		return db.router.Load(tx, db.closing.Load)
+	})
+}
+
 // Close waits for transactions, so close sessions first. A tenant closes with the database
 // it is in, so closing it by itself does nothing.
 func (db *DB) Close() error {
 	if db.of != nil {
 		return nil
 	}
+	db.closing.Store(true)
 	db.closeTenants()
 	db.meaning.close()
 	return db.eng.Close()

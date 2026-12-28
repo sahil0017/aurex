@@ -475,6 +475,10 @@ func checkApproximate(tx *engine.Tx, rt *router.Router, branch string, now time.
 		return 0, err
 	}
 	q.Limit, q.Approximate = limit, true
+	if _, err := ask(q); err != nil { // may have groups made for the next
+		return 0, err
+	}
+	rt.WaitForGroups()
 	got, err := ask(q)
 	if err != nil {
 		return 0, err

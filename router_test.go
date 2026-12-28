@@ -2,6 +2,7 @@ package aurex
 
 import (
 	"fmt"
+	"math"
 	"math/rand"
 	"strings"
 	"sync"
@@ -77,6 +78,9 @@ func TestApproximateSearch(t *testing.T) {
 		add(e.s, topic, i, 4000)
 	}
 	e.has(`RECALL * NEAR [0, 1, 0]`, "tax 1", "!cats", "!approximate")
+	// The first does not wait for groups to be made.
+	e.has(`RECALL * NEAR [0, 1, 0] APPROXIMATE`, "tax", "!cats", "!approximate")
+	e.db.router.WaitForGroups()
 	e.has(`RECALL * NEAR [0, 1, 0] APPROXIMATE`, "tax", "!cats", "of 12001 embeddings were compared")
 	e.has(`RECALL * NEAR [0, 1, 0] APPROXIMATE WHERE subject = "rain" LIMIT 3`, "3 claims", "rain", "!tax") // looks further until it has 3
 	e.has(`RECALL rain NEAR [0, 1, 0] APPROXIMATE`, "rain", "!approximate")
@@ -110,6 +114,71 @@ func TestApproximateSearch(t *testing.T) {
 	}
 	wg.Wait()
 	do(t, e.s, `INSPECT DATABASE`)
+}
+
+func TestWarm(t *testing.T) {
+	fs := vfs.NewMem()
+	open := func(memory int) (*DB, *Session) {
+		db, err := Open("/db", Options{Engine: engine.Options{FS: fs}, EmbeddingMemory: memory})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := db.Session("user", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return db, s
+	}
+	db, s := open(0)
+	const n = 8000 // more than an approximate search looks at
+	var q strings.Builder
+	for i := range n {
+		at := math.Pi * float64(i) / n // in all directions, so that no group has most of them
+		fmt.Fprintf(&q, "REMEMBER a%d.b = %d EMBEDDING [%.6f, %.6f];", i, i, math.Sin(at), math.Cos(at))
+	}
+	do(t, s, "BEGIN;"+q.String()+"COMMIT")
+	db.Close()
+
+	for _, c := range []struct{ memory, held int }{{0, n}, {8 * 100, 100}} { // 8 bytes each
+		db, s = open(c.memory)
+		db.Warm()
+		held := 0
+		for range 1000 {
+			if _, held, _ = db.router.Memory(); held == c.held {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if held != c.held {
+			t.Errorf("%d embeddings in memory, want %d", held, c.held)
+		}
+		want := "compare embeddings in memory"
+		if c.held < n {
+			want = fmt.Sprintf("after reading %d from the store", n-c.held)
+		}
+		contains(t, "search", do(t, s, `EXPLAIN ANALYZE RECALL * NEAR [0, 1] LIMIT 1`), []string{want})
+		contains(t, "search", do(t, s, `RECALL * NEAR [0, 1] LIMIT 1`), []string{"a0.b = 0"})
+		db.Close()
+	}
+
+	// The first approximate search finds groups already made.
+	db, s = open(0)
+	db.router.GroupFrom = 1000
+	db.Warm()
+	for i := 0; i < 1000 && db.router.Grouped() == 0; i++ {
+		time.Sleep(5 * time.Millisecond)
+	}
+	contains(t, "search", do(t, s, `RECALL * NEAR [0, 1] APPROXIMATE LIMIT 1`), []string{".b = ", "of 8000 embeddings were compared"})
+	db.Close()
+
+	// Closing does not wait for all of them, and leaves nothing running.
+	for range 50 {
+		db, _ = open(0)
+		db.Warm()
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 func TestSandboxedEmbedding(t *testing.T) {

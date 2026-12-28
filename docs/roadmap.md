@@ -39,16 +39,10 @@ premises, sandboxed agents, fenced tasks, and a [macOS app](macos-app.md).
 
 ## What is left
 
-In the suggested order. The first two groups improve what exists. The phases after them add
-several machines, and each depends on the one before.
+In the suggested order. The first group improves what exists. The phases after it add several
+machines, and each depends on the one before.
 
-### 1. Fix
-
-| What | Why | Done when |
-|---|---|---|
-| The first `NEAR ... APPROXIMATE` after a restart is slow | The groups of embeddings are kept only in memory and worked out again | The first search after a restart takes about as long as the next ones |
-
-### 2. Improve on one machine
+### 1. Improve on one machine
 
 | What | Now | Done when |
 |---|---|---|
@@ -59,7 +53,7 @@ several machines, and each depends on the one before.
 | Looking inside a running server | `INSPECT` and `EXPLAIN` | Metrics for other tools to collect, and a list of slow queries |
 | Other programs | AUREX's own clients, MCP and the web page | Decided: whether to add the PostgreSQL protocol, a REST API, or neither |
 
-### 3. Several machines (phase 5)
+### 2. Several machines (phase 5)
 
 1. **Copies:** a second server follows the first by receiving its log. Includes copying a whole
    database to a new follower, showing how far behind it is, and checking that both are the same.
@@ -71,13 +65,13 @@ several machines, and each depends on the one before.
 To decide before sharding: where a claim lives when it rests on a claim or record in another shard.
 Staleness, `WHY` and merging all follow such links.
 
-### 4. Sharding in use (phase 6)
+### 3. Sharding in use (phase 6)
 
 - Splitting, merging and moving shards while they are in use, resumable after a crash
 - Transactions and queries across shards
 - Advice on rebalancing, based on the workload
 
-### 5. A database that tunes itself (phase 7)
+### 4. A database that tunes itself (phase 7)
 
 - Notice slow queries, uneven shards and lack of space, and recommend what to do.
   [Advice on indexes](aql.md#indexes) is a first step.

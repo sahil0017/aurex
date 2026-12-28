@@ -558,6 +558,10 @@ docker start mydb
 **Upgrading from 0.3.0 or earlier:** make a backup first. Once version 0.4.1 has opened a
 database, earlier ones refuse it. Run `compact` afterwards to make an older database smaller.
 
+**Version 0.7.2** loads embeddings when it starts, and prepares `NEAR … APPROXIMATE` in the
+background, so the first search after a restart no longer waits for that. It uses the memory for
+embeddings from the start. 0.7.1 can open the same databases.
+
 **Version 0.7.1** fixes the MCP tool: a call with a missing or unknown argument is now an error.
 Before, it looked like an empty answer, or the unknown argument was ignored.
 
@@ -591,7 +595,7 @@ two causes needs a database bigger than its cache, 32 MB; the second does not. 0
 
 ## Tags and links
 
-`latest`, and one tag for each version, such as `0.7.1`, for `amd64` and `arm64`. The same images
+`latest`, and one tag for each version, such as `0.7.2`, for `amd64` and `arm64`. The same images
 are at `ghcr.io/sahil0017/aurex`.
 
 [Source](https://github.com/sahil0017/aurex) ·

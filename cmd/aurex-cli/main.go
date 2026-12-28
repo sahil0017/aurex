@@ -270,6 +270,7 @@ func serve(db *aurex.DB, dir, listen, page string, attached bool) error {
 		go func() { served <- ui.Serve() }()
 		fmt.Fprintf(os.Stderr, "web page on http://localhost:%d; log in with a token from: CREATE TOKEN FOR user\n", ui.Addr().(*net.TCPAddr).Port)
 	}
+	db.Warm()
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
 	if attached {
