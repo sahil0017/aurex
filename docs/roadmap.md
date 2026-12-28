@@ -46,7 +46,6 @@ several machines, and each depends on the one before.
 
 | What | Why | Done when |
 |---|---|---|
-| The MCP tool reports success when `aql` is missing or misspelled | An AI agent takes the empty answer for "nothing found" | The reply is an error that names the missing argument, with a test |
 | The first `NEAR ... APPROXIMATE` after a restart is slow | The groups of embeddings are kept only in memory and worked out again | The first search after a restart takes about as long as the next ones |
 
 ### 2. Improve on one machine

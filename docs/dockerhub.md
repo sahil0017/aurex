@@ -558,7 +558,10 @@ docker start mydb
 **Upgrading from 0.3.0 or earlier:** make a backup first. Once version 0.4.1 has opened a
 database, earlier ones refuse it. Run `compact` afterwards to make an older database smaller.
 
-**Upgrading to 0.7.0:** make a backup first. It converts the database when it first opens it, and
+**Version 0.7.1** fixes the MCP tool: a call with a missing or unknown argument is now an error.
+Before, it looked like an empty answer, or the unknown argument was ignored.
+
+**Upgrading from 0.6.0 or earlier to 0.7:** make a backup first. It converts the database when it first opens it, and
 0.6.0 and earlier then refuse it. Claims take less space; run `compact` afterwards to make the file
 smaller. 0.7.0 also adds the page [in a browser](#use-it-in-a-browser). To use it, create the
 container again with its port. The data stays in the volume.
@@ -588,7 +591,7 @@ two causes needs a database bigger than its cache, 32 MB; the second does not. 0
 
 ## Tags and links
 
-`latest`, and one tag for each version, such as `0.7.0`, for `amd64` and `arm64`. The same images
+`latest`, and one tag for each version, such as `0.7.1`, for `amd64` and `arm64`. The same images
 are at `ghcr.io/sahil0017/aurex`.
 
 [Source](https://github.com/sahil0017/aurex) ·

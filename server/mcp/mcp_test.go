@@ -61,3 +61,53 @@ func TestConversation(t *testing.T) {
 		t.Errorf("partial result not reported: %s", lines[3])
 	}
 }
+
+// A call that cannot mean what the caller intended must not look like an empty answer.
+func TestArguments(t *testing.T) {
+	db, err := aurex.Open("/db", aurex.Options{Engine: engine.Options{FS: vfs.NewMem()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := db.Session("user", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct{ params, want string }{
+		{`{"name":"aurex_query"}`, `argument "aql" is missing`},
+		{`{"name":"aurex_query","arguments":{}}`, `argument "aql" is missing`},
+		{`{"name":"aurex_query","arguments":{"aql":null}}`, `argument "aql" is missing`},
+		{`{"name":"aurex_query","arguments":{"query":"REMEMBER a.x = 1"}}`, `unknown argument "query"`},
+		{`{"name":"aurex_query","arguments":{"aql":"REMEMBER a.x = 1","branch":"idea"}}`, `unknown argument "branch"`},
+		{`{"name":"aurex_query","arguments":{"aql":5}}`, `argument "aql"`},
+		{`{"name":"aurex_query","arguments":{"aql":" "}}`, `holds no statement`},
+		{`{"name":"aurex_query","arguments":{"aql":"-- nothing"}}`, `holds no statement`},
+		{`{"name":"aurex_query","arguments":{"aql":"RECALL *"}}`, ``}, // nothing was saved by the above
+	} {
+		var out bytes.Buffer
+		if err := Serve(s, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":`+c.params+`}`), &out); err != nil {
+			t.Fatal(err)
+		}
+		var reply struct {
+			Result struct {
+				IsError bool
+				Content []struct{ Text string }
+			}
+		}
+		if err := json.Unmarshal(out.Bytes(), &reply); err != nil || len(reply.Result.Content) != 1 {
+			t.Fatalf("%s: %v: %s", c.params, err, out.String())
+		}
+		var body struct {
+			Results []aurex.Result
+			Error   string
+		}
+		if err := json.Unmarshal([]byte(reply.Result.Content[0].Text), &body); err != nil {
+			t.Fatal(err)
+		}
+		if reply.Result.IsError != (c.want != "") || !strings.Contains(body.Error, c.want) {
+			t.Errorf("%s: error %v %q, want %q", c.params, reply.Result.IsError, body.Error, c.want)
+		}
+		if c.want == "" && (len(body.Results) != 1 || len(body.Results[0].Rows) != 0) {
+			t.Errorf("a refused call saved something: %+v", body.Results)
+		}
+	}
+}

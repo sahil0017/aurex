@@ -7,7 +7,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"maps"
 	"slices"
 
 	"github.com/sahil0017/aurex"
@@ -103,7 +105,7 @@ func handle(s Session, line []byte) *response {
 		resp.Result = object{
 			"protocolVersion": v,
 			"capabilities":    object{"tools": object{}},
-			"serverInfo":      object{"name": "aurex", "version": "0.7.0"},
+			"serverInfo":      object{"name": "aurex", "version": "0.7.1"},
 		}
 	case "ping":
 		resp.Result = object{}
@@ -122,11 +124,8 @@ func handle(s Session, line []byte) *response {
 		}}}
 	case "tools/call":
 		var p struct {
-			Name      string `json:"name"`
-			Arguments struct {
-				AQL    string   `json:"aql"`
-				Params aql.Args `json:"params"`
-			} `json:"arguments"`
+			Name      string                     `json:"name"`
+			Arguments map[string]json.RawMessage `json:"arguments"`
 		}
 		if err := json.Unmarshal(q.Params, &p); err != nil {
 			return fail(-32602, "invalid parameters: "+err.Error())
@@ -134,8 +133,15 @@ func handle(s Session, line []byte) *response {
 		if p.Name != "aurex_query" {
 			return fail(-32602, "unknown tool "+p.Name)
 		}
-		// Statements before a failing one may have been committed, so report both.
-		results, err := s.Exec(p.Arguments.AQL, p.Arguments.Params)
+		text, params, err := arguments(p.Arguments)
+		var results []*aurex.Result
+		if err == nil {
+			// Statements before a failing one may have been committed, so report both.
+			results, err = s.Exec(text, params)
+			if err == nil && len(results) == 0 {
+				err = errors.New(`"aql" holds no statement, so nothing was run`)
+			}
+		}
 		body := struct {
 			Results []*aurex.Result `json:"results"`
 			Error   string          `json:"error,omitempty"`
@@ -159,4 +165,28 @@ func handle(s Session, line []byte) *response {
 		return fail(-32601, "unknown method "+q.Method)
 	}
 	return resp
+}
+
+// arguments reads the arguments of aurex_query. It refuses names it does not know, as the
+// caller would take the answer for one to what it meant.
+func arguments(given map[string]json.RawMessage) (text string, params aql.Args, err error) {
+	const usage = `; aurex_query takes "aql" and, if needed, "params". Nothing was run`
+	for _, name := range slices.Sorted(maps.Keys(given)) {
+		var to any
+		switch name {
+		case "aql":
+			to = &text
+		case "params":
+			to = &params
+		default:
+			return "", nil, fmt.Errorf("unknown argument %q%s", name, usage)
+		}
+		if err := json.Unmarshal(given[name], to); err != nil {
+			return "", nil, fmt.Errorf("argument %q: %w%s", name, err, usage)
+		}
+	}
+	if raw, ok := given["aql"]; !ok || string(raw) == "null" {
+		return "", nil, errors.New(`argument "aql" is missing` + usage)
+	}
+	return text, params, nil
 }
