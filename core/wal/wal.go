@@ -24,7 +24,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
+	"iter"
 	"path/filepath"
 	"strings"
 
@@ -137,11 +137,20 @@ func (l *Log) Rotate() (*Log, error) {
 	return n, l.f.Close()
 }
 
-// Commit appends a transaction and syncs it. After an error the outcome is
-// unknown until recovery, and the log must not be used again.
-func (l *Log) Commit(changes []Change) error {
+// chunk is about how much of a transaction is collected before it is written.
+const chunk = 4 << 20
+
+// Commit appends a transaction and syncs it, unless it has no changes. It reports whether
+// it had any. After an error the outcome is unknown until recovery, and the log must not be
+// used again, unless nothing was written, as when the first change is an error.
+//
+// A large transaction is written in parts. Until the last, which says that it is whole, is
+// on the disk, recovery takes the others for what is left of one that was interrupted.
+func (l *Log) Commit(changes iter.Seq2[Change, error]) (any bool, err error) {
 	tx := l.pos.LastTx + 1
 	buf := l.buf[:0]
+	written := 0
+	var ids []page.ID
 	var zeroHdr [recHeader]byte
 	rec := func(kind byte, payload []byte) {
 		at := len(buf)
@@ -149,12 +158,24 @@ func (l *Log) Commit(changes []Change) error {
 		buf = append(buf, payload...)
 		r := buf[at:]
 		le.PutUint32(r[4:], uint32(len(payload)))
-		le.PutUint64(r[8:], l.pos.LSN+uint64(at))
+		le.PutUint64(r[8:], l.pos.LSN+uint64(written+at))
 		le.PutUint64(r[16:], tx)
 		r[24] = kind
 		le.PutUint32(r, page.Checksum(r[4:]))
 	}
-	for _, c := range changes {
+	write := func() error {
+		if _, err := l.f.WriteAt(buf, segHeader+l.Size()+int64(written)); err != nil {
+			return fmt.Errorf("append to log: %w", err)
+		}
+		written += len(buf)
+		buf = buf[:0]
+		return nil
+	}
+	for c, err := range changes {
+		if err != nil {
+			return true, err
+		}
+		ids = append(ids, c.New.ID())
 		if c.Base != nil && l.imaged[c.New.ID()] {
 			if d := diff(c.Base, c.New); len(d) < len(c.New)/2 {
 				rec(kindDelta, d)
@@ -162,25 +183,31 @@ func (l *Log) Commit(changes []Change) error {
 			}
 		}
 		rec(kindImage, c.New)
+		if len(buf) >= chunk {
+			if err := write(); err != nil {
+				return true, err
+			}
+		}
+	}
+	if len(ids) == 0 {
+		return false, nil
 	}
 	rec(kindCommit, nil)
-	if cap(buf) <= 4<<20 {
-		l.buf = buf[:0]
-	} else {
-		l.buf = nil
+	if err := write(); err != nil {
+		return true, err
 	}
-	if _, err := l.f.WriteAt(buf, segHeader+l.Size()); err != nil {
-		return fmt.Errorf("append to log: %w", err)
+	if cap(buf) <= 2*chunk {
+		l.buf = buf
 	}
 	if err := l.f.Sync(); err != nil {
-		return fmt.Errorf("sync log: %w", err)
+		return true, fmt.Errorf("sync log: %w", err)
 	}
-	for _, c := range changes {
-		l.imaged[c.New.ID()] = true
+	for _, id := range ids {
+		l.imaged[id] = true
 	}
-	l.pos.LSN += uint64(len(buf))
+	l.pos.LSN += uint64(written)
 	l.pos.LastTx = tx
-	return nil
+	return true, nil
 }
 
 // diff encodes a page id followed by {u16 offset, u16 length, bytes} runs.
@@ -242,143 +269,4 @@ func segments(fs vfs.FS, dir string) ([]uint64, error) {
 		out = append(out, seq)
 	}
 	return out, nil
-}
-
-// Replay returns the latest committed version of every page in the log, and the
-// position just after the last committed transaction. found is false if there
-// are no segments.
-func Replay(fs vfs.FS, dir string, pageSize int) (pages map[page.ID]page.Page, end Position, found bool, err error) {
-	seqs, err := segments(fs, dir)
-	if err != nil || len(seqs) == 0 {
-		return nil, end, false, err
-	}
-	pages = map[page.ID]page.Page{}
-	for i, seq := range seqs {
-		start, data, err := readSegment(fs, dir, seq, pageSize)
-		if err != nil {
-			return nil, end, true, err
-		}
-		if i > 0 && (start.Seq != end.Seq+1 || start.LSN != end.LSN || start.LastTx != end.LastTx) {
-			return nil, end, true, fmt.Errorf("%w: log segment %d does not continue segment %d", page.ErrCorrupt, seq, end.Seq)
-		}
-		if end, err = replaySegment(start, data, pageSize, pages); err != nil {
-			return nil, end, true, fmt.Errorf("log segment %d: %w", seq, err)
-		}
-	}
-	for id, p := range pages {
-		if err := p.Verify(id); err != nil {
-			return nil, end, true, fmt.Errorf("replayed log: %w", err)
-		}
-	}
-	return pages, end, true, nil
-}
-
-func readSegment(fs vfs.FS, dir string, seq uint64, pageSize int) (Position, []byte, error) {
-	var pos Position
-	f, err := fs.Open(filepath.Join(dir, segName(seq)))
-	if err != nil {
-		return pos, nil, err
-	}
-	defer f.Close()
-	size, err := f.Size()
-	if err != nil {
-		return pos, nil, err
-	}
-	b := make([]byte, size)
-	if n, err := f.ReadAt(b, 0); err != nil && !(errors.Is(err, io.EOF) && n == len(b)) {
-		return pos, nil, err
-	}
-	if len(b) < segHeader || string(b[:8]) != magic || le.Uint32(b[40:]) != page.Checksum(b[:40]) {
-		return pos, nil, fmt.Errorf("%w: log segment %d has a bad header", page.ErrCorrupt, seq)
-	}
-	if v := le.Uint32(b[8:]); v != version {
-		return pos, nil, fmt.Errorf("log segment %d has unsupported version %d", seq, v)
-	}
-	if n := le.Uint32(b[12:]); n != uint32(pageSize) {
-		return pos, nil, fmt.Errorf("%w: log segment %d is for page size %d, not %d", page.ErrCorrupt, seq, n, pageSize)
-	}
-	pos = Position{Seq: le.Uint64(b[32:]), LSN: le.Uint64(b[16:]), LastTx: le.Uint64(b[24:])}
-	if pos.Seq != seq {
-		return pos, nil, fmt.Errorf("%w: log segment %d claims to be %d", page.ErrCorrupt, seq, pos.Seq)
-	}
-	return pos, b[segHeader:], nil
-}
-
-type record struct {
-	kind    byte
-	tx      uint64
-	payload []byte
-}
-
-// parse decodes the record at b[off:], whose LSN must be lsn.
-func parse(b []byte, off int, lsn uint64) (record, bool) {
-	r := b[off:]
-	if len(r) < recHeader || le.Uint64(r[8:]) != lsn {
-		return record{}, false
-	}
-	n := int(le.Uint32(r[4:]))
-	if n > len(r)-recHeader || le.Uint32(r) != page.Checksum(r[4:recHeader+n]) {
-		return record{}, false
-	}
-	return record{r[24], le.Uint64(r[16:]), r[recHeader : recHeader+n]}, true
-}
-
-func replaySegment(start Position, b []byte, pageSize int, pages map[page.ID]page.Page) (Position, error) {
-	end := start
-	var open []record // records of the transaction being read
-	for off := 0; off < len(b); {
-		r, ok := parse(b, off, start.LSN+uint64(off))
-		if !ok {
-			for i := off + 1; i < len(b); i++ {
-				if later, ok := parse(b, i, start.LSN+uint64(i)); ok && later.tx > end.LastTx+1 {
-					return end, fmt.Errorf("%w: damaged record at LSN %d precedes transaction %d",
-						page.ErrCorrupt, start.LSN+uint64(off), later.tx)
-				}
-			}
-			return end, nil // torn tail of a transaction that was never acknowledged
-		}
-		if r.tx != end.LastTx+1 {
-			return end, fmt.Errorf("%w: transaction %d follows %d", page.ErrCorrupt, r.tx, end.LastTx)
-		}
-		off += recHeader + len(r.payload)
-		if r.kind != kindCommit {
-			open = append(open, r)
-			continue
-		}
-		for _, r := range open {
-			if err := apply(r, pageSize, pages); err != nil {
-				return end, err
-			}
-		}
-		open = open[:0]
-		end.LastTx = r.tx
-		end.LSN = start.LSN + uint64(off)
-	}
-	return end, nil
-}
-
-func apply(r record, pageSize int, pages map[page.ID]page.Page) error {
-	switch r.kind {
-	case kindImage:
-		if len(r.payload) != pageSize {
-			return fmt.Errorf("%w: page image of %d bytes", page.ErrCorrupt, len(r.payload))
-		}
-		p := page.Page(r.payload).Clone()
-		pages[p.ID()] = p
-		return nil
-	case kindDelta:
-		if len(r.payload) < 8 {
-			return fmt.Errorf("%w: short delta", page.ErrCorrupt)
-		}
-		id := page.ID(le.Uint64(r.payload))
-		p, ok := pages[id]
-		if !ok {
-			return fmt.Errorf("%w: delta for page %d has no base image", page.ErrCorrupt, id)
-		}
-		if err := patch(p, r.payload[8:]); err != nil {
-			return fmt.Errorf("%w: page %d: %v", page.ErrCorrupt, id, err)
-		}
-		return nil
-	}
-	return fmt.Errorf("%w: unknown record kind %d", page.ErrCorrupt, r.kind)
 }

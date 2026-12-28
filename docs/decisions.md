@@ -3,13 +3,22 @@
 Each entry gives the choice, the reason and the cost. Decisions marked *revisit*
 are expected to change in a later phase.
 
-## 1. Redo-only log; uncommitted pages stay in memory
+## 1. Redo-only log; uncommitted pages stay out of the data file
 
 The alternative, ARIES-style undo and redo, allows transactions larger than memory
 and concurrent writers, but is much harder to get right. With redo only, rollback
 is free and recovery is one forward pass, small enough to test at every crash point.
 
-**Cost:** a transaction's changed pages must fit in memory.
+Changed pages used to have to fit in memory. Now a transaction keeps 16,384 of them there,
+128 MB by default, and sets the rest aside in a temporary file. That needs no undo: the
+file belongs to one transaction, is never synced, and is deleted when it ends or when the
+database is next opened. Committing and recovery go through the pages one at a time.
+
+**Cost:** a large transaction writes its pages up to three times, to that file, the log and
+the data file. Updating 500,000 records at once took 300 MB instead of 750 MB. It was about as
+quick as before in key order, but took nearly three times as long in scattered order, so
+splitting such a load is better. While it commits, new readers
+wait. If others are already reading, the old and new pages stay in memory instead.
 
 ## 2. One writer at a time *(revisit in Phase 4)*
 
@@ -197,17 +206,37 @@ read. What it holds in memory can be thrown away at any time.
 - **Traces** use the graph in memory if it is current. If not, an outgoing trace
   follows stored relations, and loads the graph only after reading 1,000 of them.
   That bounds the cost of a wrong choice without needing statistics.
-- **Embeddings** are compared one by one. For 20,000 clustered embeddings of 384
-  numbers that took 6 ms. An experimental HNSW index answered in 0.2 ms,
-  but took 25 s to build and found only 45% of the true ten nearest.
+- **Embeddings** are compared one by one, unless the query says `APPROXIMATE`. Then they are
+  sorted into groups around centres worked out from a sample, and only the groups nearest the
+  search are compared: 5,000 embeddings or a tenth of them, whichever is more, and further
+  groups while too few claims qualify. Embeddings that are in no group yet, and those the
+  transaction itself wrote, are always compared. An experimental HNSW index was quicker, but
+  took 25 s to build for 20,000 and found only 45% of the true ten nearest.
 - **LSM, hash and Epistemic PAX** are not used. Each would need a second home for the
   data, and no measured query needs them.
+
+An approximate search is asked for in the query, not set for the database, because it changes
+what an answer means. For 37,000 sentences from the comments in Go's source, embedded by
+all-minilm (384 numbers), on an M1 that was busy with other work:
+
+| `RECALL * NEAR ... LIMIT 10` | Exact | Approximate |
+|---|---|---|
+| Median time | 60 ms | 6 ms |
+| Of the true ten, found | 100% | 95% |
+
+Most of the exact search's time goes on the headers of all claims, which the approximate one
+need not read. Making the groups took about 1 s, during the first such search.
 
 Tests compare every route with a plain read of the store: inside transactions, after
 rollbacks, from old snapshots and after restarts.
 
-**Cost:** any change to a relation makes the graph in memory out of date, so the next
-`PATH`, or incoming `TRACE`, reloads it. Embeddings take 4 bytes per number in
+Each commit notes which relations it changed, and the graph in memory is brought up to date
+from those notes when next it is needed. With 100,000 relations, a change and then a `PATH`
+took 133 ms when that meant loading the graph again, and now takes 1.2 ms. The notes are not
+stored. If they have a gap, or cover more than a quarter of the graph, it is loaded again.
+
+**Cost:** a transaction that has changed relations itself does not use the graph in memory,
+so its `PATH` or incoming `TRACE` loads the graph for that statement alone. Embeddings take 4 bytes per number in
 memory, up to 256 MB; beyond that they are read from disk for each search.
 
 ## 22. Index entries wait and are written in order

@@ -9,6 +9,7 @@ import (
 
 	"github.com/sahil0017/aurex/core/engine"
 	"github.com/sahil0017/aurex/internal/kv"
+	"github.com/sahil0017/aurex/internal/simd"
 )
 
 // Embeddings are stored as a log ordered by when they were given. Entries are never
@@ -24,6 +25,7 @@ type content struct {
 
 type vector struct {
 	seq     uint64
+	id      string    // of the claim
 	unit    []float32 // scaled to length 1
 	earlier int       // the entry this replaces, or -1
 }
@@ -36,6 +38,7 @@ type vectors struct {
 	full    bool   // no more fit
 	all     []vector
 	byClaim map[content]int // latest entry
+	grouped grouping
 }
 
 // room is how much memory embeddings may take, in all the routers that share it.
@@ -192,19 +195,7 @@ func unit(v []float32) ([]float32, error) {
 
 // Similarity is the cosine of the angle between unit vectors, from -1 to 1.
 func Similarity(a, b []float32) float64 {
-	b = b[:len(a)]
-	var s, t, u, v float32
-	i := 0
-	for ; i+4 <= len(a); i += 4 {
-		s += a[i] * b[i]
-		t += a[i+1] * b[i+1]
-		u += a[i+2] * b[i+2]
-		v += a[i+3] * b[i+3]
-	}
-	for ; i < len(a); i++ {
-		s += a[i] * b[i]
-	}
-	return max(-1, min(1, float64(s+t+u+v)))
+	return max(-1, min(1, float64(simd.Dot(a, b))))
 }
 
 // Embeddings are those visible to one transaction.
@@ -263,7 +254,7 @@ func (r *Router) Embeddings(tx *engine.Tx) (*Embeddings, error) {
 			earlier = -1
 		}
 		m.byClaim[at] = len(m.all)
-		m.all = append(m.all, vector{seq, v, earlier})
+		m.all = append(m.all, vector{seq, at.id, v, earlier})
 		r.mu.Unlock()
 		m.bytes += 4 * len(v)
 		m.last = seq
@@ -307,12 +298,14 @@ func (e *Embeddings) Get(id string, text uint64) []float32 {
 
 // Memory describes the copies held in memory.
 func (r *Router) Memory() (relations, embeddings, bytes int) {
+	r.graph.mu.RLock()
+	if r.graph.index != nil {
+		relations = r.graph.index.EdgeCount()
+	}
+	r.graph.mu.RUnlock()
 	r.fill.Lock()
 	defer r.fill.Unlock()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.graph != nil {
-		relations = r.graph.EdgeCount()
-	}
 	return relations, len(r.vectors.all), r.vectors.bytes
 }

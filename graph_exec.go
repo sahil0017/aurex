@@ -30,7 +30,7 @@ func (s *Session) graph(tx *engine.Tx, st aql.Statement) (*Result, error) {
 			Weight:   w,
 			Props:    st.Props,
 		}
-		if err := router.Connect(tx, e); err != nil {
+		if err := s.db.router.Connect(tx, e); err != nil {
 			return nil, err
 		}
 		return say("connected %s -[%s]-> %s (weight %.2f)", aql.Name(st.Src), aql.Name(st.Relation), aql.Name(st.Dst), w), nil
@@ -39,7 +39,7 @@ func (s *Session) graph(tx *engine.Tx, st aql.Statement) (*Result, error) {
 		if err := s.notSandboxed("modify graph relations"); err != nil {
 			return nil, err
 		}
-		if err := router.Disconnect(tx, st.Src, st.Dst, st.Relation); errors.Is(err, engine.ErrNotFound) {
+		if err := s.db.router.Disconnect(tx, st.Src, st.Dst, st.Relation); errors.Is(err, engine.ErrNotFound) {
 			return nil, fmt.Errorf("relation %s -[%s]-> %s does not exist", aql.Name(st.Src), aql.Name(st.Relation), aql.Name(st.Dst))
 		} else if err != nil {
 			return nil, err

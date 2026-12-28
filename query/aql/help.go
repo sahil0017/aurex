@@ -16,6 +16,7 @@ KNOWLEDGE (claims have ids such as k12)
     [WHERE condition] [REQUIRE EVIDENCE] [INCLUDE STALE | INCLUDE ALL] [VALID AT "time"]
     [AS OF "time" | AS OF k12] [BUDGET n TOKENS] [LIMIT n]
     NEAR ranks by likeness of embeddings, best 10 unless LIMIT or BUDGET is given
+    NEAR ... APPROXIMATE is quicker with very many embeddings, but may miss some
     condition fields: id subject attribute value kind confidence source agent state note
   REVISE k1 [TO value] [clauses] [BECAUSE "why"]   claims resting on k1 become stale
   VALIDATE k3                                      k3 still follows from its premises as they are now

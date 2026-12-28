@@ -26,6 +26,7 @@ type Recalled struct {
 	Sifting, Reading       time.Duration
 	Compared, Loaded       int // embeddings compared, and those not already in memory
 	Bare                   int // claims NEAR could not compare, having no embedding
+	Of                     int // embeddings there are, if the answer is approximate; Hidden and Bare then leave out claims not looked at
 }
 
 // NearLimit is how many claims NEAR returns if no LIMIT or BUDGET is given. Nearly
@@ -80,8 +81,7 @@ func (r *ranked) Pop() any {
 }
 
 // Recall finds claims, best first. It gives the answer that reading every claim
-// would, but reads them in order of the best rank their headers allow and stops
-// once no unread claim could change the answer.
+// would, unless the query allows an approximate one.
 func (v *View) Recall(q aql.Recall) (*Recalled, error) {
 	if q.Where != nil {
 		err := q.Where.Walk(func(c *aql.Comparison) error {
@@ -100,7 +100,6 @@ func (v *View) Recall(q aql.Recall) (*Recalled, error) {
 		return nil, err
 	}
 	v = v.ValidAt(q.ValidAt)
-	out := &Recalled{Hidden: map[string]int{}}
 	start := time.Now()
 	near, compare, err := v.near(q)
 	if err != nil {
@@ -109,7 +108,79 @@ func (v *View) Recall(q aql.Recall) (*Recalled, error) {
 	if near && q.Limit <= 0 && q.Budget <= 0 {
 		q.Limit = NearLimit
 	}
+	if near && q.Approximate && q.Subject == "" { // a subject's claims are few enough to compare
+		out, err := v.approximate(q, compare, start)
+		if out != nil || err != nil {
+			return out, err
+		}
+	}
+	ids, listed, err := v.reach(q)
+	if err != nil {
+		return nil, err
+	}
+	out, _, err := v.recall(q, compare, ids, listed, start)
+	return out, err
+}
 
+// firstLook is how many embeddings an approximate search compares at first, or one in
+// lookShare if that is more, and lookEach how many more for each claim wanted. Of the claims those belong to, firstRead and then
+// some for each claim wanted are considered at first. Tests change them.
+var firstLook, lookShare, lookEach, firstRead = 5000, 10, 50, 50
+
+// approximate answers from the groups of embeddings most like the one asked for. It looks
+// in more of them until the answer is full. It returns nil if that would be all of them,
+// or if there are no groups.
+func (v *View) approximate(q aql.Recall, compare *comparison, start time.Time) (*Recalled, error) {
+	var words []string
+	most := 1.0 // relevance of a claim that is exactly alike but was not listed
+	if q.Matching != "" {
+		var err error
+		if words, err = v.containing(q.Matching); err != nil {
+			return nil, err
+		}
+		most = 0.5 // it has none of the words
+	}
+	for look := max(firstLook, compare.InMemory()/lookShare) + lookEach*q.Limit; ; look *= 4 {
+		found, compared, of, ok := compare.Nearest(compare.to, look)
+		if !ok || compared >= of {
+			return nil, nil
+		}
+		// Those most alike come first, so only some of the claims need be considered: a
+		// claim's rank is at most its likeness.
+		for n := firstRead + 4*q.Limit; ; n *= 4 {
+			part := found[:min(n, len(found))]
+			ids := slices.Clone(words)
+			for _, x := range part {
+				ids = append(ids, x.ID)
+			}
+			slices.Sort(ids)
+			out, last, err := v.recall(q, compare, slices.Compact(ids), true, start)
+			if err != nil {
+				return nil, err
+			}
+			full := out.OverBudget > 0
+			if q.Limit > 0 {
+				full = len(out.Claims)+out.OverBudget >= q.Limit
+			}
+			all := len(part) == len(found)
+			if full && (all || last >= most*found[len(part)].Like) {
+				out.Compared, out.Of = compared, of
+				return out, nil
+			}
+			if all {
+				break
+			}
+		}
+	}
+}
+
+// recall answers from the claims listed, or from all of them. It reads them in order of
+// the best rank their headers allow, and stops once no unread claim could change the
+// answer. It also returns the rank of the last claim that was settled.
+func (v *View) recall(q aql.Recall, compare *comparison, ids []string, listed bool, start time.Time) (*Recalled, float64, error) {
+	out := &Recalled{Hidden: map[string]int{}}
+	near := compare != nil
+	var err error
 	read := func(c *candidate) error {
 		if c.a != nil {
 			return nil
@@ -139,26 +210,22 @@ func (v *View) Recall(q aql.Recall) (*Recalled, error) {
 		}
 		return nil
 	}
-	ids, listed, err := v.reach(q)
-	if err != nil {
-		return nil, err
-	}
 	if !listed {
 		ids = nil
 		if err := v.headers("", func(id string, h *header) { keep(&v.heads, id, h); ids = append(ids, id) }); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		v.allHeads = true
 	} else if err := v.loadHeads(len(ids)); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	for _, id := range ids {
 		h, err := v.head(id)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		if err := consider(id, h); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	}
 	out.Possible = len(found)
@@ -197,7 +264,7 @@ func (v *View) Recall(q aql.Recall) (*Recalled, error) {
 			return err == nil && meets(q.Where, c.a), err
 		}
 		if found, err = v.match(found, q.Matching, qualifies); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		keep := found[:0]
 		for _, c := range found {
@@ -219,7 +286,7 @@ func (v *View) Recall(q aql.Recall) (*Recalled, error) {
 	for _, c := range found {
 		state, err := v.reliance(c.id, c.h)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		if q.All || state == Active || q.Stale && state == Stale {
 			usable = append(usable, c)
@@ -227,7 +294,7 @@ func (v *View) Recall(q aql.Recall) (*Recalled, error) {
 		}
 		if q.Where != nil {
 			if err := read(c); err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 			if !meets(q.Where, c.a) {
 				continue
@@ -240,11 +307,13 @@ func (v *View) Recall(q aql.Recall) (*Recalled, error) {
 	// 4. Read the most promising first. A claim is settled when no unread claim
 	// could come before it.
 	var waiting ranked
-	settled := 0
+	settled, last := 0, 0.0
 	settle := func(next *candidate) {
 		for len(waiting) > 0 && (next == nil || before(waiting[0], next) < 0) && (q.Limit <= 0 || settled < q.Limit) {
-			a := heap.Pop(&waiting).(*candidate).a
+			c := heap.Pop(&waiting).(*candidate)
+			a := c.a
 			settled++
+			last = c.rank
 			if n := EstimateTokens(a); q.Budget > 0 && out.Tokens+n > q.Budget {
 				out.OverBudget++
 			} else {
@@ -265,7 +334,7 @@ func (v *View) Recall(q aql.Recall) (*Recalled, error) {
 			continue
 		}
 		if err := read(c); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		if meets(q.Where, c.a) {
 			c.rank = c.score * c.a.Confidence
@@ -273,7 +342,7 @@ func (v *View) Recall(q aql.Recall) (*Recalled, error) {
 		}
 	}
 	settle(nil)
-	return out, nil
+	return out, last, nil
 }
 
 // reach lists the claims an index gives for a query, or reports that there is none.
@@ -331,6 +400,9 @@ func EstimateTokens(a *Assessment) int {
 	}
 	return (n+3)/4 + 15
 }
+
+// RouteApproximate names how an approximate RECALL finds claims.
+const RouteApproximate = "claims: nearest groups of embeddings"
 
 // Route names how a RECALL finds claims, for statistics.
 func Route(q aql.Recall) string {

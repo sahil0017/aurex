@@ -42,12 +42,18 @@ struct Query: View {
             } label: { Label("Explain", systemImage: "list.bullet.indent") } primaryAction: { explain("EXPLAIN ") }
                 .fixedSize().disabled(!ready).help("Show how it would run")
             Divider().frame(height: 14)
-            Button { Task { await tab.run("BEGIN") } } label: { Text("Begin") }.disabled(tab.inTransaction || tab.running)
+            Menu {
+                Button("Begin") { begin("BEGIN") }
+                Button("Begin Concurrent") { begin("BEGIN CONCURRENT") }
+            } label: { Text("Begin") } primaryAction: { begin("BEGIN") }
+                .fixedSize().disabled(tab.inTransaction || tab.running)
+                .help("Start a transaction. Others can write during a concurrent one, so its COMMIT may ask you to run it again.")
             Button { Task { await tab.run("COMMIT") } } label: { Text("Commit") }.disabled(!tab.inTransaction || tab.running)
             Button { Task { await tab.run("ROLLBACK") } } label: { Text("Roll Back") }.disabled(!tab.inTransaction || tab.running)
             if tab.inTransaction {
-                Text("IN TRANSACTION").font(.caption2.weight(.semibold)).foregroundStyle(.orange)
-                    .help("Nobody else can write until it ends. It is rolled back after 30 seconds without activity.")
+                Text(tab.blocking ? "IN TRANSACTION" : "IN CONCURRENT TRANSACTION").font(.caption2.weight(.semibold)).foregroundStyle(tab.blocking ? .orange : .secondary)
+                    .help((tab.blocking ? "Nobody else can write until it ends." : "Others can write meanwhile. If they change what it depends on, COMMIT saves nothing and asks you to run it again.")
+                        + " It is rolled back after \(tab.patience.text) without activity.")
             }
             Spacer()
             Menu {
@@ -67,6 +73,7 @@ struct Query: View {
         .controlSize(.small).padding(.horizontal, 10).frame(height: 34)
     }
 
+    private func begin(_ how: String) { Task { await tab.run(how) } }
     private func run() { Task { await tab.run(target) } }
     private func explain(_ how: String) { Task { await tab.run(target, explain: how) } }
 

@@ -156,6 +156,10 @@ func database(_ cli: URL) async throws {
     let begun = try await other.exec("BRANCH side; BEGIN")
     same(begun.inTransaction, true); same(begun.branch, "side")
     same(try await c.exec("RECALL *").branch, "main")
+    same(begun.blocking, true)
+    same(try await other.exec("ROLLBACK").blocking, false)
+    let beside = try await other.exec("BEGIN CONCURRENT")
+    same(beside.inTransaction, true); same(beside.blocking, false)
     _ = try await other.exec("ROLLBACK")
 
     // Filters are accepted as conditions.

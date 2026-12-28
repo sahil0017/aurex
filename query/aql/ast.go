@@ -116,6 +116,7 @@ type (
 		Near               []float32 // rank by likeness to this embedding
 		NearClaim          string    // or to that of this claim
 		NearText           string    // or to what a model makes of this, which sets Near
+		Approximate        bool      // NEAR may miss some, to be quicker
 		Where              Expr
 		ValidAt            *time.Time
 		AsOf               *AsOf

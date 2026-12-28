@@ -220,6 +220,7 @@ struct Health: View {
     @State private var checking = false
     @State private var sources = ResultSet(json: [:])
     @State private var routes = ResultSet(json: [:])
+    @State private var advice: ResultSet?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -236,12 +237,19 @@ struct Health: View {
                 Text("How queries were answered").font(.headline)
                 Text((routes.message + ". " + (routes.notices.first ?? "").capitalizedFirst).capitalizedFirst).font(.callout).foregroundStyle(.secondary)
                 Grid(columns: routes.columns, rows: routes.rows).frame(minHeight: 100)
+                if let advice {
+                    Text("Indexes that would have helped").font(.headline)
+                    if advice.rows.isEmpty { Text(advice.message.capitalizedFirst + ".").font(.callout).foregroundStyle(.secondary) } else { Advice(records: advice.records) }
+                }
             }
             .padding(20)
         }
         .task(id: store.revision) {
             guard let r = try? await store.readAll("INSPECT SOURCES; INSPECT ROUTER"), r.count == 2, !Task.isCancelled else { return }
             (sources, routes) = (r[0], r[1])
+            // Asked for by itself, as an agent may not be allowed to, or a server too old.
+            let a = try? await store.read("INSPECT ADVICE")
+            if !Task.isCancelled { advice = a }
         }
     }
 
@@ -251,5 +259,30 @@ struct Health: View {
         do { (check, failed) = (try await store.read("INSPECT DATABASE").message, false) } catch {
             (check, failed) = (error.localizedDescription, true)
         }
+    }
+}
+
+/// The indexes INSPECT ADVICE lists, best first, each to be opened as a query and run from there.
+struct Advice: View {
+    @EnvironmentObject var store: Store
+    var records: [Row]
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 8) {
+                ForEach(Array(records.enumerated()), id: \.offset) { _, r in
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(r.text("index")).font(.system(size: 11.5, design: .monospaced)).lineLimit(2).textSelection(.enabled)
+                            Text("\(r.int("reads")) \(r.int("reads") == 1 ? "read" : "reads") went through \(r.int("records read")) records to keep \(r.int("records kept"))")
+                                .font(.callout).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Open Statement") { store.newQuery(r.text("index") + ";") }.controlSize(.small)
+                    }
+                }
+            }
+        }
+        .frame(minHeight: 44, maxHeight: records.count > 2 ? 130 : 44 * CGFloat(records.count))
     }
 }

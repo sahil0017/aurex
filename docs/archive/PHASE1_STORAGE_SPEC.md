@@ -1,6 +1,8 @@
 # Phase 1 Engineering Specification: Core Storage Engine
 
-> This is the original design. [Storage format](storage-format.md) describes what was built.
+> **Archived, and not how AUREX works.** This is the original design. What was built differs: for
+> example, recovery only redoes, and page headers take 40 bytes. See [Storage format](../storage-format.md),
+> [Architecture](../ARCHITECTURE.md) and [Decisions](../decisions.md).
 
 This specification defines the exact on-disk formats, memory management, Write-Ahead Logging (WAL), crash recovery protocol, and B+ Tree indexing for **AUREX Phase 1**.
 

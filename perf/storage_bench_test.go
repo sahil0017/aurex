@@ -151,6 +151,7 @@ type memPager struct {
 
 func (m *memPager) PageSize() int                      { return m.size }
 func (m *memPager) Version() uint64                    { return m.ver }
+func (m *memPager) Rest() error                        { return nil }
 func (m *memPager) Page(id page.ID) (page.Page, error) { return m.pages[id], nil }
 func (m *memPager) Mut(id page.ID) (page.Page, error)  { m.ver++; return m.pages[id], nil }
 func (m *memPager) Free(id page.ID) error              { m.ver++; delete(m.pages, id); return nil }

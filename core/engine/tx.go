@@ -6,8 +6,8 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 
@@ -30,6 +30,8 @@ type Tx struct {
 	broken    error // set when a change was left half made
 	snapTx    uint64
 	shadows   map[page.ID]*shadow
+	near      []page.ID // of the shadows in memory
+	spill     *spill    // where the others are, or nil
 	version   uint64
 	catVer    uint64 // bumped on CreateCollection / DropCollection
 
@@ -54,14 +56,13 @@ type Tx struct {
 	Numbers any
 	// Ended, if set, is called when the transaction ends, with whether it was committed.
 	Ended func(committed bool)
+	ended []func(committed bool)
 
 	sketch bool
 	grown  int                    // pages taken into use, less those given up
 	later  map[string]*later      // writes waiting, by collection
 	open   map[string]*Collection // returned before; each notices changes to the catalog
 }
-
-type shadow struct{ base, p page.Page }
 
 // ErrStopped means that Tx.Stop was closed.
 var ErrStopped = errors.New("stopped by request")
@@ -137,9 +138,13 @@ func (db *DB) Update(fn func(*Tx) error) error {
 
 func (tx *Tx) end() {
 	tx.done = true
-	tx.shadows, tx.later = nil, nil
+	tx.endSpill()
+	tx.shadows, tx.near, tx.later = nil, nil, nil
 	if tx.Ended != nil {
 		tx.Ended(tx.committed)
+	}
+	for _, fn := range tx.ended {
+		fn(tx.committed)
 	}
 	if tx.latest() {
 		tx.db.writer.Unlock()
@@ -152,6 +157,10 @@ func (tx *Tx) end() {
 		}
 	}
 }
+
+// OnEnd adds something to call when the transaction ends, after Ended. For a write
+// transaction, that is before the next one begins.
+func (tx *Tx) OnEnd(fn func(committed bool)) { tx.ended = append(tx.ended, fn) }
 
 // Rollback discards the transaction. It does nothing if it has already ended.
 func (tx *Tx) Rollback() {
@@ -177,40 +186,63 @@ func (tx *Tx) Commit() error {
 		return err
 	}
 	db := tx.db
-	var changes []wal.Change
-	for _, s := range tx.shadows {
-		if s.base == nil || !bytes.Equal(s.base, s.p) {
-			changes = append(changes, wal.Change{Base: s.base, New: s.p})
-		}
-	}
-	if len(changes) == 0 {
-		tx.committed = true
-		return nil
-	}
-	sort.Slice(changes, func(i, j int) bool { return changes[i].New.ID() < changes[j].New.ID() })
+	ids := slices.Sorted(maps.Keys(tx.shadows))
 	lsn := db.log.Position().LSN
-	for _, c := range changes {
-		c.New.SetLSN(lsn)
-		c.New.Seal()
+	changed := ids[:0]
+	wrote, err := db.log.Commit(func(yield func(wal.Change, error) bool) {
+		for _, id := range ids {
+			c, err := tx.change(id, true)
+			if err == nil && c.Base != nil && bytes.Equal(c.Base, c.New) {
+				continue
+			}
+			if err != nil {
+				yield(c, err)
+				return
+			}
+			changed = append(changed, id)
+			c.New.SetLSN(lsn)
+			c.New.Seal()
+			if !yield(c, nil) {
+				return
+			}
+		}
+	})
+	if err != nil && len(changed) == 0 {
+		return err // nothing has been written
 	}
-	if err := db.log.Commit(changes); err != nil {
+	if err != nil {
 		return db.fail(err)
 	}
-	newTx := db.log.Position().LastTx
 	tx.committed = true
+	if !wrote {
+		return nil
+	}
+	newTx := db.log.Position().LastTx
 
 	// The transaction is durable, so later trouble stops the database but does
 	// not make this commit fail. Install all changed pages before advancing the
 	// published snapshot watermark so concurrent readers always see atomic
 	// transactions without ever blocking commits.
-	oldest := db.snaps.oldestForInstall(newTx)
-	ids := make([]page.ID, 0, len(changes))
-	for _, c := range changes {
-		if err := db.pool.InstallAt(c.Base, c.New, newTx, oldest); err != nil {
+	//
+	// Until then the old pages must be kept too, for readers who start meanwhile. After a
+	// large transaction they may not fit in memory, so if there are no readers, new ones
+	// wait instead.
+	alone := tx.spill != nil && db.snaps.hold()
+	oldest := newTx
+	if !alone {
+		oldest = db.snaps.oldestForInstall(newTx)
+	}
+	for _, id := range changed {
+		c, err := tx.change(id, !alone)
+		if err == nil {
+			c.New.SetLSN(lsn)
+			c.New.Seal()
+			err = db.pool.InstallAt(c.Base, c.New, newTx, oldest)
+		}
+		if err != nil {
 			db.fail(err)
 			break
 		}
-		ids = append(ids, c.New.ID())
 	}
 	if db.failed.Load() == nil {
 		if tx.catVer > 0 {
@@ -219,16 +251,35 @@ func (tx *Tx) Commit() error {
 			// Catalog didn't change; advance its valid txID so current readers keep hitting it.
 			db.catCache.Store(&catalogSnapshot{txID: newTx, roots: cs.roots, shared: cs.shared})
 		}
-		if pubOldest, hasOlder := db.snaps.publish(newTx); !hasOlder {
-			if err := db.pool.PrunePages(ids, pubOldest); err != nil {
+		if alone {
+			db.snaps.current.Store(newTx)
+		} else if pubOldest, hasOlder := db.snaps.publish(newTx); !hasOlder {
+			if err := db.pool.PrunePages(changed, pubOldest); err != nil {
 				db.fail(err)
 			}
 		}
+	}
+	if alone {
+		db.snaps.letGo()
 	}
 	if db.failed.Load() == nil && db.log.Size() >= db.opts.CheckpointBytes {
 		db.checkpoint() // records its own failure
 	}
 	return nil
+}
+
+// change returns a page after the transaction, and before it if that is wanted.
+func (tx *Tx) change(id page.ID, before bool) (c wal.Change, err error) {
+	s := tx.shadows[id]
+	if before {
+		if c.Base, err = tx.original(id, s); err != nil {
+			return c, err
+		}
+	}
+	if c.New = s.p; s.p == nil {
+		c.New, err = tx.bringBack(s)
+	}
+	return c, err
 }
 
 // pager implements btree.Pager without adding its methods to Tx's public API.
@@ -248,7 +299,7 @@ func (g pager) Page(id page.ID) (page.Page, error) {
 	}
 	if g.tx.shadows != nil {
 		if s, ok := g.tx.shadows[id]; ok {
-			return s.p, nil
+			return g.tx.fetch(id, s, false)
 		}
 	}
 	return g.tx.db.pool.GetAt(id, g.tx.snapTx)
@@ -257,14 +308,17 @@ func (g pager) Page(id page.ID) (page.Page, error) {
 func (g pager) Mut(id page.ID) (page.Page, error) {
 	g.tx.version++
 	if s, ok := g.tx.shadows[id]; ok {
-		return s.p, nil
+		return g.tx.fetch(id, s, true)
 	}
 	base, err := g.tx.db.pool.GetAt(id, g.tx.snapTx)
 	if err != nil {
 		return nil, err
 	}
-	s := &shadow{base, base.Clone()}
-	g.tx.shadows[id] = s
+	s := &shadow{p: base.Clone()}
+	if len(g.tx.near) < g.tx.db.opts.TxPages/4 {
+		s.base = base // the rest are looked up again on commit, to have room for more changes
+	}
+	g.tx.keep(id, s)
 	return s.p, nil
 }
 
@@ -289,7 +343,7 @@ func (g pager) Alloc(t page.Type) (page.Page, error) {
 	n := le.Uint64(meta[metaPages:])
 	le.PutUint64(meta[metaPages:], n+1)
 	p := page.New(g.PageSize(), page.ID(n), t)
-	g.tx.shadows[page.ID(n)] = &shadow{nil, p}
+	g.tx.keep(page.ID(n), &shadow{p: p, added: true})
 	return p, nil
 }
 
@@ -432,6 +486,7 @@ func (g poolPager) Mut(page.ID) (page.Page, error)     { return nil, ErrReadOnly
 func (g poolPager) Alloc(page.Type) (page.Page, error) { return nil, ErrReadOnly }
 func (g poolPager) Free(page.ID) error                 { return ErrReadOnly }
 func (g poolPager) Version() uint64                    { return 0 }
+func (g poolPager) Rest() error                        { return nil }
 
 // Shared holds what callers have worked out from the set of collections, for every
 // transaction that sees the same set. It is nil if this transaction has changed the

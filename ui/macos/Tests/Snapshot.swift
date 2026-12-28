@@ -94,7 +94,7 @@ import SwiftUI
                                                 text: "Name;id;tier;since\nVandelay;20;2;2025-01-01\n\"Stark; Sons\";21;many;\nWayne;22;1;\n", from: "customers.csv"))
         try await form("42-changes", Changes(statements: ["UPDATE customers SET name = \"Globex Ltd\", tier = 2 WHERE id = 2", "UPDATE customers SET since = NULL WHERE id = 5"], discard: {}, save: {}))
         try await branching(store, window, shoot)
-        try await actions(store, sales)
+        try await actions(store, sales, window, shoot)
         try await again(store, db)
         store.page = .overview
         await pause()
@@ -478,7 +478,7 @@ import SwiftUI
     }
 
     /// Changes made through the app, and how the two sessions affect each other.
-    static func actions(_ store: Store, _ sales: QueryTab) async throws {
+    static func actions(_ store: Store, _ sales: QueryTab, _ window: NSWindow, _ shoot: (String, NSWindow) throws -> Void) async throws {
         func count(_ aql: String) async throws -> Int { try await store.read(aql).rows.count }
 
         check(await store.change("RECONCILE acme.headcount PREFER k3"), "a conflict is settled")
@@ -502,6 +502,20 @@ import SwiftUI
         await sales.run("COMMIT")
         check(!sales.inTransaction, "it is committed")
         check(try await count("RECALL in_transaction") == 1, "and then seen")
+        await sales.run("BEGIN CONCURRENT; REMEMBER beside.x = 1")
+        check(sales.inTransaction && !sales.blocking, "a concurrent transaction is open")
+        check(await store.change("REMEMBER beside.y = 1"), "the pages write meanwhile")
+        await sales.run("COMMIT")
+        check(try await count("RECALL beside") == 2 && !sales.inTransaction, "and both are saved")
+
+        await store.change("CREATE COLLECTION many WITH SCHEMA { id: INT PRIMARY KEY, kind: INT }; INSERT INTO many " + (0..<3000).map { "{id: \($0), kind: \($0 % 100)}" }.joined(separator: ", "), quiet: true)
+        _ = try await store.read("FIND RECORDS IN many WHERE kind = 7")
+        let advised = try await store.read("INSPECT ADVICE").records
+        check(advised.contains { $0.text("index").contains("many (kind)") && $0.int("records read") >= 3000 }, "a missing index is advised")
+        store.page = .health
+        await pause()
+        try shoot("43-advice", window)
+        await store.change("DROP COLLECTION many", quiet: true)
 
         check(!(await store.change("REMOVE FROM regions WHERE id = 1")) && store.problem?.isEmpty == false, "a refusal is reported: \(store.problem ?? "")")
         store.problem = nil

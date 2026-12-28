@@ -770,6 +770,7 @@ func (p *parser) recall() Statement {
 			} else {
 				s.NearClaim = p.claim()
 			}
+			s.Approximate = p.word("APPROXIMATE")
 		case p.word("WHERE"):
 			p.claims = true
 			s.Where = p.expr()

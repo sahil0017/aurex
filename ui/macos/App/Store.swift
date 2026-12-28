@@ -345,7 +345,7 @@ enum Page: Hashable {
 
     /// Adds rows to a collection, all or none, in a session of its own. Returns why not.
     func add(_ rows: [[Value]], to collection: String, fields: [Field], progress: @escaping (Int) -> Bool) async -> String? {
-        if let q = queries.values.first(where: \.inTransaction) {
+        if let q = queries.values.first(where: \.blocking) {
             return "Query \(q.number) has a transaction open. Commit it or roll it back first."
         }
         do {
@@ -377,7 +377,7 @@ enum Page: Hashable {
     /// Returns whether they succeeded.
     @discardableResult
     func change(_ aql: String, _ args: [Value] = [], quiet: Bool = false) async -> Bool {
-        if let q = queries.values.first(where: \.inTransaction) {
+        if let q = queries.values.first(where: \.blocking) {
             problem = "Query \(q.number) has a transaction open. Commit it or roll it back first."
             return false
         }

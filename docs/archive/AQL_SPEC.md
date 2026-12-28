@@ -1,7 +1,7 @@
 # AQL — Autonomous Query Language Specification (Draft v0.1)
 
-> **This is a design proposal, and much of it is not built.** The [AQL reference](aql.md)
-> describes what works.
+> **Archived, and not how AUREX works.** This is an early proposal, and much of it is not built or
+> was built differently. See the [AQL reference](../aql.md) and [SQL](../sql.md) for what works.
 
 **AQL** is AUREX's native query language unifying relational, graph, vector, cognitive, branching, transaction, distribution, and security operations under a single grammar.
 

@@ -5,6 +5,8 @@ struct Reply {
     var error: String?
     var agent = "", branch = ""
     var inTransaction = false
+    /// Whether others who want to write wait for the transaction.
+    var blocking = false
     var milliseconds = 0.0
 }
 
@@ -68,6 +70,7 @@ final class Connection: @unchecked Sendable {
             r.agent = o["Agent"] as? String ?? ""
             r.branch = o["Branch"] as? String ?? ""
             r.inTransaction = o["InTransaction"] as? Bool ?? false
+            r.blocking = o["Blocking"] as? Bool ?? r.inTransaction // an earlier server does not say
             return r
         } catch {
             broken = true

@@ -31,7 +31,7 @@ const flagOverflow = 1
 var le = binary.LittleEndian
 
 // Pager supplies pages. Pages from Page are read-only; pages from Mut and Alloc
-// belong to the current transaction and stay valid until it ends or they are freed.
+// belong to the current transaction and may be changed until the next Rest or they are freed.
 type Pager interface {
 	PageSize() int
 	Page(page.ID) (page.Page, error)
@@ -40,6 +40,9 @@ type Pager interface {
 	Free(page.ID) error
 	// Version changes whenever any page may have changed.
 	Version() uint64
+	// Rest is called when nothing holds a page from Mut or Alloc in order to change it, so
+	// a later Mut may return a different copy. Those already returned must not change.
+	Rest() error
 }
 
 type Tree struct {
@@ -329,6 +332,9 @@ func (t *Tree) PutIf(key, val []byte, allowed func(exists bool) error) error {
 	if err := t.Validate(key, val); err != nil {
 		return err
 	}
+	if err := t.p.Rest(); err != nil {
+		return err
+	}
 	if allowed != nil && 3+len(key)+len(val) > t.maxCell() {
 		// Storing a long value takes pages, so ask before that.
 		_, ok, err := t.Look(key)
@@ -378,6 +384,9 @@ func (t *Tree) PutSorted(n int, entry func(i int) (key, val []byte)) error {
 			return err
 		}
 		if leaf == nil || end != nil && bytes.Compare(key, end) >= 0 {
+			if err := t.p.Rest(); err != nil {
+				return err
+			}
 			id := t.root
 			for end = nil; ; {
 				p, err := t.node(id)
@@ -567,6 +576,9 @@ func fill(p page.Page, cells [][]byte) bool {
 
 // Delete removes key, reporting whether it was present.
 func (t *Tree) Delete(key []byte) (bool, error) {
+	if err := t.p.Rest(); err != nil {
+		return false, err
+	}
 	found, err := t.remove(t.root, key)
 	if err != nil || !found {
 		return false, err
@@ -687,6 +699,9 @@ func (t *Tree) merge(id page.ID, i int) (bool, error) {
 func (t *Tree) Drop() error { return t.drop(t.root) }
 
 func (t *Tree) drop(id page.ID) error {
+	if err := t.p.Rest(); err != nil {
+		return err
+	}
 	p, err := t.node(id)
 	if err != nil {
 		return err

@@ -98,7 +98,7 @@ when there can be many.
 
 ```
 RECALL * | subject | subject.attribute
-  [MATCHING "words"] [NEAR "text" | NEAR [0.1, ...] | NEAR k] [WHERE condition] [REQUIRE EVIDENCE]
+  [MATCHING "words"] [NEAR "text" | [0.1, ...] | k [APPROXIMATE]] [WHERE condition] [REQUIRE EVIDENCE]
   [INCLUDE STALE | INCLUDE ALL]
   [VALID AT "time"] [AS OF "time" | AS OF k]
   [BUDGET n TOKENS] [LIMIT n]
@@ -160,11 +160,31 @@ RECALL * MATCHING "churn" NEAR [0.10, ...];    -- by words, meaning or both
 - Relevance is the cosine similarity, and claims at 0 or below are left out. With
   `MATCHING` too, it is the average of both.
 - The best 10 are returned unless `LIMIT` or `BUDGET` is given.
-- Every embedding is compared, so none is missed. Claims without one are counted in
-  a notice.
+- Every embedding is compared, so none is missed, unless you allow it with
+  [`APPROXIMATE`](#searching-very-many-embeddings). Claims without one are counted in a notice.
 - All embeddings in a database have the same number of values, set by the first.
 - An embedding belongs to the text. A revision that changes the value, note or
   evidence has none until it is given one, by you or the model; other revisions keep it.
+
+#### Searching very many embeddings
+
+```
+RECALL * NEAR "people cancelling" APPROXIMATE LIMIT 5;
+```
+
+`APPROXIMATE` is quicker, but may miss claims that belong in the answer. Similar embeddings are
+kept in groups, and only the groups most like the search are looked in.
+
+- What it returns is right: each claim meets the conditions, has its exact confidence and
+  relevance, and is in the right order. Only claims can be missing. If the groups hold too few
+  that qualify, it looks in more of them, up to all.
+- A notice says when an answer is approximate, and how many embeddings were compared. Notices
+  of hidden claims then count only those looked at, and claims without an embedding are not
+  counted.
+- With fewer than 10,000 embeddings, or a subject, every one is compared as usual.
+- Groups are held in memory and not saved. The first such search after opening the database
+  makes them, so it takes longer, as does a later one once there are twice as many embeddings.
+- Embeddings beyond the memory set aside for them are still all read and compared.
 
 ## Branches
 

@@ -266,7 +266,11 @@ func (s *Session) read(tx *engine.Tx, st aql.Statement, now time.Time) (*Result,
 		if err != nil {
 			return nil, err
 		}
-		s.db.router.Used(cognitive.Route(st), got.Read, time.Since(start))
+		route := cognitive.Route(st)
+		if got.Of > 0 {
+			route = cognitive.RouteApproximate
+		}
+		s.db.router.Used(route, got.Read, time.Since(start))
 		r := claimTable(got.Claims)
 		if st.Budget > 0 {
 			r.Message += fmt.Sprintf(", about %d of %d tokens", got.Tokens, st.Budget)
@@ -276,6 +280,9 @@ func (s *Session) read(tx *engine.Tx, st aql.Statement, now time.Time) (*Result,
 		}
 		if got.Bare > 0 {
 			r.note("%s could not be compared, having no embedding", plural(got.Bare, "claim"))
+		}
+		if got.Of > 0 {
+			r.note("approximate: %d of %d embeddings were compared, so a claim may be missing", got.Compared, got.Of)
 		}
 		var states []string
 		for k := range got.Hidden {

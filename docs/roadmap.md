@@ -6,7 +6,7 @@ SQL and the optimizer. [decisions.md](decisions.md) explains why.
 | Phase | Scope | Status |
 |---|---|---|
 | 1 | Core storage engine | **Built** |
-| 2 | Query engine | **Built**: AQL, typed records, references, secondary indexes, `EXPLAIN`, [advice on indexes](aql.md#indexes), parameters, changing fields, and [SQL](sql.md) with joins, subqueries, `WITH`, window functions, views and triggers. One listed item is missing: an index for embeddings, which are compared one by one; see [decision 21](decisions.md#21-one-store-many-routes) |
+| 2 | Query engine | **Built**: AQL, typed records, references, secondary indexes, `EXPLAIN`, [advice on indexes](aql.md#indexes), parameters, changing fields, and [SQL](sql.md) with joins, subqueries, `WITH`, window functions, views and triggers. Embeddings have an [approximate index](aql.md#searching-very-many-embeddings), used only when a query allows it |
 | 3 | Cognitive database | **Built**: claims, evidence, validity, provenance, recall by keyword and by meaning, and [queries that combine](sql.md#records-together-with-knowledge) records, claims, relations and tasks |
 | 4 | Agent transactions | **Built**: identities, branches of knowledge and records, semantic merge, dependency tracking, checkpoint and resume, a [task queue](agentic.md#sharing-work-between-agents) with priorities, dependencies, schedules, retries and history, logins, permissions, tenants, limits on rate, time and space |
 | 5 | Distribution: membership, sharding, partitions, Raft, failover | Not started |
@@ -22,7 +22,7 @@ premises, sandboxed agents, fenced tasks, and a [macOS app](macos-app.md).
 - [x] Persistent CRUD with crash recovery
 - [x] Native AQL parsing and execution (*see [aql.md](aql.md) for what is covered*)
 - [x] SQL compatibility for a documented subset (*see [sql.md](sql.md)*)
-- [ ] B+ tree and LSM tree indexing (*B+ tree done*)
+- [ ] B+ tree and LSM tree indexing (*B+ tree done; an LSM tree is [deliberately not built](decisions.md#21-one-store-many-routes)*)
 - [x] MVCC and concurrent transaction correctness (*snapshot reads, and `BEGIN CONCURRENT`, whose transactions run at once and are saved one after another*)
 - [x] Knowledge storage with evidence provenance
 - [x] Semantic retrieval combined with structured filters

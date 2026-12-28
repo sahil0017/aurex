@@ -110,6 +110,14 @@ func (s *Session) explainRecall(tx *engine.Tx, q aql.Recall, analyze bool, now t
 	add := func(what string, estimate, actual int, t time.Duration) {
 		x.Steps = append(x.Steps, record.Step{What: what, Estimate: estimate, Actual: actual, Time: t})
 	}
+	near := q.Near != nil || q.NearClaim != ""
+	grouped := got.Of > 0
+	if grouped {
+		add("look in the groups of embeddings most like it", got.Of, got.Compared, 0)
+		how, n = "check the headers of the claims most alike", -1
+	} else if near && q.Approximate && q.Subject == "" && !analyze {
+		how += fmt.Sprintf(", or with %d embeddings or more, look in the groups most like it", s.db.router.GroupFrom)
+	}
 	add(how, n, got.Listed, got.Sifting)
 	var keep []string
 	if q.Where != nil {
@@ -121,8 +129,7 @@ func (s *Session) explainRecall(tx *engine.Tx, q aql.Recall, analyze bool, now t
 	if keep != nil {
 		add("rule out by header those that cannot "+strings.Join(keep, " and "), -1, got.Possible, 0)
 	}
-	near := q.Near != nil || q.NearClaim != ""
-	if near {
+	if near && !grouped {
 		where := "in memory"
 		if got.Loaded > 0 {
 			where = fmt.Sprintf("after reading %d from the store", got.Loaded)

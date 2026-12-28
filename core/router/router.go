@@ -17,19 +17,19 @@ import (
 
 	"github.com/sahil0017/aurex/core/engine"
 	"github.com/sahil0017/aurex/core/index/graph"
-	"github.com/sahil0017/aurex/internal/kv"
 )
 
 // Router is safe for concurrent use. Methods that take a transaction see exactly
 // what that transaction sees, including its own changes.
 type Router struct {
-	mu           sync.Mutex
-	graph        *graph.Index // never changed once here
-	graphVersion uint64
-	fill         sync.Mutex // held while reading embeddings into memory
-	vectors      *vectors
-	room         *room // for embeddings
-	routes       map[string]*Route
+	mu      sync.Mutex
+	graph   graphCopy
+	fill    sync.Mutex // held while reading embeddings into memory
+	vectors *vectors
+	room    *room // for embeddings
+	routes  map[string]*Route
+
+	GroupFrom int // set before use; see the constant
 }
 
 // New returns a router that keeps at most this many bytes of embeddings in memory.
@@ -44,7 +44,7 @@ func (r *Router) Another() *Router {
 }
 
 func with(r *room) *Router {
-	return &Router{room: r, vectors: newVectors(r, 0), routes: map[string]*Route{}}
+	return &Router{room: r, vectors: newVectors(r, 0), routes: map[string]*Route{}, graph: graphCopy{open: map[*engine.Tx]*changes{}}, GroupFrom: GroupFrom}
 }
 
 // Release gives up the memory for embeddings, once the data is gone.
@@ -98,76 +98,12 @@ type Relation struct {
 	Props    map[string]string `json:"props,omitempty"`
 }
 
-// The graph's version changes with it, in the same transaction, so a copy is
-// current exactly when the versions match. Only one transaction can write at a
-// time, so no uncommitted version can equal that of a newer copy.
-const graphVersion = "graph version"
-
-func bump(tx *engine.Tx) error {
-	n, _, err := kv.Get[uint64](tx, kv.Meta, graphVersion)
-	if err != nil {
-		return err
-	}
-	return kv.Put(tx, kv.Meta, graphVersion, n+1)
-}
-
-// Connect stores a relation, replacing one with the same ends and name.
-func Connect(tx *engine.Tx, e Relation) error {
-	if err := put(tx, e); err != nil {
-		return err
-	}
-	return bump(tx)
-}
-
-// Disconnect removes a relation, or returns engine.ErrNotFound.
-func Disconnect(tx *engine.Tx, src, dst, relation string) error {
-	c, err := tx.Collection(kv.Edges)
-	if err != nil {
-		return err
-	}
-	if err := c.Delete([]byte(kv.Key(src, dst, relation))); err != nil {
-		return err
-	}
-	return bump(tx)
-}
-
 // Names of the routes for relations.
 const (
 	GraphMemory = "relations: graph in memory"
 	GraphBuild  = "relations: load the graph, then use it in memory"
 	GraphWalk   = "relations: follow stored relations"
 )
-
-// current returns the graph in memory if it matches the transaction.
-func (r *Router) current(tx *engine.Tx) (*graph.Index, uint64, error) {
-	v, _, err := kv.Get[uint64](tx, kv.Meta, graphVersion)
-	if err != nil {
-		return nil, 0, err
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.graph != nil && r.graphVersion == v {
-		return r.graph, v, nil
-	}
-	return nil, v, nil
-}
-
-func (r *Router) load(tx *engine.Tx, version uint64) (*graph.Index, error) {
-	g := graph.New()
-	err := Relations(tx, "", func(e Relation) error {
-		g.Connect(e.Src, e.Dst, e.Relation, e.Weight, e.Props)
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if !tx.Writable() && (r.graph == nil || version > r.graphVersion) {
-		r.graph, r.graphVersion = g, version
-	}
-	return g, nil
-}
 
 // maxWalk is how many stored relations a trace may read before loading the whole
 // graph instead. It bounds the time lost by a wrong first choice.
@@ -186,12 +122,12 @@ func (r *Router) Trace(tx *engine.Tx, from string, o graph.TraceOptions) (nodes 
 			r.Used(route, len(nodes), time.Since(start))
 		}
 	}()
-	g, version, err := r.current(tx)
+	version, ok, err := r.inMemory(tx, func(g *graph.Index) { nodes = g.Trace(from, o) })
 	if err != nil {
 		return nil, "", err
 	}
-	if g != nil {
-		return g.Trace(from, o), GraphMemory, nil
+	if ok {
+		return nodes, GraphMemory, nil
 	}
 	if o.Direction == 0 || o.Direction == graph.Outgoing {
 		nodes, ok, err := walk(tx, from, o)
@@ -199,10 +135,10 @@ func (r *Router) Trace(tx *engine.Tx, from string, o graph.TraceOptions) (nodes 
 			return nodes, GraphWalk, err
 		}
 	}
-	if g, err = r.load(tx, version); err != nil {
+	if err := r.load(tx, version, func(g *graph.Index) { nodes = g.Trace(from, o) }); err != nil {
 		return nil, "", err
 	}
-	return g.Trace(from, o), GraphBuild, nil
+	return nodes, GraphBuild, nil
 }
 
 // walk is graph.Index.Trace on the store. ok is false if it gave up.
@@ -251,29 +187,30 @@ func walk(tx *engine.Tx, from string, o graph.TraceOptions) (out []graph.TraceNo
 // needs the whole graph.
 func (r *Router) Path(tx *engine.Tx, src, dst string, relations ...string) ([]graph.Edge, string, error) {
 	start := time.Now()
-	g, version, err := r.current(tx)
+	var path []graph.Edge
+	find := func(g *graph.Index) { path = g.ShortestPath(src, dst, relations...) }
+	version, ok, err := r.inMemory(tx, find)
 	if err != nil {
 		return nil, "", err
 	}
 	route := GraphMemory
-	if g == nil {
+	if !ok {
 		route = GraphBuild
-		if g, err = r.load(tx, version); err != nil {
+		if err := r.load(tx, version, find); err != nil {
 			return nil, "", err
 		}
 	}
-	path := g.ShortestPath(src, dst, relations...)
 	r.Used(route, len(path), time.Since(start))
 	return path, route, nil
 }
 
 // PlanGraph says which route a TRACE or PATH would take now.
 func (r *Router) PlanGraph(tx *engine.Tx, outgoing bool) (string, error) {
-	g, _, err := r.current(tx)
+	_, ok, err := r.inMemory(tx, func(*graph.Index) {})
 	switch {
 	case err != nil:
 		return "", err
-	case g != nil:
+	case ok:
 		return GraphMemory, nil
 	case outgoing:
 		return GraphWalk, nil

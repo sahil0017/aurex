@@ -145,6 +145,9 @@ func TestAbandonedTransactionsEnd(t *testing.T) {
 	if !a.InTransaction() {
 		t.Fatal("not in a transaction")
 	}
+	if !a.last.Blocking {
+		t.Error("BEGIN is not said to make others wait")
+	}
 	do(t, b, `REMEMBER kept.b = 1`) // waits for the first to time out
 	_, err := a.Exec(`REMEMBER lost.c = 1; COMMIT`)
 	wantErr(t, err, "rolled back")
@@ -153,6 +156,9 @@ func TestAbandonedTransactionsEnd(t *testing.T) {
 	}
 	do(t, a, `REMEMBER kept.d = 1`) // usable again
 	do(t, a, `BEGIN CONCURRENT; REMEMBER kept.g = 1`)
+	if !a.last.InTransaction || a.last.Blocking {
+		t.Error("BEGIN CONCURRENT is said to make others wait, or not to be a transaction")
+	}
 	time.Sleep(3 * s.IdleTransaction) // nobody waits for this one, so it may take longer
 	do(t, a, `COMMIT`)
 

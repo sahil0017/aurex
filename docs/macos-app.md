@@ -24,7 +24,7 @@ tabs, and a status bar with the connection, agent and branch.
 | Claims, Decisions | Search them; see what each rests on, what rests on it, and its history; confirm, revise or withdraw it |
 | Relations | A picture of what is connected. Click something to centre on it |
 | Tasks and Agents, Branches | Assign tasks, add agents; create, switch, preview, merge and discard branches |
-| Health | Verify storage, trust in each source, and how queries were answered |
+| Health | Verify storage, trust in each source, how queries were answered, and indexes that would have helped them |
 
 A tab with its name in italics is replaced by the next object you open. Double-click the
 tab, or edit something in it, to keep it. The branch and agent in the toolbar apply to
@@ -73,7 +73,9 @@ menu saves to an `.aql` file instead, or opens one.
 - **Tab** completes the first word suggested.
 
 Each editor has a session of its own. While one has a transaction open, nobody else can
-write; it is rolled back after 30 seconds without activity.
+write; it is rolled back after 30 seconds without activity. **Begin Concurrent**, in the menu of
+**Begin**, starts one that [stops nobody](aql.md#working-at-the-same-time), and may be idle for
+10 minutes. Its commit may ask you to run it again, if others changed what it depends on.
 
 ## Working with knowledge
 

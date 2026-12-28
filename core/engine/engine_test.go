@@ -396,9 +396,12 @@ func TestCrashAtEveryOperationEncrypted(t *testing.T) {
 }
 
 func crashEverywhere(t *testing.T, crashOptions Options) {
-	seeds, variants := 4, 3
+	seeds, variants, step := 4, 3, 1
 	if testing.Short() {
 		seeds, variants = 1, 1
+		if crashOptions.TxPages > 0 {
+			step = 5 // there are more operations, most of them on pages set aside
+		}
 	}
 	for seed := range int64(seeds) {
 		t.Run(fmt.Sprintf("seed%d", seed), func(t *testing.T) {
@@ -410,7 +413,7 @@ func crashEverywhere(t *testing.T, crashOptions Options) {
 			db.Close()
 			total := probe.Ops()
 
-			for at := 1; at <= total; at++ {
+			for at := 1; at <= total; at += step {
 				for v := range int64(variants) {
 					rng := rand.New(rand.NewSource(seed<<40 | int64(at)<<8 | v))
 					fs := vfs.NewMem()

@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
-	"sort"
 	"sync"
 	"sync/atomic"
 
@@ -67,6 +66,9 @@ type Options struct {
 	CachePages int
 	// CheckpointBytes is the log size that triggers a checkpoint. Zero means 64 MiB.
 	CheckpointBytes int64
+	// TxPages is how many changed pages a transaction keeps in memory. The rest wait in a
+	// file in the database's directory until it ends. Zero means 16384.
+	TxPages int
 	// FS is the filesystem. Nil means the operating system's.
 	FS vfs.FS
 	// Key encrypts everything stored. It is chosen when the database is created, has
@@ -98,6 +100,7 @@ type store struct {
 	batcher  *batcher
 	catCache atomic.Pointer[catalogSnapshot]
 	failed   atomic.Pointer[error]
+	spills   atomic.Uint64 // files made for large transactions
 }
 
 type catalogSnapshot struct {
@@ -116,6 +119,9 @@ func Open(dir string, opts Options) (*DB, error) {
 	}
 	if opts.CachePages <= 0 {
 		opts.CachePages = 4096
+	}
+	if opts.TxPages <= 0 {
+		opts.TxPages = 16384
 	}
 	if opts.CheckpointBytes <= 0 {
 		opts.CheckpointBytes = 64 << 20
@@ -150,6 +156,9 @@ func (db *DB) open() error {
 		return err
 	}
 	if err := removeCompact(db.base, db.dir); err != nil {
+		return err
+	}
+	if err := removeSpills(db.fs, db.dir, names); err != nil {
 		return err
 	}
 	exists := false
@@ -240,9 +249,9 @@ func (db *DB) create() error {
 	}
 	// A log without data means the data file was lost, unless creation was
 	// interrupted, in which case the log is still empty.
-	if pages, end, found, err := wal.Replay(db.fs, walDir, size); err != nil {
+	if end, n, found, err := wal.Replay(db.fs, walDir, size, nil); err != nil {
 		return fmt.Errorf("data file is missing and the log is unusable: %w", err)
-	} else if found && (len(pages) > 0 || end != wal.Position{Seq: 1}) {
+	} else if found && (n > 0 || end != wal.Position{Seq: 1}) {
 		return fmt.Errorf("%w: data file is missing but the log is not empty", ErrCorrupt)
 	}
 	log, err := wal.Create(db.fs, walDir, size, wal.Position{Seq: 1})
@@ -311,24 +320,14 @@ func readPageSize(f vfs.File) (int, error) {
 // It can be interrupted and repeated at any point.
 func (db *DB) recover() error {
 	walDir := filepath.Join(db.dir, walName)
-	pages, pos, found, err := wal.Replay(db.fs, walDir, db.file.PageSize())
+	pos, n, found, err := wal.Replay(db.fs, walDir, db.file.PageSize(), db.file.Write)
 	if err != nil {
 		return err
 	}
 	if !found {
 		return fmt.Errorf("%w: the log is missing", ErrCorrupt)
 	}
-	ids := make([]page.ID, 0, len(pages))
-	for id := range pages {
-		ids = append(ids, id)
-	}
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-	for _, id := range ids {
-		if err := db.file.Write(pages[id]); err != nil {
-			return err
-		}
-	}
-	if len(ids) > 0 {
+	if n > 0 {
 		if err := db.file.Sync(); err != nil {
 			return err
 		}

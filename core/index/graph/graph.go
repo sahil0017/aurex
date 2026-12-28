@@ -5,12 +5,15 @@
 package graph
 
 import (
+	"cmp"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"sort"
+	"strings"
 	"sync"
 
 	"github.com/sahil0017/aurex/core/page"
@@ -65,13 +68,13 @@ type TraceNode struct {
 }
 
 // Index is a concurrent-read-safe relational graph with dual adjacency lists
-// (outgoing + incoming) and an inverted relation-type index.
+// (outgoing + incoming). The lists are in order, so what a traversal finds, and in which
+// order, depends only on the edges and not on how the graph came to have them.
 type Index struct {
 	mu    sync.RWMutex
 	edges map[edgeKey]*Edge
-	out   map[string][]*Edge // src -> outgoing edges
-	in    map[string][]*Edge // dst -> incoming edges
-	byRel map[string][]*Edge // relation -> all edges of that type
+	out   map[string][]*Edge // src -> outgoing edges, by dst and relation
+	in    map[string][]*Edge // dst -> incoming edges, by src and relation
 }
 
 // New creates an empty relational graph index.
@@ -80,7 +83,6 @@ func New() *Index {
 		edges: make(map[edgeKey]*Edge),
 		out:   make(map[string][]*Edge),
 		in:    make(map[string][]*Edge),
-		byRel: make(map[string][]*Edge),
 	}
 }
 
@@ -108,9 +110,8 @@ func (g *Index) Connect(src, dst, relation string, weight float32, props map[str
 	}
 	e := &Edge{Src: src, Dst: dst, Relation: relation, Weight: weight, Props: pcopy}
 	g.edges[k] = e
-	g.out[src] = append(g.out[src], e)
-	g.in[dst] = append(g.in[dst], e)
-	g.byRel[relation] = append(g.byRel[relation], e)
+	g.out[src] = addEdge(g.out[src], e)
+	g.in[dst] = addEdge(g.in[dst], e)
 }
 
 // Disconnect removes a specific directed relationship, reporting whether it existed.
@@ -132,23 +133,27 @@ func (g *Index) Disconnect(src, dst, relation string) bool {
 	if len(g.in[dst]) == 0 {
 		delete(g.in, dst)
 	}
-	g.byRel[relation] = removeEdge(g.byRel[relation], e)
-	if len(g.byRel[relation]) == 0 {
-		delete(g.byRel, relation)
-	}
 	return true
 }
 
-func removeEdge(slice []*Edge, target *Edge) []*Edge {
-	for i, e := range slice {
-		if e == target {
-			last := len(slice) - 1
-			slice[i] = slice[last]
-			slice[last] = nil
-			return slice[:last]
-		}
+// compareEdges orders the edges of one list, which have one end in common.
+func compareEdges(a, b *Edge) int {
+	return cmp.Or(strings.Compare(a.Src, b.Src), strings.Compare(a.Dst, b.Dst), strings.Compare(a.Relation, b.Relation))
+}
+
+func addEdge(list []*Edge, e *Edge) []*Edge {
+	if n := len(list); n == 0 || compareEdges(list[n-1], e) < 0 {
+		return append(list, e) // edges are loaded in order
 	}
-	return slice
+	i, _ := slices.BinarySearchFunc(list, e, compareEdges)
+	return slices.Insert(list, i, e)
+}
+
+func removeEdge(list []*Edge, e *Edge) []*Edge {
+	if i, ok := slices.BinarySearchFunc(list, e, compareEdges); ok {
+		return slices.Delete(list, i, i+1)
+	}
+	return list
 }
 
 func cloneEdge(e *Edge) Edge {
@@ -206,18 +211,6 @@ func (g *Index) Neighbors(entityID string, dir Direction, relations ...string) [
 	}
 	if dir == Incoming || dir == Both {
 		appendFrom(g.in[entityID])
-	}
-	return out
-}
-
-// ByRelation returns all edges of a specific relation type in O(|E_rel|).
-func (g *Index) ByRelation(relation string) []Edge {
-	g.mu.RLock()
-	defer g.mu.RUnlock()
-	list := g.byRel[relation]
-	out := make([]Edge, len(list))
-	for i, e := range list {
-		out[i] = cloneEdge(e)
 	}
 	return out
 }

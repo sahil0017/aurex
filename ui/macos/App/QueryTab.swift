@@ -20,7 +20,9 @@ import SwiftUI
     /// Where in the text the error is, in UTF-16 units.
     @Published var mark: Int?
     @Published var running = false
-    @Published var inTransaction = false
+    @Published private(set) var inTransaction = false
+    /// Whether others who want to write wait for it, as they do not after BEGIN CONCURRENT.
+    @Published private(set) var blocking = false
     /// The saved query this is, or the file.
     @Published var name: String? { didSet { store.objectWillChange.send() } }
     @Published var file: URL? { didSet { store.objectWillChange.send() } }
@@ -105,7 +107,7 @@ import SwiftUI
                 panel = r.error != nil || tables.isEmpty ? .messages : .data
             }
             running = false
-            setTransaction(r.inTransaction)
+            setTransaction(r)
             if r.inTransaction { watchForIdleness() } else { await store.follow(agent: r.agent, branch: r.branch) }
         } catch {
             guard !closed else { return }
@@ -114,20 +116,24 @@ import SwiftUI
         }
     }
 
-    private func setTransaction(_ on: Bool) {
-        if on != inTransaction { store.objectWillChange.send() }
-        inTransaction = on
+    private func setTransaction(_ r: Reply) {
+        if r.inTransaction != inTransaction || r.blocking != blocking { store.objectWillChange.send() }
+        (inTransaction, blocking) = (r.inTransaction, r.blocking)
     }
 
-    /// The server rolls a transaction back after 30 seconds without activity. Asking it
+    /// How long the server lets the transaction be idle; see patience in server/local/local.go.
+    var patience: (seconds: UInt64, text: String) { blocking ? (30, "30 seconds") : (600, "10 minutes") }
+
+    /// The server rolls a transaction back after a time without activity. Asking it
     /// then keeps the page truthful, and clears the refusal it has waiting.
     private func watchForIdleness() {
+        let (seconds, text) = patience
         idle = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 31_000_000_000)
+            try? await Task.sleep(nanoseconds: (seconds + 1) * 1_000_000_000)
             guard !Task.isCancelled, let self, !self.running, let r = try? await self.connection?.exec(""), !Task.isCancelled else { return }
-            self.setTransaction(r.inTransaction)
+            self.setTransaction(r)
             if !r.inTransaction {
-                let why = "The transaction was rolled back after 30 seconds without activity."
+                let why = "The transaction was rolled back after \(text) without activity."
                 (self.error, self.panel) = (why, .messages)
                 self.messages.append(Line(text: "ERROR:  " + why, failed: true))
                 await self.store.refresh()

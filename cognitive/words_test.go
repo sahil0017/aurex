@@ -203,7 +203,9 @@ func TestRecallMatchesFullRead(t *testing.T) {
 	vocab := []string{"Revenue", "growth", "acme", "risk", "Über", "42", "東京", long, long + "x", "q3"}
 	wheres := []string{"confidence >= 0.5", "confidence > 0.3 AND kind = 'observation'", "source = 's1' OR confidence < 0.4",
 		"kind != 'fact' AND note IS NULL", "state = 'stale'", "NOT (source = 's2') AND confidence >= 0.2", "confidence = 0.8", "confidence < 0.4", "source IS NULL", "kind > 3"}
-	hits, saved, over, hidden, compared := 0, 0, 0, 0, 0
+	hits, saved, over, hidden, compared, grouped := 0, 0, 0, 0, 0, 0
+	defer func(a, b, c, d int) { firstLook, lookShare, lookEach, firstRead = a, b, c, d }(firstLook, lookShare, lookEach, firstRead)
+	firstLook, lookShare, lookEach, firstRead = 1, 1000, 1, 1
 	for seed := range int64(25) {
 		r := rand.New(rand.NewSource(seed))
 		db, err := engine.Open("/db", engine.Options{FS: vfs.NewMem()})
@@ -229,6 +231,7 @@ func TestRecallMatchesFullRead(t *testing.T) {
 		}
 		update(setup)
 		rt := router.New([]int{0, 200, 1 << 20}[seed%3])
+		rt.GroupFrom = 1
 		// Quarters are exact, but likeness still rounds, so ties are avoided by
 		// giving the last number many values.
 		embedding := func() []float32 {
@@ -328,6 +331,13 @@ func TestRecallMatchesFullRead(t *testing.T) {
 					hidden += len(got[1].Hidden)
 					if failed[0] != failed[1] || !reflect.DeepEqual(got[0], got[1]) {
 						return fmt.Errorf("seed %d, %+v on %s:\n%+v\nreading everything gives\n%+v", seed, q, br, got[0], got[1])
+					}
+					if compare := q.Near != nil || q.NearClaim != "" && !failed[1]; compare {
+						n, err := checkApproximate(tx, rt, br, now, q)
+						if err != nil {
+							return fmt.Errorf("seed %d, %+v on %s: %w", seed, q, br, err)
+						}
+						grouped += n
 					}
 					return nil
 				})
@@ -440,8 +450,47 @@ func TestRecallMatchesFullRead(t *testing.T) {
 		compare()
 		db.Close()
 	}
-	t.Logf("%d claims returned, %d reads avoided, %d over budget, %d hidden, %d embeddings compared", hits, saved, over, hidden, compared)
-	if min(hits, saved, over, hidden, compared) < 200 {
+	t.Logf("%d claims returned, %d reads avoided, %d over budget, %d hidden, %d embeddings compared, %d approximate answers", hits, saved, over, hidden, compared, grouped)
+	if min(hits, saved, over, hidden, compared, 2*grouped) < 200 {
 		t.Fatal("too few of these to test much")
 	}
+}
+
+// checkApproximate checks that an approximate answer is as long as the exact one, and has
+// only claims that qualify, in the right order. It returns 1 if the answer was not exact.
+func checkApproximate(tx *engine.Tx, rt *router.Router, branch string, now time.Time, q aql.Recall) (int, error) {
+	ask := func(q aql.Recall) (*Recalled, error) {
+		v, err := NewView(tx, branch, now)
+		if err != nil {
+			return nil, err
+		}
+		v.Router = rt
+		return v.Recall(q)
+	}
+	limit := q.Limit
+	if limit == 0 {
+		limit = NearLimit
+	}
+	q.Budget, q.Limit = 0, 1<<30
+	all, err := ask(q)
+	if err != nil {
+		return 0, err
+	}
+	q.Limit, q.Approximate = limit, true
+	got, err := ask(q)
+	if err != nil {
+		return 0, err
+	}
+	if want := min(limit, len(all.Claims)); len(got.Claims) != want {
+		return 0, fmt.Errorf("approximately, %d claims, not %d", len(got.Claims), want)
+	}
+	rest := all.Claims
+	for i, c := range got.Claims {
+		at := slices.IndexFunc(rest, func(a *Assessment) bool { return reflect.DeepEqual(a, c) })
+		if at < 0 || at > 0 && got.Of == 0 {
+			return 0, fmt.Errorf("approximately, claim %d is %+v, of %d embeddings", i+1, c, got.Of)
+		}
+		rest = rest[at+1:]
+	}
+	return min(got.Of, 1), nil
 }

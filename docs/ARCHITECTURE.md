@@ -76,7 +76,7 @@ storage engine, so one transaction can cover knowledge, tasks and records.
 The storage engine holds the only copy of the data that counts. `core/router` keeps
 the graph and the embeddings in memory as well, and checks them against the
 transaction that is reading: the graph by a version number that changes in the same
-transaction as the graph, and embeddings by reading the entries added since. A copy
+transaction as the graph, with notes of what each commit changed, and embeddings by reading the entries added since. A copy
 that does not match is updated or bypassed. After a restart they load on first use.
 
 `core/index/hash` and `core/page/epax` are separate experiments that the database does
@@ -88,14 +88,17 @@ The rest of this page describes the storage engine.
 
 1. The transaction takes the writer lock, so only one runs at a time.
 2. The first change to a page makes a private copy. All edits go to private
-   copies, including edits to the free list and catalog.
+   copies, including edits to the free list and catalog. If there are many, those not
+   used lately wait in a temporary file.
 3. Commit appends the changed pages, or just the bytes that changed, to the log,
    followed by a commit record, and syncs the log. **The transaction is now durable.**
 4. Commit adds the new pages to the cache without waiting for readers. Pages that
-   active readers still need are kept until those readers finish.
+   active readers still need are kept until those readers finish. If the transaction was
+   too large for memory and nobody is reading, new readers wait for this step instead.
 5. Changed pages reach the data file later, by cache eviction or a checkpoint.
 
-Rollback discards the private copies. Uncommitted data never reaches either file,
+Rollback discards the private copies. Uncommitted data never reaches the data file, and
+in the log it lacks the commit record without which it does not count,
 so recovery has nothing to undo.
 
 A checkpoint writes all changed pages to the data file, syncs it, then starts a
@@ -138,8 +141,8 @@ returned `ErrFailed` may turn out to have been saved or not.
 | Page size | 4 to 32 KiB, a power of two; 8 KiB by default; fixed at creation |
 | Key | 1 byte to one eighth of a page (1,024 bytes by default) |
 | Value | 64 MiB |
-| Transaction | All pages it changes must fit in memory |
-| Recovery | Reads each log segment into memory |
+| Transaction | 16,384 changed pages in memory, configurable; the rest wait on disk, which needs room for them |
+| Recovery | Reads the log twice; keeps in memory only where each page is |
 | Processes | One opens the database, enforced by a lock file; others connect through `aurex-cli serve` |
 
 Other known limitations:

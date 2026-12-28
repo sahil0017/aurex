@@ -56,6 +56,62 @@ func TestSearchByMeaning(t *testing.T) {
 	e.has(`INSPECT ROUTER`, "claims: every header, then embeddings", "claims: subject index, then embeddings", "embeddings (")
 }
 
+func TestApproximateSearch(t *testing.T) {
+	e := setup(t)
+	few := do(t, e.s, `REMEMBER a.b = "x" EMBEDDING [1, 0, 0]; RECALL * NEAR [1, 0, 0] APPROXIMATE`)
+	contains(t, "few", few, []string{"a.b", "!approximate"}) // too few to group, so exact
+
+	e.db.router.GroupFrom = 1000
+	r := rand.New(rand.NewSource(1))
+	add := func(s *Session, topic string, at, n int) {
+		var q strings.Builder
+		q.WriteString("BEGIN;")
+		for i := range n {
+			x := []float64{r.Float64() / 5, r.Float64() / 5, r.Float64() / 5}
+			x[at]++
+			fmt.Fprintf(&q, "REMEMBER %s.n%d = \"%s %d\" EMBEDDING [%.4f, %.4f, %.4f];", topic, i, topic, i, x[0], x[1], x[2])
+		}
+		do(t, s, q.String()+"COMMIT")
+	}
+	for i, topic := range []string{"cats", "tax", "rain"} {
+		add(e.s, topic, i, 4000)
+	}
+	e.has(`RECALL * NEAR [0, 1, 0]`, "tax 1", "!cats", "!approximate")
+	e.has(`RECALL * NEAR [0, 1, 0] APPROXIMATE`, "tax", "!cats", "of 12001 embeddings were compared")
+	e.has(`RECALL * NEAR [0, 1, 0] APPROXIMATE WHERE subject = "rain" LIMIT 3`, "3 claims", "rain", "!tax") // looks further until it has 3
+	e.has(`RECALL rain NEAR [0, 1, 0] APPROXIMATE`, "rain", "!approximate")
+	e.has(`EXPLAIN RECALL * NEAR [0, 1, 0] APPROXIMATE`, "or with 1000 embeddings or more")
+	e.has(`EXPLAIN ANALYZE RECALL * NEAR [0, 1, 0] APPROXIMATE`, "groups of embeddings most like it", "!every claim")
+	e.has(`INSPECT ROUTER`, "claims: nearest groups of embeddings")
+	e.has(`BEGIN; REMEMBER new.one = "just now" EMBEDDING [0, 1, 0] CONFIDENCE 1; RECALL * NEAR [0, 1, 0] APPROXIMATE LIMIT 1`, "just now", "approximate")
+	e.has(`ROLLBACK; RECALL * NEAR [0, 1, 0] APPROXIMATE`, "!just now", "approximate")
+	refuse(t, e.s, `RECALL * APPROXIMATE`, "APPROXIMATE")
+
+	// Each search finds what was just written, while others write and groups are remade.
+	var wg sync.WaitGroup
+	for g := range 4 {
+		s := e.session("user", false)
+		wg.Go(func() {
+			for i := range 40 {
+				at := fmt.Sprintf("[%d, %d, -1]", g+1, i+1)
+				rs, err := s.Exec(fmt.Sprintf(`REMEMBER g%d.n%d = "mine" EMBEDDING %s CONFIDENCE 1; RECALL * NEAR %s APPROXIMATE LIMIT 1`, g, i, at, at))
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				if got := text(rs[1:]); !strings.Contains(got, "mine") || !strings.Contains(got, "approximate") {
+					t.Errorf("search %d.%d gave %s", g, i, got)
+				}
+			}
+		})
+	}
+	for i, topic := range []string{"dogs", "law", "snow"} {
+		add(e.s, topic, i, 2500)
+	}
+	wg.Wait()
+	do(t, e.s, `INSPECT DATABASE`)
+}
+
 func TestSandboxedEmbedding(t *testing.T) {
 	e := setup(t)
 	e.has(`REMEMBER a.b = "x" EMBEDDING [1, 0]; REGISTER AGENT bot SANDBOXED`)
@@ -94,7 +150,9 @@ func TestRouterSurvivesRestart(t *testing.T) {
 		t.Errorf("before:\n%s\nafter:\n%s", before, after)
 	}
 	contains(t, "explain", do(t, s, `EXPLAIN TRACE FROM a; CONNECT c TO d AS r; EXPLAIN TRACE FROM a; EXPLAIN ANALYZE PATH FROM a TO d`),
-		[]string{"graph in memory", "follow stored relations", "load the graph"})
+		[]string{"graph in memory", "!follow stored relations", "!load the graph"})
+	contains(t, "explain in a transaction", do(t, s, `BEGIN; CONNECT d TO e AS r; EXPLAIN TRACE FROM a; EXPLAIN ANALYZE PATH FROM a TO e; COMMIT`),
+		[]string{"follow stored relations", "load the graph"})
 }
 
 // Sessions that write and search at once each see their own latest work.

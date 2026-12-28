@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/rand"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -35,8 +36,8 @@ func edges(ns []graph.TraceNode) (out []string) {
 
 // checkGraph compares every route with a graph loaded for this transaction alone.
 func checkGraph(rt *Router, tx *engine.Tx, r *rand.Rand, used map[string]int) error {
-	plain, err := New(0).load(tx, 0)
-	if err != nil {
+	var plain *graph.Index
+	if err := New(0).load(tx, 0, func(g *graph.Index) { plain = g }); err != nil {
 		return err
 	}
 	from, to := fmt.Sprint("n", r.Intn(12)), fmt.Sprint("n", r.Intn(12))
@@ -95,7 +96,7 @@ func checkVectors(rt *Router, tx *engine.Tx) error {
 // changes, inside a transaction that is later rolled back, from an older snapshot,
 // and after a restart.
 func TestRoutesNeverChangeAnswers(t *testing.T) {
-	used := map[string]int{}
+	used, caught := map[string]int{}, 0
 	for seed := range int64(40) {
 		r := rand.New(rand.NewSource(seed))
 		fs := vfs.NewMem()
@@ -105,8 +106,13 @@ func TestRoutesNeverChangeAnswers(t *testing.T) {
 		var old []*engine.Tx
 		check := func(tx *engine.Tx, when string) {
 			t.Helper()
+			had := rt.graph.index
+			was := rt.graph.version
 			if err := errors.Join(checkGraph(rt, tx, r, used), checkVectors(rt, tx)); err != nil {
 				t.Fatalf("seed %d, %s: %v", seed, when, err)
+			}
+			if had != nil && had == rt.graph.index && was != rt.graph.version {
+				caught++
 			}
 		}
 		for i := range 60 {
@@ -122,12 +128,12 @@ func TestRoutesNeverChangeAnswers(t *testing.T) {
 				a, b, rel := fmt.Sprint("n", r.Intn(12)), fmt.Sprint("n", r.Intn(12)), fmt.Sprint("r", r.Intn(3))
 				switch r.Intn(4) {
 				case 0:
-					err = Disconnect(tx, a, b, rel)
+					err = rt.Disconnect(tx, a, b, rel)
 					if errors.Is(err, engine.ErrNotFound) {
 						err = nil
 					}
 				case 1, 2:
-					err = Connect(tx, Relation{Src: a, Dst: b, Relation: rel, Weight: float32(1+r.Intn(4)) / 4})
+					err = rt.Connect(tx, Relation{Src: a, Dst: b, Relation: rel, Weight: float32(1+r.Intn(4)) / 4})
 				default:
 					err = PutVector(tx, s.Seq, fmt.Sprint("k", r.Intn(6)), uint64(r.Intn(3)), []float32{r.Float32(), 1, r.Float32()})
 				}
@@ -179,7 +185,10 @@ func TestRoutesNeverChangeAnswers(t *testing.T) {
 		}
 		db.Close()
 	}
-	t.Log(used)
+	t.Log(used, "caught up", caught)
+	if caught < 50 {
+		t.Fatal("the graph in memory was hardly ever brought up to date")
+	}
 	if min(used[GraphMemory], used[GraphBuild], used[GraphWalk]) < 50 {
 		t.Fatalf("some routes were hardly used: %v", used)
 	}
@@ -189,18 +198,18 @@ func TestRoutesNeverChangeAnswers(t *testing.T) {
 func TestLongTraceLoadsGraph(t *testing.T) {
 	db := open(t, vfs.NewMem())
 	defer db.Close()
+	rt := New(0)
 	err := db.Update(func(tx *engine.Tx) error {
 		for i := range maxWalk + 1 {
-			if err := Connect(tx, Relation{Src: "hub", Dst: fmt.Sprintf("n%04d", i), Relation: "r", Weight: 1}); err != nil {
+			if err := rt.Connect(tx, Relation{Src: "hub", Dst: fmt.Sprintf("n%04d", i), Relation: "r", Weight: 1}); err != nil {
 				return err
 			}
 		}
-		return Connect(tx, Relation{Src: "a", Dst: "b", Relation: "r", Weight: 1})
+		return rt.Connect(tx, Relation{Src: "a", Dst: "b", Relation: "r", Weight: 1})
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	rt := New(0)
 	_ = db.View(func(tx *engine.Tx) error {
 		for i, want := range []struct {
 			from, route string
@@ -235,5 +244,131 @@ func TestVectorErrors(t *testing.T) {
 	}
 	if s := Similarity([]float32{1, 0, 0, 0, 0}, []float32{.6, .8, 0, 0, 0}); s < .599 || s > .601 {
 		t.Error(s)
+	}
+}
+
+// Once a graph is loaded, changing it does not load it again. If far more is changed than
+// it holds, it is, as that is quicker.
+func TestGraphCatchesUp(t *testing.T) {
+	db := open(t, vfs.NewMem())
+	defer db.Close()
+	rt := New(0)
+	connect := func(from, n int) {
+		t.Helper()
+		err := db.Update(func(tx *engine.Tx) error {
+			for i := from; i < from+n; i++ {
+				if err := rt.Connect(tx, Relation{Src: fmt.Sprint("n", i), Dst: fmt.Sprint("n", i+1), Relation: "r", Weight: 1}); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := func(to int, want string) {
+		t.Helper()
+		_ = db.View(func(tx *engine.Tx) error {
+			got, route, err := rt.Path(tx, "n0", fmt.Sprint("n", to))
+			if err != nil || len(got) != to || route != want {
+				t.Errorf("path to n%d has %d relations by %q, %v", to, len(got), route, err)
+			}
+			return nil
+		})
+	}
+	connect(0, 10)
+	path(10, GraphBuild)
+	for i := range 20 {
+		connect(10+i, 1)
+	}
+	path(30, GraphMemory)
+	connect(30, minNoted+1)
+	path(31, GraphBuild)
+	path(31, GraphMemory)
+}
+
+// Readers and a writer at once, for the race detector, each with a consistent answer.
+func TestGraphReadWhileChanged(t *testing.T) {
+	db := open(t, vfs.NewMem())
+	defer db.Close()
+	rt := New(0)
+	// The path from a to b always has two relations, through one entity or another.
+	via := func(i int) error {
+		return db.Update(func(tx *engine.Tx) error {
+			for _, e := range [][2]string{{"a", fmt.Sprint(i)}, {fmt.Sprint(i), "b"}} {
+				if err := rt.Connect(tx, Relation{Src: e[0], Dst: e[1], Relation: "r", Weight: 1}); err != nil {
+					return err
+				}
+			}
+			if i > 0 {
+				return rt.Disconnect(tx, "a", fmt.Sprint(i-1), "r")
+			}
+			return nil
+		})
+	}
+	if err := via(0); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	var readers sync.WaitGroup
+	for range 4 {
+		readers.Go(func() {
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				err := db.View(func(tx *engine.Tx) error {
+					path, _, err := rt.Path(tx, "a", "b")
+					if err == nil && len(path) != 2 {
+						err = fmt.Errorf("path has %d relations", len(path))
+					}
+					return err
+				})
+				if err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		})
+	}
+	for i := 1; i < 300; i++ {
+		if err := via(i); err != nil {
+			t.Error(err)
+			break
+		}
+	}
+	close(done)
+	readers.Wait()
+}
+
+// A change to one relation of many, and then a question that needs the graph.
+func BenchmarkPathAfterChange(b *testing.B) {
+	const n = 100_000
+	db := open(b, vfs.NewMem())
+	defer db.Close()
+	rt := New(0)
+	change := func(i int) error {
+		return db.Update(func(tx *engine.Tx) error {
+			return rt.Connect(tx, Relation{Src: fmt.Sprint("n", i%n), Dst: fmt.Sprint("n", (i+1)%n), Relation: "r", Weight: 1})
+		})
+	}
+	err := db.Update(func(tx *engine.Tx) error {
+		for i := range n {
+			if err := rt.Connect(tx, Relation{Src: fmt.Sprint("n", i), Dst: fmt.Sprint("n", (i+1)%n), Relation: "r", Weight: 1}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	for i := 0; b.Loop() && err == nil; i++ {
+		if err = change(i); err == nil {
+			err = db.View(func(tx *engine.Tx) error { _, _, err := rt.Path(tx, "n5", "n9"); return err })
+		}
+	}
+	if err != nil {
+		b.Fatal(err)
 	}
 }

@@ -67,6 +67,7 @@ type reply struct {
 	Error         string
 	Agent, Branch string
 	InTransaction bool
+	Blocking      bool   // others who want to write wait for the transaction
 	Tenant        string `json:",omitempty"`
 }
 
@@ -240,7 +241,7 @@ func (s *Server) session(c net.Conn, from io.Reader, ses *aurex.Session) {
 		}
 	}()
 	send := func(rs []*aurex.Result, err error) bool {
-		r := reply{Results: rs, Agent: ses.Agent(), Branch: ses.Branch(), InTransaction: ses.InTransaction(), Tenant: ses.Tenant()}
+		r := reply{Results: rs, Agent: ses.Agent(), Branch: ses.Branch(), InTransaction: ses.InTransaction(), Blocking: ses.Blocking(), Tenant: ses.Tenant()}
 		if err != nil {
 			r.Error = err.Error()
 		}

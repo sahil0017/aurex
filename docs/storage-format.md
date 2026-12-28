@@ -31,7 +31,8 @@ mydb/
 ```
 
 A `compact` folder is left by an interrupted `aurex-cli compact`, and removed when the
-database is next opened. A `.tmp` file is a leftover from an interrupted creation and is ignored.
+database is next opened. A `changes-*.tmp` file holds pages of a large transaction that is
+running, and is removed too if it was interrupted. Any other `.tmp` file is a leftover from an interrupted creation and is ignored.
 
 An encrypted database has the same files. Each `data.aurex` and `.wal` file then starts
 with 4,096 bytes of its own, and what follows is shifted by that much and encrypted with

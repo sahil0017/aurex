@@ -139,6 +139,27 @@ func (s *snapshotTracker) publish(newTx uint64) (oldest uint64, hasOlderReaders 
 	return oldest, oldest < newTx
 }
 
+// hold keeps readers from starting and ending, if there are none now, until letGo.
+// Otherwise it reports false.
+func (s *snapshotTracker) hold() bool {
+	for i := range snapStripes {
+		s.stripes[i].mu.Lock()
+		if s.stripes[i].total > 0 {
+			for ; i >= 0; i-- {
+				s.stripes[i].mu.Unlock()
+			}
+			return false
+		}
+	}
+	return true
+}
+
+func (s *snapshotTracker) letGo() {
+	for i := range snapStripes {
+		s.stripes[i].mu.Unlock()
+	}
+}
+
 // closeAndWait prevents any new readers from starting and waits until all
 // active readers across every stripe have finished.
 func (s *snapshotTracker) closeAndWait() bool {
