@@ -9,8 +9,7 @@ An agent saves a conclusion along with the evidence and reasoning behind it. If 
 it relied on changes later, AUREX marks the conclusion, and every decision built on it, as
 stale. No agent has to remember to check.
 
-> **Early preview.** The file format may still change, so keep backups. It runs on
-> one machine.
+> **Early preview.** The file format may still change, so keep backups.
 
 ## What it does
 
@@ -30,12 +29,13 @@ stale. No agent has to remember to check.
 | **Relations** | Follow connections between things, and find paths |
 | **Safe to share** | Tokens and TLS on the network, limits for each agent, encryption on disk |
 | **Durable** | Crash-safe transactions, tested by simulating a power cut at every disk operation |
+| **Several servers** | Optional: [copies, failover, and tenants spread over servers](https://github.com/sahil0017/aurex/blob/main/docs/connecting.md#several-servers) |
 
 One small program written in Go, with no other dependencies. You query it in **AQL**, its
 own language.
 
 **A good fit for** agent memory, research assistants, and local tools that must explain their
-conclusions. **Use something else for** several servers, or tools that connect as if to PostgreSQL.
+conclusions. **Use something else for** tools that connect as if to PostgreSQL.
 
 ## Quick start
 
@@ -561,15 +561,16 @@ docker start mydb
 **Upgrading from 0.3.0 or earlier:** make a backup first. Once version 0.4.1 has opened a
 database, earlier ones refuse it. Run `compact` afterwards to make an older database smaller.
 
+**Version 0.9.0** adds copies that follow a database, failover with three or more servers, and tenants
+on several servers. The page in the browser is new, with tabs, filters and editing in the table. 0.8.0
+can open the same databases, but do not use it on a copy or a server of a cluster.
+
 **Version 0.8.0** adds `pipe`. New addresses name the agent, and need clients of this version.
 Earlier addresses still work. 0.7.2 can open the same databases.
 
 **Version 0.7.2** loads embeddings when it starts, and prepares `NEAR … APPROXIMATE` in the
-background, so the first search after a restart no longer waits for that. It uses the memory for
-embeddings from the start. 0.7.1 can open the same databases.
-
-**Version 0.7.1** fixes the MCP tool: a call with a missing or unknown argument is now an error.
-Before, it looked like an empty answer, or the unknown argument was ignored.
+background, so the first search after a restart no longer waits for that.
+0.7.1 can open the same databases.
 
 **Upgrading from 0.6.0 or earlier to 0.7:** make a backup first. It converts the database when it first opens it, and
 0.6.0 and earlier then refuse it. Claims take less space; run `compact` afterwards to make the file
@@ -591,7 +592,7 @@ two causes needs a database bigger than its cache, 32 MB; the second does not. 0
 
 ## Limits
 
-- One machine, with one process holding the database. Others connect through it.
+- One process holds a database, and others connect through it. Each tenant must fit on one server.
 - SQL has no stored procedures, PostgreSQL programs cannot connect, and general queries work in memory.
 - Logins apply to the network. Whoever can run commands in the container can do anything.
 - Searching by meaning needs a model in Ollama, or embeddings that you compute.
@@ -601,7 +602,7 @@ two causes needs a database bigger than its cache, 32 MB; the second does not. 0
 
 ## Tags and links
 
-`latest`, and one tag for each version, such as `0.8.0`, for `amd64` and `arm64`. The same images
+`latest`, and one tag for each version, such as `0.9.0`, for `amd64` and `arm64`. The same images
 are at `ghcr.io/sahil0017/aurex`.
 
 [Source](https://github.com/sahil0017/aurex) ·
