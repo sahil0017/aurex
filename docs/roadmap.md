@@ -37,19 +37,59 @@ premises, sandboxed agents, fenced tasks, and a [macOS app](macos-app.md).
 - [x] Tenant isolation and resource quotas (*see [Tenants](aql.md#tenants); limits are on statements, time and space, not on memory*)
 - [ ] Benchmarks against established database systems (*SQLite done, see Measurements; no server or vector database yet*)
 
-## Storage requirements without a phase
+## What is left
 
-PRD section 5.3 requires these, but its roadmap does not schedule them: LSM trees,
-hash indexes, Bloom filters, background compaction and MVCC. Encryption at rest is done.
-Suggested: hash indexes in Phase 2, MVCC early in Phase 4, and LSM trees with
-Bloom filters and compaction before Phase 5.
+In the suggested order. The first two groups improve what exists. The phases after them add
+several machines, and each depends on the one before.
 
-## Proposed next steps
+### 1. Fix
 
-1. Faster loading of claims, and less space for them. (*The smallest a
-   database gets is about 1.6 times SQLite's, and claims load at about 80% of its rate. Much of
-   the rest is what a claim keeps besides its text.*)
-2. Several machines: replication first, then sharding and failover.
+| What | Why | Done when |
+|---|---|---|
+| The MCP tool reports success when `aql` is missing or misspelled | An AI agent takes the empty answer for "nothing found" | The reply is an error that names the missing argument, with a test |
+| The first `NEAR ... APPROXIMATE` after a restart is slow | The groups of embeddings are kept only in memory and worked out again | The first search after a restart takes about as long as the next ones |
+
+### 2. Improve on one machine
+
+| What | Now | Done when |
+|---|---|---|
+| Loading claims | 95,000/s, against SQLite's 120,000/s | Level with SQLite |
+| Size on disk after `compact` | 3.4 MB, against SQLite's 2.3 MB. Much of the rest is what a claim keeps besides its text | A smaller file, or a decision that the difference is worth it |
+| Comparison with other databases | Only SQLite | Published figures against PostgreSQL and a vector database, with a script to repeat them |
+| Limits for agents and tenants | Statements, time and space | Memory is limited too, or a decision says why not |
+| Looking inside a running server | `INSPECT` and `EXPLAIN` | Metrics for other tools to collect, and a list of slow queries |
+| Other programs | AUREX's own clients, MCP and the web page | Decided: whether to add the PostgreSQL protocol, a REST API, or neither |
+
+### 3. Several machines (phase 5)
+
+1. **Copies:** a second server follows the first by receiving its log. Includes copying a whole
+   database to a new follower, showing how far behind it is, and checking that both are the same.
+2. **Failover:** three servers agree with Raft on what is saved and on who leads. Done when tests
+   stop servers and cut the network at every step, and nothing answered as saved is lost.
+3. **Sharding:** collections divided by hash or range, with each query sent to the servers that
+   hold its data.
+
+To decide before sharding: where a claim lives when it rests on a claim or record in another shard.
+Staleness, `WHY` and merging all follow such links.
+
+### 4. Sharding in use (phase 6)
+
+- Splitting, merging and moving shards while they are in use, resumable after a crash
+- Transactions and queries across shards
+- Advice on rebalancing, based on the workload
+
+### 5. A database that tunes itself (phase 7)
+
+- Notice slow queries, uneven shards and lack of space, and recommend what to do.
+  [Advice on indexes](aql.md#indexes) is a first step.
+- Apply approved changes within set limits, and undo them if they do not help. It never changes
+  what a transaction guarantees by itself.
+
+### Not planned
+
+The PRD also asks for LSM trees, hash indexes and Bloom filters. They are
+[not used](decisions.md#21-one-store-many-routes), as no measured query needs them. `compact`
+works on a stopped database, not in the background.
 
 ## Measurements
 
